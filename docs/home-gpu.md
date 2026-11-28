@@ -1,0 +1,188 @@
+# Home GPU: running Nexus batch jobs on the owner's PC (#743, #859)
+
+Nexus can hand small batch jobs to a GPU on the owner's PC instead of paying
+for Azure OpenAI or the VM's local model. The lane is:
+
+- **Submit** (#759): `modules/home_gpu/jobs.py` writes a `batch_job` file into
+  the shared mailbox inbox, addressed `to: home-gpu`. Nexus' own mailbox
+  processor leaves those files alone (`modules/mailbox/routing.py`).
+- **Answer** (#813): the PC's worker replies in the mailbox outbox;
+  `modules/home_gpu/collect.py` collects the replies into the run database.
+- **Fall back** (#761): when the PC counts as off, jobs divert to the VM local
+  path or are dropped - the paid path never waits on the PC. The savings number
+  shows up under `GET /status`.
+- **Read** (#814): `GET /home-gpu/jobs` and the MCP tool `home_gpu_jobs_list`
+  list the job rows.
+
+Everything is behind `NEXUS_HOME_GPU=1` and **off by default**.
+
+## 1. Owner steps on the PC
+
+1. **Pull the mailbox repo on the PC.** Clone the same mailbox repository the
+   VM polls and keep it current (a `git pull` loop or timer). The PC only ever
+   makes *outbound* connections to GitHub; nothing on the VM connects to the PC.
+2. **Add the `batch_job` handler to `mailbox_client`** - in the *mailbox repo*,
+   not in this repo. The handler picks up `inbox/<job_id>.md` files with
+   `type: batch_job` / `to: home-gpu`, runs the job on the local GPU and writes
+   the reply into `outbox/` using the reply contract in section 2.
+3. **Start llama-server** with the Q4_K_M quant of
+   `ornith-ai/Ornith-1.5-9B-GGUF`, a 24576-token context, bound to loopback
+   only (no inbound connections from anywhere else):
+
+   ```bash
+   llama-server -m /path/to/Ornith-1.5-9B-Q4_K_M.gguf -c 24576 \
+     --host 127.0.0.1 --port 8080
+   ```
+
+4. **Set `NEXUS_HOME_GPU=1` in the VM service environment.** Add the line to
+   `/etc/agent-lab/agent.env`, which both `agent-api.service` and
+   `nexus-mailbox.service` load via `EnvironmentFile=` (see OPERATIONS.md),
+   then `sudo systemctl restart agent-api`. The mailbox processor runs from
+   `nexus-mailbox.timer` every minute and re-reads the same env file on each
+   start, so reply collection and deadline expiry pick the flag up on the next
+   poll (`modules/mailbox/poll_runner.py` only calls them when
+   `NEXUS_HOME_GPU=1`).
+5. **Check that a job was answered** with the read-only MCP tool
+   `home_gpu_jobs_list` (listed in `READ_ONLY_TOOLS` in
+   `modules/nexus_mcp_tools.py`) or directly against the API:
+
+   ```bash
+   curl -H "x-api-key: $AGENT_API_KEY" "https://<vm-host>/home-gpu/jobs?limit=20"
+   ```
+
+   `GET /home-gpu/jobs` (`api_routers/home_gpu.py`, #814) returns the
+   `home_gpu_jobs` rows newest first, `limit` clamped to 1-200 (default 20).
+   A row with `status: "answered"` plus `answer_sha256` / `answer_path` means
+   the PC answered. Only row metadata is exposed - the answer text stays in
+   its file (`<state_dir>/home_gpu/<job_id>.txt` on the VM) and never leaves
+   the database via this route.
+
+## 2. The `batch_job` reply contract
+
+Taken from `modules/home_gpu/jobs.py` (submit side) and
+`modules/home_gpu/collect.py` (collect side).
+
+**Job file** - Nexus writes `<mailbox>/inbox/<job_id>.md`:
+
+```yaml
+---
+type: batch_job
+to: home-gpu
+created_by: nexus
+job_id: <job_id>
+kind: <kind>
+deadline: <ISO UTC>
+input_sha256: <sha256 of the body>
+---
+<payload as deterministic JSON>
+```
+
+- `kind` is one of `ALLOWED_KINDS` in `modules/home_gpu/jobs.py`:
+  `chat_completion`, `hunk_replay`, `bakeoff_prompt`, `review_draft`,
+  `code_draft`. Anything else is rejected before anything is written.
+- The payload body is deterministic JSON (sorted keys, 2-space indent) and is
+  capped at `MAX_PAYLOAD_BYTES` = 64 KiB. `check_payload` only lets public,
+  repo-relative data through: no absolute path, no `..` path segment, no URL
+  except `https://github.com/tire0011/agent-lab`, and nothing the mailbox
+  secret scanner flags. Violations raise `PayloadRejected` and nothing is
+  written.
+- `deadline` is ISO UTC, `DEFAULT_DEADLINE_S` = 6 h after submission.
+
+**Reply file** - the PC's `mailbox_client` handler writes
+`<mailbox>/outbox/<reply>.md` in the `mailbox_client` reply format:
+
+```yaml
+---
+reply_to: <job_id>
+status: done
+model: <model>
+prompt_tokens: <int>
+completion_tokens: <int>
+seconds: <float>
+---
+<answer text>
+```
+
+- `reply_to` carries the job id; `in_reply_to` is **not** used - a reply
+  without `reply_to` is not a home-GPU reply.
+- The answer body is everything after the front matter, capped at
+  `MAX_ANSWER_BYTES` = 256 KiB UTF-8 (`modules/home_gpu/collect.py`); larger
+  answers are ignored.
+- `status`, `model`, `prompt_tokens`, `completion_tokens` and `seconds` are
+  required and must be present and numeric (non-negative tokens, finite
+  non-negative seconds), otherwise the reply is ignored as malformed.
+
+**Collection** - `collect_replies` runs in the mailbox poll when
+`NEXUS_HOME_GPU=1`. It matches each outbox reply's `reply_to` to a `queued`
+`home_gpu_jobs` row, writes the answer atomically (temp file plus rename) to
+`<state_dir>/home_gpu/<job_id>.txt` *before* flipping the row to `answered`
+with the answer hash, path and the reply's numbers in one transaction.
+
+**Rejection behavior** - ignored (each file logged once, then kept in the
+seen set under the `service_settings` key `home_gpu.collect.seen_reply_files`,
+bounded at 4096 names, so a repeated copy is skipped silently):
+
+- unknown job ids and replies with a malformed `reply_to`;
+- malformed replies (missing `status`/`model` or non-numeric metrics);
+- answers over the 256 KiB UTF-8 cap;
+- repeated replies for an already answered row;
+- replies for jobs whose deadline has passed (the row becomes `expired`, the
+  reply is never claimed).
+
+## 3. Hard limits, fallback behavior and the savings number
+
+**Hard limits:**
+
+- **No inbound connections.** The PC never accepts inbound connections:
+  llama-server binds to `127.0.0.1` only, and the only channel between the PC
+  and the VM is the mailbox git repository over outbound HTTPS to GitHub.
+- **No company data.** Only public, repo-relative payloads leave the VM: the
+  64 KiB cap, no absolute paths, no `..` segments, no URLs except this repo on
+  GitHub, and the mailbox secret scanner all run in `check_payload`
+  (`modules/home_gpu/jobs.py`) before a job file is written.
+- **The PC may be off.** Nothing on the VM ever blocks on the PC.
+  `pc_is_off` (`modules/home_gpu/fallback.py`) counts the PC as off when no
+  job has been `answered` in the last 24 h while there is older submitted work
+  as evidence; a fresh queue with in-flight jobs is not "off".
+
+**Fallback behavior** - the canonical entry point is
+`modules/home_gpu.fallback.submit_job`. When the PC counts as off it returns
+`"fallback"` at once and writes nothing of the caller's job to the mailbox:
+
+- batch kinds (`hunk_replay`, `bakeoff_prompt` - `BATCH_KINDS`) are enqueued on
+  the VM local path (`local_llm_jobs` with role `home_gpu`) and run only inside
+  the night window `NEXUS_HOME_GPU_VM_HOURS` (default `"0-6"` UTC, start
+  inclusive / end exclusive) while the VM is idle; the row is recorded as
+  `fallback`;
+- interactive kinds (`chat_completion`, `code_draft`, `review_draft`) are
+  recorded as `home_gpu_expired` and dropped;
+- while the PC counts as off, one tiny liveness probe (kind `chat_completion`,
+  payload `{"kind": "pc_probe", "text": "ping"}`) is still sent to the PC at
+  most once per `NEXUS_HOME_GPU_PC_PROBE_HOURS` (default 6 h); once it is
+  answered, `pc_is_off` flips back to false and ordinary submissions go to the
+  GPU again;
+- `queued` rows whose deadline passes become `expired` (`expire_jobs` runs on
+  every mailbox poll), so a final queued job cannot stay queued indefinitely.
+
+**Where the savings number appears** - `GET /status` includes a `home_gpu`
+block (`chat.py` `build_status()` -> `home_gpu_status()` in
+`modules/home_gpu/fallback.py`): `enabled`, `available`, `pc_off`,
+`vm_window` and `savings`. The savings number is
+`home_gpu.savings.vm_seconds_saved` in the `/status` response: the completion
+tokens of jobs `answered` on the PC within the last 7 days divided by the
+measured VM generation rate (the latest `LocalModelRates` generation figure,
+default ~2.6 tok/s), i.e. the VM seconds those tokens would have taken. The
+block also reports `answered_jobs`, `completion_tokens`, `pc_seconds`,
+`total_jobs`, `expired_or_fallback_jobs` and `expired_or_fallback_share`.
+
+## Environment variables read by `modules/home_gpu`
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `NEXUS_HOME_GPU` | off | Master switch; only `1` enables the lane (`jobs.home_gpu_enabled`) |
+| `NEXUS_HOME_GPU_VM_HOURS` | `0-6` | Night window ("start-end" UTC hours) for VM-run fallback jobs |
+| `NEXUS_HOME_GPU_PC_PROBE_HOURS` | `6` | Hours between liveness probes while the PC counts as off |
+
+`tests/test_home_gpu_doc.py` keeps this document in step with the code: every
+job kind in `ALLOWED_KINDS` and every environment variable read by
+`modules/home_gpu` must be named here.
