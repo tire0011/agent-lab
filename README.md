@@ -555,6 +555,8 @@ command output. `./scripts/nexus-logs.ps1` displays this same model.
 - `DECISIONS.md` - decision log
 - `COSTS.md` - budget and cost tracking policy
 - `OPERATIONS.md` - operational runbook
+- `docs/home-gpu.md` - home-GPU lane: exact owner steps on the PC, the
+  `batch_job` reply contract, hard limits, fallback and the `/status` savings
 
 ## API CLI client
 

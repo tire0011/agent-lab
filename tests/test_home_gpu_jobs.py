@@ -159,6 +159,54 @@ def test_commit_failure_raises(enabled, mailbox, monkeypatch):
         submit_job("bakeoff_prompt", {"p": "x"}, mailbox_dir=mailbox, commit=True)
 
 
+def test_retry_with_same_job_id_after_push_failure_republishes_once(
+    enabled, mailbox, git_calls, monkeypatch
+):
+    """A push that fails halfway (file committed, push refused) is reported
+    via ``pushed=False``; a retry under the same job id republishes the same
+    file - one inbox file, identical bytes, no duplicate."""
+    monkeypatch.setattr(mailbox_core, "git_push", lambda repo: False)
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    first = submit_job("code_draft", {"p": "x"}, mailbox_dir=mailbox, commit=True,
+                       job_id="hg-retry-push", now=now)
+    assert first.committed and not first.pushed
+    assert _inbox_files(mailbox) == [mailbox / "inbox" / "hg-retry-push.md"]
+    first_text = first.path.read_text(encoding="utf-8")
+
+    monkeypatch.setattr(mailbox_core, "git_push", lambda repo: True)
+    second = submit_job("code_draft", {"p": "x"}, mailbox_dir=mailbox, commit=True,
+                        job_id="hg-retry-push", now=now)
+    assert second.job_id == first.job_id
+    assert second.committed and second.pushed
+    assert _inbox_files(mailbox) == [mailbox / "inbox" / "hg-retry-push.md"]
+    assert second.path.read_text(encoding="utf-8") == first_text
+
+
+def test_retry_with_same_job_id_after_commit_failure_leaves_one_file(
+    enabled, mailbox, monkeypatch
+):
+    """A commit that fails after the file was written raises; the retry with
+    the same job id succeeds and still leaves exactly one inbox file."""
+    monkeypatch.setattr(mailbox_core, "git_add_and_commit", lambda *a, **k: False)
+    monkeypatch.setattr(mailbox_core, "git_push", _no_real_git)
+    with pytest.raises(HomeGpuJobError):
+        submit_job("code_draft", {"p": "x"}, mailbox_dir=mailbox, commit=True,
+                   job_id="hg-retry-commit")
+    # The file landed before the failed commit - the half-completed attempt.
+    assert _inbox_files(mailbox) == [mailbox / "inbox" / "hg-retry-commit.md"]
+
+    monkeypatch.setattr(
+        mailbox_core,
+        "git_add_and_commit",
+        lambda repo, files, message, extra_allowed_prefixes=None: True,
+    )
+    monkeypatch.setattr(mailbox_core, "git_push", lambda repo: True)
+    job = submit_job("code_draft", {"p": "x"}, mailbox_dir=mailbox, commit=True,
+                     job_id="hg-retry-commit")
+    assert job.committed and job.pushed
+    assert _inbox_files(mailbox) == [mailbox / "inbox" / "hg-retry-commit.md"]
+
+
 @pytest.mark.parametrize("kind", sorted(jobs.ALLOWED_KINDS))
 def test_every_allowed_kind(enabled, mailbox, git_calls, kind):
     job = submit_job(kind, {"p": "x"}, mailbox_dir=mailbox, commit=False)
