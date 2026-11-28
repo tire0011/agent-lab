@@ -60,7 +60,8 @@ Everything is behind `NEXUS_HOME_GPU=1` and **off by default**.
 ## 2. The `batch_job` reply contract
 
 Taken from `modules/home_gpu/jobs.py` (submit side) and
-`modules/home_gpu/collect.py` (collect side).
+`modules/home_gpu/collect.py` (collect side). The contract has four fields:
+**`reply_to`**, **`kind`**, the **answer body** and the **size cap**.
 
 **Job file** - Nexus writes `<mailbox>/inbox/<job_id>.md`:
 
@@ -77,9 +78,14 @@ input_sha256: <sha256 of the body>
 <payload as deterministic JSON>
 ```
 
-- `kind` is one of `ALLOWED_KINDS` in `modules/home_gpu/jobs.py`:
+- **`kind`** is a required front-matter field of the job the reply answers.
+  Its accepted values are exactly `ALLOWED_KINDS` in `modules/home_gpu/jobs.py`:
   `chat_completion`, `hunk_replay`, `bakeoff_prompt`, `review_draft`,
-  `code_draft`. Anything else is rejected before anything is written.
+  `code_draft`. The kind names the job: it is stored in the `kind` column of
+  the `home_gpu_jobs` row that the reply answers (and is returned by
+  `GET /home-gpu/jobs`), and the PC's `batch_job` handler dispatches on it.
+  Rejection behavior: any other value raises `HomeGpuJobError` in `submit_job`
+  *before anything is written* - no row, no mailbox file.
 - The payload body is deterministic JSON (sorted keys, 2-space indent) and is
   capped at `MAX_PAYLOAD_BYTES` = 64 KiB. `check_payload` only lets public,
   repo-relative data through: no absolute path, no `..` path segment, no URL
@@ -103,20 +109,33 @@ seconds: <float>
 <answer text>
 ```
 
-- `reply_to` carries the job id; `in_reply_to` is **not** used - a reply
-  without `reply_to` is not a home-GPU reply.
-- The answer body is everything after the front matter, capped at
-  `MAX_ANSWER_BYTES` = 256 KiB UTF-8 (`modules/home_gpu/collect.py`); larger
-  answers are ignored.
+- **`reply_to`** carries the job id of the job being answered - the job whose
+  front matter carried the `kind` above; `in_reply_to` is **not** used, a
+  reply without `reply_to` is not a home-GPU reply and is skipped.
+- **Answer body** - everything after the reply's front matter. **Size cap**:
+  the answer is capped at `MAX_ANSWER_BYTES` = 256 KiB UTF-8
+  (`modules/home_gpu/collect.py`); larger answers are ignored.
 - `status`, `model`, `prompt_tokens`, `completion_tokens` and `seconds` are
   required and must be present and numeric (non-negative tokens, finite
   non-negative seconds), otherwise the reply is ignored as malformed.
+- The reply does not repeat `kind`: matching is by `reply_to` alone, and any
+  extra front-matter key in a reply (a `kind` echo included) is ignored by
+  the collector.
 
 **Collection** - `collect_replies` runs in the mailbox poll when
 `NEXUS_HOME_GPU=1`. It matches each outbox reply's `reply_to` to a `queued`
 `home_gpu_jobs` row, writes the answer atomically (temp file plus rename) to
 `<state_dir>/home_gpu/<job_id>.txt` *before* flipping the row to `answered`
 with the answer hash, path and the reply's numbers in one transaction.
+
+**Interrupted, crashed, half-done or repeated runs** - the write order makes
+each of these safe: a crash between the answer-file write and the row update
+leaves an orphan file that the next run safely *replaces* (the atomic
+tmp-plus-rename write); a row update that fails after the file landed has the
+orphan removed again before the error propagates, and the file is not marked
+seen, so the next tick retries it from scratch; a repeated reply for an
+already answered row never overwrites the winner. Running collection twice
+over the same outbox is idempotent.
 
 **Rejection behavior** - ignored (each file logged once, then kept in the
 seen set under the `service_settings` key `home_gpu.collect.seen_reply_files`,
