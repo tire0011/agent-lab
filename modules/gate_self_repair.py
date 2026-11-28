@@ -1,0 +1,403 @@
+"""#851 (part 2a of #730): detect a repeated timing-check host blocker and persist the switch-off state.
+
+The timing local repair (#711) spends a local coding round whenever an
+experiment ends ``failed`` with a drift-only timing-check verdict. When the
+*same* timing-check failure ends the last ``REPEAT_WINDOW`` finished
+experiments, no single change caused it - the host did (a wall-clock budget
+this machine cannot meet under the drift fixture, say) - so repairing it
+experiment by experiment cannot help. This module detects that repetition and
+persists a durable switch-off state; part 2b reads it to switch the self-repair
+off.
+
+Only finished (terminal) experiments count: a run still in
+``queued``/``implementing``/``verifying`` has no outcome yet. The window is
+the last ``REPEAT_WINDOW`` terminal rows, and *every* row in it must have
+status ``failed`` - a ``needs_review`` row (for example a timing failure whose
+GitHub diagnostics update raised and whose error was rewritten to
+``...; GitHub verification update failed: ...``) keeps the timing prefix but
+is a review, not a failure, and breaks the streak. A "timing check failure"
+is a ``failed`` experiment error starting with
+``modules.timing_check.TIMING_SENSITIVE_PREFIX``; a fail-closed check
+(``timing check failed closed: ...``, status ``needs_review``) never counts.
+Two failures are "the same" when they flag the same set of complete pytest
+node ids, regardless of order or the ``; hint:`` suffix; the signature is the
+JSON encoding of the sorted id list, so parameter ids containing ``;`` or
+``,`` (``test_clock[slow;1]``) stay distinct and complete. Errors whose id
+boundaries cannot be recovered unambiguously (a stray second hint marker, an
+id split across the joiner leaving unbalanced brackets) are treated as *not*
+a timing failure, so ambiguous legacy errors can never switch repair off.
+
+The switch-off state lives in the ``service_settings`` table of the run-store
+database, so it survives restarts and is shared by every process opening the
+same database. The window scan, the state read, and the setting update run in
+one SQLite write transaction (rolled back on any failure), so an older scan
+can never persist its outcome after a newer scan already processed a different
+one. When the last finished window no longer repeats one failure, the state is
+cleared again (reset). An unreadable or incomplete stored value counts as not
+switched off: a corrupt gate must not silently disable self-repair.
+
+The terminal status strings mirror ``modules.experiment_service.models`` and
+are kept local on purpose, so this leaf module never imports the experiment
+service package.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any
+
+from modules.run_store import DEFAULT_DB_PATH, get_setting, init_db
+from modules.timing_check import TIMING_SENSITIVE_PREFIX
+
+# How many of the most recently finished experiments must share one timing
+# failure before the self-repair switch-off state is persisted.
+REPEAT_WINDOW = 3
+
+# ``service_settings`` key holding the JSON switch-off state.
+SETTING_KEY = "gate_self_repair.switch_off"
+
+# Only a run that ended ``failed`` carries a timing-check *failure*; every
+# other terminal status (needs_review included) breaks the streak.
+STATUS_FAILED = "failed"
+
+_TERMINAL_STATUSES = (
+    "rejected", "succeeded", "failed", "timed_out", "needs_review",
+    "cancelled", "interrupted",
+)
+
+# Wire format of a timing failure (see
+# modules/experiment_service/service_parts/verification.py):
+# ``timing_sensitive: <id>, <id>; hint: <text>``.
+_HINT_SEPARATOR = "; hint: "
+_ID_SEPARATOR = ", "
+
+_SAVEPOINT = "gate_self_repair"
+
+
+def _utcnow_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _validate_window(window: int) -> int:
+    """A scan window must be a positive integer; anything else is a bug, not an empty scan."""
+    if isinstance(window, bool) or not isinstance(window, int) or window <= 0:
+        raise ValueError(f"window must be a positive integer, got {window!r}")
+    return window
+
+
+@dataclass(frozen=True, slots=True)
+class BlockerDetection:
+    """Outcome of scanning the last finished experiments for a repeated blocker."""
+
+    triggered: bool
+    signature: str | None = None
+    # Newest first; the scanned window even when not triggered.
+    experiment_ids: tuple[str, ...] = ()
+    statuses: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class GateSelfRepairResult:
+    """Result of :func:`check_and_persist_conn` / :func:`check_and_persist`."""
+
+    triggered: bool
+    signature: str | None
+    experiment_ids: tuple[str, ...]
+    # Persisted switch-off state after the call.
+    switched_off: bool
+    # Whether the call changed the persisted record: created it, replaced it
+    # with different evidence, or removed it. An identical retry changes
+    # nothing and reports False.
+    changed: bool
+
+
+def _unbalanced_brackets(test_id: str) -> bool:
+    return test_id.count("[") != test_id.count("]")
+
+
+def timing_failure_signature(error: str | None) -> str | None:
+    """The normalized signature of a timing-check failure error, else None.
+
+    The signature is the JSON array of the flagged test ids, sorted and
+    deduplicated, so the same failure written in a different order still
+    matches and the ``; hint:`` suffix is ignored. Complete node ids are
+    preserved: the hint is split off only at the literal ``"; hint: "``
+    marker and ids only at the ``", "`` joiner the producer uses, so a
+    parameter id such as ``test_clock[slow;1]`` or ``test_clock[slow,1]``
+    stays whole and distinct from ``test_clock[slow;2]``. Errors whose id
+    boundaries cannot be recovered - a second hint marker inside the text, an
+    id that the joiner split into unbalanced bracket pieces, or an empty id -
+    are ambiguous legacy errors and conservatively give None, as does
+    anything that does not start with the timing-sensitive prefix (including
+    fail-closed ``needs_review`` errors).
+    """
+    if not error or not error.startswith(TIMING_SENSITIVE_PREFIX):
+        return None
+    body = error[len(TIMING_SENSITIVE_PREFIX):]
+    if body.count(_HINT_SEPARATOR) > 1:
+        return None
+    ids_part = body.split(_HINT_SEPARATOR, 1)[0]
+    ids = ids_part.split(_ID_SEPARATOR)
+    if any(not test_id for test_id in ids):
+        return None
+    if any(_unbalanced_brackets(test_id) for test_id in ids):
+        return None
+    return json.dumps(sorted(set(ids)), separators=(",", ":"))
+
+
+def finished_experiments(
+    conn: sqlite3.Connection, limit: int = REPEAT_WINDOW
+) -> list[tuple[str, str, str | None]]:
+    """The last *limit* finished experiments as ``(id, status, error)``, newest first.
+
+    "Finished" means a terminal status; runs still active are not outcomes
+    and never appear. All terminal statuses are returned - a non-``failed``
+    terminal row must stay in the window so it can break a failure streak.
+    Ordering is by end time (falling back to creation time for legacy rows),
+    newest first, with the id as tiebreak - the same ordering convention as
+    ``ExperimentService.list_experiments``.
+    """
+    limit = _validate_window(limit)
+    placeholders = ", ".join("?" for _ in _TERMINAL_STATUSES)
+    rows = conn.execute(
+        f"""
+        SELECT id, status, error FROM experiments
+        WHERE status IN ({placeholders})
+        ORDER BY COALESCE(ended_at, created_at) DESC, id DESC
+        LIMIT ?
+        """,
+        (*_TERMINAL_STATUSES, limit),
+    ).fetchall()
+    return [(row[0], row[1], row[2]) for row in rows]
+
+
+def detect_repeated_blocker(
+    conn: sqlite3.Connection, window: int = REPEAT_WINDOW
+) -> BlockerDetection:
+    """Whether the last *window* finished experiments all ended ``failed`` with
+    the same timing-check failure.
+
+    Triggers only when exactly the last *window* finished rows exist (fewer
+    says nothing), every one has status ``failed``, every one carries a
+    timing-check failure, and all signatures are identical. Any other terminal
+    row in the window (``needs_review``, ``succeeded``, ...) breaks the
+    streak. Non-finished experiments are ignored by the query, so they neither
+    count toward the window nor break it.
+    """
+    window = _validate_window(window)
+    rows = finished_experiments(conn, window)
+    ids = tuple(row[0] for row in rows)
+    statuses = tuple(row[1] for row in rows)
+    if len(rows) < window:
+        return BlockerDetection(False, None, ids, statuses)
+    if any(status != STATUS_FAILED for status in statuses):
+        return BlockerDetection(False, None, ids, statuses)
+    signatures = [timing_failure_signature(row[2]) for row in rows]
+    if any(signature is None for signature in signatures):
+        return BlockerDetection(False, None, ids, statuses)
+    first = signatures[0]
+    if all(signature == first for signature in signatures):
+        return BlockerDetection(True, first, ids, statuses)
+    return BlockerDetection(False, None, ids, statuses)
+
+
+def _is_valid_switch_off_record(data: Any) -> bool:
+    """A stored record only counts when every required field is present and typed."""
+    return (
+        isinstance(data, dict)
+        and data.get("switched_off") is True
+        and isinstance(data.get("signature"), str)
+        and bool(data["signature"])
+        and isinstance(data.get("experiment_ids"), list)
+        and bool(data["experiment_ids"])
+        and all(isinstance(experiment_id, str) and experiment_id for experiment_id in data["experiment_ids"])
+        and isinstance(data.get("detected_at"), str)
+        and bool(data["detected_at"])
+    )
+
+
+def read_switch_off_state(conn: sqlite3.Connection) -> dict[str, Any] | None:
+    """The persisted switch-off record, or None when self-repair is not switched off.
+
+    A stored value that is not a complete, valid record counts as not switched
+    off: a corrupt gate must not silently disable self-repair.
+    """
+    raw = get_setting(conn, SETTING_KEY)
+    if raw is None:
+        return None
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return None
+    if _is_valid_switch_off_record(data):
+        return data
+    return None
+
+
+def is_switched_off(conn: sqlite3.Connection) -> bool:
+    """Whether the persisted switch-off state is active on this connection."""
+    return read_switch_off_state(conn) is not None
+
+
+def _switch_off_record(detection: BlockerDetection, timestamp: str) -> dict[str, Any]:
+    return {
+        "switched_off": True,
+        "signature": detection.signature,
+        "experiment_ids": list(detection.experiment_ids),
+        "detected_at": timestamp,
+    }
+
+
+def _write_switch_off_record(conn: sqlite3.Connection, record: dict[str, Any]) -> None:
+    """Upsert the record without committing; the caller owns the transaction."""
+    conn.execute(
+        """
+        INSERT INTO service_settings (key, value, updated_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+        """,
+        (SETTING_KEY, json.dumps(record), record["detected_at"]),
+    )
+
+
+def _delete_switch_off(conn: sqlite3.Connection) -> bool:
+    """Remove the setting row without committing; True when a row was removed."""
+    cursor = conn.execute("DELETE FROM service_settings WHERE key = ?", (SETTING_KEY,))
+    return cursor.rowcount > 0
+
+
+def persist_switch_off(
+    conn: sqlite3.Connection, detection: BlockerDetection, *, now: str | None = None
+) -> dict[str, Any]:
+    """Write the switch-off state for a triggered *detection*; returns the record.
+
+    A non-triggered detection is rejected before anything is written: only a
+    repeated blocker may switch the self-repair off.
+    """
+    if not detection.triggered:
+        raise ValueError("only a triggered detection can be persisted as switched off")
+    if not detection.signature:
+        raise ValueError("a triggered detection must carry a signature")
+    record = _switch_off_record(detection, now or _utcnow_iso())
+    _write_switch_off_record(conn, record)
+    conn.commit()
+    return record
+
+
+def clear_switch_off(conn: sqlite3.Connection) -> bool:
+    """Remove any persisted switch-off state; True when a row was removed.
+
+    A single DELETE decides: its rowcount says whether a state was present, so
+    no separate read can disagree with the removal.
+    """
+    removed = _delete_switch_off(conn)
+    conn.commit()
+    return removed
+
+
+def _begin_write_transaction(conn: sqlite3.Connection) -> bool:
+    """Start the scan+read+write transaction; True when this call owns it.
+
+    ``BEGIN IMMEDIATE`` takes the write lock up front, so a concurrent scan on
+    another connection cannot interleave between the window read and the
+    setting write (an older scan can never persist after a newer one). When
+    the caller already has a transaction open, a SAVEPOINT nests inside it.
+    """
+    if conn.in_transaction:
+        conn.execute(f"SAVEPOINT {_SAVEPOINT}")
+        return False
+    conn.execute("BEGIN IMMEDIATE")
+    return True
+
+
+def _finish_write_transaction(conn: sqlite3.Connection, owns: bool) -> None:
+    if owns:
+        conn.commit()
+    else:
+        conn.execute(f"RELEASE SAVEPOINT {_SAVEPOINT}")
+
+
+def _abort_write_transaction(conn: sqlite3.Connection, owns: bool) -> None:
+    if owns:
+        conn.rollback()
+    else:
+        conn.execute(f"ROLLBACK TO SAVEPOINT {_SAVEPOINT}")
+        conn.execute(f"RELEASE SAVEPOINT {_SAVEPOINT}")
+
+
+def check_and_persist_conn(
+    conn: sqlite3.Connection, *, window: int = REPEAT_WINDOW, now: str | None = None
+) -> GateSelfRepairResult:
+    """Detect a repeated timing-check blocker on *conn* and persist the state.
+
+    *conn* must come from :func:`modules.run_store.init_db` (the experiments
+    and service_settings tables exist there). The window scan, the state read,
+    and the setting update run in one write transaction; any failure rolls the
+    whole transaction back, so a crash or interruption halfway leaves the
+    previously persisted state untouched. When the last *window* finished
+    experiments share one timing-check failure, the switch-off state is
+    written - but an identical retry (same signature and experiment ids)
+    preserves the existing record, timestamps included, and reports
+    ``changed=False``. When they do not and a valid state was persisted
+    before, it is cleared - the blocker no longer repeats, so the gate resets.
+    """
+    window = _validate_window(window)
+    timestamp = now or _utcnow_iso()
+    owns: bool | None = None
+    try:
+        owns = _begin_write_transaction(conn)
+        detection = detect_repeated_blocker(conn, window=window)
+        existing = read_switch_off_state(conn)
+        if detection.triggered:
+            record = _switch_off_record(detection, timestamp)
+            identical = (
+                existing is not None
+                and existing.get("signature") == record["signature"]
+                and existing.get("experiment_ids") == record["experiment_ids"]
+            )
+            if not identical:
+                _write_switch_off_record(conn, record)
+            changed = not identical
+        elif existing is not None:
+            changed = _delete_switch_off(conn)
+        else:
+            changed = False
+        _finish_write_transaction(conn, owns)
+    except BaseException:
+        if owns is not None:
+            _abort_write_transaction(conn, owns)
+        raise
+    return GateSelfRepairResult(
+        triggered=detection.triggered,
+        signature=detection.signature,
+        experiment_ids=detection.experiment_ids,
+        switched_off=detection.triggered,
+        changed=changed,
+    )
+
+
+def check_and_persist(
+    db_path: str = DEFAULT_DB_PATH, *, window: int = REPEAT_WINDOW, now: str | None = None
+) -> GateSelfRepairResult:
+    """Open *db_path*, then :func:`check_and_persist_conn` on it."""
+    conn = init_db(db_path)
+    try:
+        return check_and_persist_conn(conn, window=window, now=now)
+    finally:
+        conn.close()
+
+
+def is_switched_off_at(db_path: str = DEFAULT_DB_PATH) -> bool:
+    """Whether the switch-off state is persisted in the database at *db_path*.
+
+    This is the read side for part 2b: any process can ask whether the
+    self-repair switch is off without constructing an ExperimentService.
+    """
+    conn = init_db(db_path)
+    try:
+        return is_switched_off(conn)
+    finally:
+        conn.close()
