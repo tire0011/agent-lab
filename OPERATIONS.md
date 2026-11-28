@@ -622,7 +622,9 @@ given file text, such as SEARCH blocks. The setting is off by default.
 
 The setup writes `DRAFT_MODEL`/`DRAFT_MAX`/`DRAFT_MIN` to
 `/etc/agent-lab/llama.env`. From those keys, `nexus-llama-start` adds
-`--model-draft <file> --draft-max 16 --draft-min 4`. If the draft file is
+`--model-draft <file> --spec-draft-n-max 16 --spec-draft-n-min 4` (current
+llama.cpp builds removed `--draft-max`/`--draft-min` in favour of the
+`--spec-draft-n-*` names). If the draft file is
 missing, `nexus-llama-start` starts without it and logs a warning. The
 `fetch-draft-model.sh` script checks the download against `DRAFT_MODEL_SHA256`
 if that is set. Otherwise it uses the sha256 that huggingface.co sends in
@@ -636,6 +638,44 @@ keeps a rolling `draft_acceptance_rate`. The bench output includes
 success at 1.4 or above and a negative result below 1.2. Compare
 `memory.before`/`after` with `free -m`. After a switch, delete the rates file:
 the old rates were measured without a draft.
+
+### Draftless n-gram speculative decoding (#865)
+
+llama-server can also speculate without a draft model: `--spec-type
+ngram-simple` / `ngram-mod` guess tokens from n-gram matches in the recent
+context, which is exactly the code-refactoring / SEARCH-REPLACE case. No extra
+model and no extra RAM, which matters on the 2 vCPU / 8 GB VM. Off by default.
+Set the keys in `/etc/agent-lab/llama.env` (or via
+`nexus-llama-model switch SPEC_TYPE=ngram-simple`):
+
+    SPEC_TYPE=ngram-simple          # empty/absent = off
+    SPEC_DRAFT_N_MAX=16             # optional, default 16
+    SPEC_DRAFT_N_MIN=4              # optional, default 4
+    SPEC_NGRAM_MOD_N_MIN=           # optional; unset = llama-server default
+    SPEC_NGRAM_MOD_N_MAX=
+    SPEC_NGRAM_MOD_N_MATCH=
+    SPEC_NGRAM_SIMPLE_SIZE_N=
+    SPEC_NGRAM_SIMPLE_SIZE_M=
+    SPEC_NGRAM_SIMPLE_MIN_HITS=
+
+`nexus-llama-start` passes a non-empty `SPEC_TYPE` through as
+`--spec-type <value> --spec-draft-n-max 16 --spec-draft-n-min 4` plus every
+set `SPEC_NGRAM_*` key (`--spec-ngram-mod-n-min` etc.); unset n-gram keys keep
+llama-server's own defaults. Flag names are build-specific — check
+`llama-server --help` first; current builds removed `--draft-max`/`--draft-min`
+and `--spec-ngram-size-*`. When `SPEC_TYPE` is set it wins over `DRAFT_MODEL`.
+Measure with `scripts/bench_local_speed.py`:
+
+    python scripts/bench_local_speed.py --url http://127.0.0.1:8080 > /tmp/no-spec.json
+    sudo nexus-llama-model switch SPEC_TYPE=ngram-simple
+    python scripts/bench_local_speed.py --url http://127.0.0.1:8080 --baseline /tmp/no-spec.json --label ngram-simple
+    sudo nexus-llama-model switch SPEC_TYPE=ngram-mod
+    python scripts/bench_local_speed.py --url http://127.0.0.1:8080 --baseline /tmp/no-spec.json --label ngram-mod
+    sudo nexus-llama-model switch SPEC_TYPE=        # back off
+
+Success is `speedup.edit >= 1.4`, a negative result below 1.2; also compare
+`draft_acceptance_rate` (llama-server reports `draft_n`/`draft_n_accepted` for
+n-gram speculation too) and `memory.before`/`after`.
 
 ## Known limitations
 

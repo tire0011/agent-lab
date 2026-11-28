@@ -95,8 +95,10 @@ class SetupExecStartTests(unittest.TestCase):
         self._setup(LLAMA_DRAFT_MODEL_FILE=DRAFT)
         args = self._exec_start()
         i = args.index("--model-draft")
+        # --draft-max/--draft-min were removed in current llama.cpp builds; the
+        # renamed flags are --spec-draft-n-max/--spec-draft-n-min.
         self.assertEqual(args[i:i + 6], ["--model-draft", str(self.models / DRAFT),
-                                         "--draft-max", "16", "--draft-min", "4"])
+                                         "--spec-draft-n-max", "16", "--spec-draft-n-min", "4"])
 
     def test_a_full_path_inside_the_model_dir_works(self):
         (self.models / DRAFT).write_text("draft")
@@ -128,7 +130,7 @@ class SetupExecStartTests(unittest.TestCase):
         self.assertNotIn("DRAFT_MAX=8", conf)
         args = self._exec_start()
         self.assertIn("16384", args)
-        self.assertEqual(args[args.index("--draft-max") + 1], "16")
+        self.assertEqual(args[args.index("--spec-draft-n-max") + 1], "16")
 
     def test_explicit_empty_or_missing_draft_removes_preexisting_draft_keys(self):
         self.conf.parent.mkdir(parents=True)

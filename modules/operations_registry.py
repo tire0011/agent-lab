@@ -40,7 +40,13 @@ LLAMA_MODEL_COMMAND = ("sudo", "-n", "/usr/local/sbin/nexus-llama-model")
 _HF_REPO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$")
 _GGUF_FILE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,120}\.gguf$")
 _LLAMA_SWITCH_KEYS = {"model": "MODEL", "draft_model": "DRAFT_MODEL", "draft_max": "DRAFT_MAX",
-                      "draft_min": "DRAFT_MIN", "ctx": "CTX", "threads": "THREADS", "parallel": "PARALLEL"}
+                      "draft_min": "DRAFT_MIN", "ctx": "CTX", "threads": "THREADS", "parallel": "PARALLEL",
+                      "spec_type": "SPEC_TYPE", "spec_draft_n_max": "SPEC_DRAFT_N_MAX",
+                      "spec_draft_n_min": "SPEC_DRAFT_N_MIN", "spec_ngram_mod_n_min": "SPEC_NGRAM_MOD_N_MIN",
+                      "spec_ngram_mod_n_max": "SPEC_NGRAM_MOD_N_MAX", "spec_ngram_mod_n_match": "SPEC_NGRAM_MOD_N_MATCH",
+                      "spec_ngram_simple_size_n": "SPEC_NGRAM_SIMPLE_SIZE_N",
+                      "spec_ngram_simple_size_m": "SPEC_NGRAM_SIMPLE_SIZE_M",
+                      "spec_ngram_simple_min_hits": "SPEC_NGRAM_SIMPLE_MIN_HITS"}
 _PACKAGE_NAME = re.compile(r"^[a-z0-9][a-z0-9+.-]{1,62}$")
 MACHINE_REBOOT_COMMAND = ("sudo", "-n", "systemd-run", "--collect", "--on-active=60", "systemctl", "reboot")
 # Experiment statuses that a reboot would interrupt. Queued work has not
@@ -399,6 +405,15 @@ class OperationsRegistry:
                     OperationArgSpec("draft_model", "string", "Draft-Modell für Speculative Decoding; leer schaltet es ab."),
                     OperationArgSpec("draft_max", "integer", "Höchstzahl Draft-Tokens (1-64)."),
                     OperationArgSpec("draft_min", "integer", "Mindestzahl Draft-Tokens (0-64)."),
+                    OperationArgSpec("spec_type", "string", "Draftless Speculative Decoding (#865), z.B. ngram-simple oder ngram-mod; leer schaltet es ab."),
+                    OperationArgSpec("spec_draft_n_max", "integer", "Höchstzahl Spec-Tokens (1-64)."),
+                    OperationArgSpec("spec_draft_n_min", "integer", "Mindestzahl Spec-Tokens (1-64)."),
+                    OperationArgSpec("spec_ngram_mod_n_min", "integer", "ngram-mod: Mindestzahl Ngram-Tokens."),
+                    OperationArgSpec("spec_ngram_mod_n_max", "integer", "ngram-mod: Höchstzahl Ngram-Tokens."),
+                    OperationArgSpec("spec_ngram_mod_n_match", "integer", "ngram-mod: Lookup-Länge."),
+                    OperationArgSpec("spec_ngram_simple_size_n", "integer", "ngram-simple: Ngram-Größe N (Lookup)."),
+                    OperationArgSpec("spec_ngram_simple_size_m", "integer", "ngram-simple: Ngram-Größe M (Draft)."),
+                    OperationArgSpec("spec_ngram_simple_min_hits", "integer", "ngram-simple: Mindest-Treffer."),
                     OperationArgSpec("ctx", "integer", "Kontextgröße in Tokens (512-65536)."),
                     OperationArgSpec("threads", "integer", "CPU-Threads."),
                     OperationArgSpec("parallel", "integer", "Parallele Slots (1-4)."),
@@ -1160,7 +1175,7 @@ class OperationsRegistry:
         pairs = []
         for key, value in args.items():
             text = "" if value is None else str(value)
-            if not re.fullmatch(r"[A-Za-z0-9_.-]{0,124}", text):
+            if not re.fullmatch(r"[A-Za-z0-9_.,-]{0,124}", text):
                 raise OperationValidationError(f"llama_model_switch: ungültiger Wert für {key}.")
             pairs.append(f"{_LLAMA_SWITCH_KEYS[key]}={text}")
         result = self._run_command([*LLAMA_MODEL_COMMAND, "switch", *pairs], timeout=300)
