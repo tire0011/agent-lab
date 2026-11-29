@@ -389,6 +389,7 @@ def init_db(db_path: str = DEFAULT_DB_PATH) -> sqlite3.Connection:
     _migrate_local_replays(conn)
     _migrate_known_drift_tests(conn)
     _migrate_experiment_lessons(conn)
+    _migrate_failure_triage(conn)
     conn.commit()
     with conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -416,6 +417,34 @@ def _migrate_experiment_lessons(conn: sqlite3.Connection) -> None:
     from modules.experiment_lessons import ensure_schema
 
     ensure_schema(conn)
+
+
+def _migrate_failure_triage(conn: sqlite3.Connection) -> None:
+    """#873 (part 3 of #727): triaged failure groups of a fail-closed timing check.
+
+    The UNIQUE constraint enforces one row per (experiment, signature).
+    The migration is safe to run repeatedly.
+    """
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS failure_triage (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            experiment_id TEXT NOT NULL,
+            signature TEXT NOT NULL,
+            count INTEGER NOT NULL,
+            label TEXT NOT NULL,
+            why TEXT NULL,
+            created_at TEXT NOT NULL,
+            UNIQUE(experiment_id, signature),
+            FOREIGN KEY (experiment_id) REFERENCES experiments(id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_failure_triage_created
+            ON failure_triage(created_at DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_failure_triage_experiment
+            ON failure_triage(experiment_id);
+        """
+    )
 
 
 def _backfill_run_costs_once(conn: sqlite3.Connection) -> None:

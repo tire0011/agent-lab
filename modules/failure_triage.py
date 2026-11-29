@@ -383,6 +383,8 @@ def triage(
     groups: Iterable[FailureGroup | TriageGroup],
     changed_files: Iterable[str],
     client: Any | None = None,
+    *,
+    worktree_path: str | Path | None = None,
 ) -> list[TriageResult]:
     """Label each failure group ``host_blocker`` / ``experiment_fault`` / ``unclear``.
 
@@ -398,14 +400,14 @@ def triage(
 
     Groups are ``group_failures`` output, optionally with a ``tails`` mapping
     per group for the sample tails in the prompt. The result list keeps the
-    input order. Not wired into verification yet (a later part of #727 does
-    that). Do not call from inside a running event loop.
+    input order. Resolve test imports from worktree_path when provided.
+    Do not call from inside a running event loop.
     """
     group_list = list(groups)
     changed = [str(path) for path in changed_files]
     changed_paths = set(changed)
     changed_modules = _changed_module_names(changed)
-    repo = Path.cwd()
+    repo = Path(worktree_path) if worktree_path is not None else Path.cwd()
     results: list[TriageResult | None] = [None] * len(group_list)
     pending: list[int] = []
     for index, group in enumerate(group_list):

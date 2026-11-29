@@ -45,6 +45,7 @@ LONG_FAILURE = (
 
 def _repo(tmp_path: Path, name: str, source: str) -> Path:
     (tmp_path / "tests").mkdir(exist_ok=True)
+    (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
     (tmp_path / "tests" / name).write_text(source, encoding="utf-8")
     return tmp_path
 
@@ -223,7 +224,10 @@ def test_failed_closed_without_control_carries_drift_tails(service):
     run = _fake_run({b: "drift b"}, {}, "error")
     with patch("modules.timing_check.run_timing_check", side_effect=run):
         experiment_id, result = _verify(svc, repo, base)
-    assert result.error == "timing check failed closed: error: control run without drift gave no verdict"
+    assert result.error == (
+        "timing check failed closed: error: control run without drift gave no verdict"
+    )
+    assert svc._conn.execute("SELECT count(*) FROM failure_triage").fetchone()[0] == 0
     (event,) = _events(svc, experiment_id, "timing_check_failed_closed")
     assert event["tails"] == {b: "drift b"}
 

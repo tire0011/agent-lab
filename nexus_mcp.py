@@ -420,6 +420,21 @@ def _build_mount_app() -> tuple[FastAPI, Any]:
             rows = list_known_drift(service._conn, value)
         return {"known_drift_tests": rows, "count": len(rows)}
 
+    @mcp.tool(
+        description="Stored failure-triage rows (#873): the grouped and labelled failure "
+        "signatures of timing-check needs_review runs - experiment, signature, count, "
+        "label (host_blocker/experiment_fault/unclear), why.",
+        structured_output=True,
+    )
+    def failure_triage_list(limit: int | None = None) -> dict[str, Any]:
+        from modules.run_store import list_failure_triage
+
+        value = 50 if limit is None else _validate_limit(limit, minimum=1, maximum=200)
+        service = _api()._resolve_experiment_service()
+        with service._lock:
+            rows = list_failure_triage(service._conn, value)
+        return {"failure_triage": rows, "count": len(rows)}
+
     @mcp.tool(description="GET /experiments/{experiment_id}", structured_output=True)
     def experiment_get(experiment_id: str) -> dict[str, Any]:
         nexus_api = _api()

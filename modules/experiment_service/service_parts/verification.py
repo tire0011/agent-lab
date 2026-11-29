@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import time
 
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -22,7 +23,8 @@ from modules.central_logging import ExperimentLogger, sanitize_command
 from modules.experiment_evaluation import parse_git_status_short
 from modules.github_work_tracking import failing_test_names
 from modules.review_size_stats import DiffSize, parse_numstat
-from modules.run_store import get_setting, set_setting
+from modules.redaction import redact_outbound
+from modules.run_store import get_setting, replace_failure_triage, set_setting
 from modules.test_run_log import global_heartbeat_bridge
 from modules import timing_check as timing_check_module
 from modules.verification_runner import (
@@ -64,6 +66,12 @@ TIMING_CHECK_HINT = (
 )
 # #725: every flagged test fails under the same drift on the base commit too.
 TIMING_VERDICT_KNOWN_DRIFT = "passed_with_known_drift"
+
+# #873 (part 3 of #727): when the control confirms failures, the stored tails
+# are grouped and triaged (modules.failure_triage); the top groups are appended
+# to the needs_review reason (capped) and stored in run_store's failure_triage.
+TIMING_TRIAGE_TOP_GROUPS = 3
+TIMING_TRIAGE_REASON_MAX_CHARS = 600
 
 
 def timing_check_enabled() -> bool:
@@ -489,6 +497,8 @@ class VerificationMixin:
         A flagged test that fails under the same drift on the base commit too
         (#725) is known drift, not this change's fault: when all flagged tests
         are, the verdict is ``passed_with_known_drift`` and the change proceeds.
+        Triage enriches the ``needs_review`` reason when the control run confirms
+        the failures without drift (#873).
         """
         drift_env: dict[str, str] | None = None
         if not timing_check_enabled():
@@ -501,6 +511,9 @@ class VerificationMixin:
         drift_tails: dict[str, str] = {}
         control_tails: dict[str, str] = {}
         tests: list[str] = []
+        # Changed paths, kept for the #873 triage call after the check fails
+        # closed; empty when the run never got that far.
+        paths: set[str] = set()
         try:
             # The HEAD diff alone misses work a GitHub checkpoint already
             # committed, so the paths changed since the base count too.
@@ -599,15 +612,76 @@ class VerificationMixin:
             )
             # Why they fail here: the control run's text, else the drift run's.
             tails = {
-                test: control_tails.get(test) or drift_tails[test]
+                test: control_tails.get(test) or drift_tails.get(test, "")
                 for test in fails_without_drift
                 if test in control_tails or test in drift_tails
             }
         else:
             tails = dict(drift_tails)
         error = f"timing check failed closed: {result}"
+        if control is not None and fails_without_drift and tails:
+            error = self._triage_timing_failures(
+                experiment_id, worktree_path, tails, sorted(paths), error, elog,
+            )
         elog.warning("verifying", "timing_check_failed_closed", error, tails=tails)
         return STATUS_NEEDS_REVIEW, error
+
+    def _triage_timing_failures(
+        self, experiment_id: str, worktree_path: str, tails: dict[str, str],
+        changed_files: list[str], reason: str, elog: ExperimentLogger,
+    ) -> str:
+        """Enrich a confirmed host failure with the top groups and persist all groups."""
+        try:
+            from modules import failure_triage
+
+            safe_tails = {test: redact_outbound(tail) for test, tail in tails.items()}
+            groups = failure_triage.group_failures(safe_tails)
+            for group in groups:
+                group["tails"] = {test: safe_tails[test] for test in group["test_ids"]}
+            results = failure_triage.triage(groups, changed_files, worktree_path=worktree_path)
+            if not results:
+                return reason
+            rows = [
+                (group["signature"], group["count"], result["label"], redact_outbound(result["why"]))
+                for group, result in zip(groups, results, strict=True)
+            ]
+
+            top = rows[:TIMING_TRIAGE_TOP_GROUPS]
+            prefix = "; top failure groups: "
+            details = [f" ({count}, {label})" for _, count, label, _ in top]
+            # Reserve space for the group metadata before truncating signatures.
+            text_budget = (
+                TIMING_TRIAGE_REASON_MAX_CHARS - len(prefix)
+                - sum(map(len, details)) - 2 * (len(top) - 1)
+            )
+            signature_budget = text_budget // (len(top) + 1)
+
+            def shorten(text: str, limit: int) -> str:
+                return text if len(text) <= limit else text[:limit - 1] + "…"
+
+            summary = "; ".join(
+                shorten(signature, signature_budget) + detail
+                for (signature, _, _, _), detail in zip(top, details)
+            )
+            reason_budget = TIMING_TRIAGE_REASON_MAX_CHARS - len(prefix) - len(summary)
+            enriched = shorten(reason, reason_budget) + prefix + summary
+            with self._lock:
+                replace_failure_triage(self._conn, experiment_id, rows, _utcnow_iso())
+        except (Exception, KeyboardInterrupt, SystemExit) as exc:
+            with suppress(Exception, KeyboardInterrupt, SystemExit):
+                elog.error(
+                    "verifying", "failure_triage_failed",
+                    "Could not triage confirmed timing-check failures",
+                    exc=exc,
+                )
+            return reason
+
+        with suppress(Exception, KeyboardInterrupt, SystemExit):
+            elog.info(
+                "verifying", "timing_check_failure_triaged",
+                f"Triaged {len(rows)} failure group(s) for {experiment_id}",
+            )
+        return enriched
 
 
     def _timing_local_repair(

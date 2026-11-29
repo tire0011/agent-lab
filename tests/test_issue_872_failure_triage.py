@@ -110,6 +110,20 @@ def test_host_blocker_rule_path_makes_zero_model_calls(repo):
     assert client.calls == []
 
 
+def test_imports_are_resolved_from_the_experiment_worktree(repo):
+    files = plain_tests(HOST_BLOCKER_MIN_TESTS)
+    write_repo(repo, files)
+    worktree = repo / "worktree"
+    write_repo(worktree, {**files, "tests/test_t0.py": "from modules import changed\n"})
+    groups = make_groups(touching_tails(HOST_BLOCKER_MIN_TESTS))
+    client = FakeClient('{"label": "experiment_fault", "why": "imports the changed module"}')
+
+    result = triage(groups, ["modules/changed.py"], client=client, worktree_path=worktree)
+
+    assert [row["label"] for row in result] == [LABEL_EXPERIMENT_FAULT]
+    assert len(client.calls) == 1
+
+
 def test_nine_tests_still_go_to_the_model(repo):
     write_repo(repo, plain_tests(HOST_BLOCKER_MIN_TESTS - 1))
     tails = {f"tests/test_t{i}.py::test_ok": tail(f"m{i}")
