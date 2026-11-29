@@ -48,17 +48,23 @@ close before the result is known.
   verdict. :meth:`reconcile_pending_gate_repair` is one such tick;
   :class:`GateRepairReconciler` runs it periodically in the API process (the
   restart path above still handles startup).
-- *Concurrent-claimer safety*: every reconcile that may force-reclaim a
-  verdict-less claimed record holds the cross-process adoption lock
+- *Concurrent-claimer safety*: the force-reclaim decision is enforced by the
+  shared database itself, not by locks: :func:`modules.gate_self_repair.claim_pending_repair`
+  runs it inside its ``BEGIN IMMEDIATE`` write transaction and refuses a
+  force re-claim of a verdict-less claimed record while the stamped
+  ``claim_owner`` is provably alive (:func:`modules.gate_self_repair.claim_owner_alive`),
+  whatever the caller's lock path - so two live processes sharing the
+  database (even with different ``lock_path`` values, or a caller that holds
+  no lock at all) cannot rerun the check concurrently. A process that died
+  leaves a dead owner token (its pid is gone; a recycled pid is caught by the
+  boot id and process start ticks), so the next reconcile force-reclaims
+  exactly as before (restart recovery is unchanged); an indeterminate owner
+  (another host) is reclaimed only once the claim is stale. The reconcile
+  additionally holds the cross-process adoption lock
   (:class:`modules.mailbox.MailboxLock` on the service's ``lock_path``) for
-  the whole claim+check+verdict, so two live processes sharing the database
-  and lock path cannot rerun the check concurrently - whoever holds the lock
-  is the only driver. A process that died releases the flock with its
-  process, so the next reconcile force-reclaims exactly as before (restart
-  recovery is unchanged). The claim itself additionally stamps a
-  ``claim_owner`` token, and :func:`modules.gate_self_repair.claim_pending_repair`
-  refuses a force re-claim while that owner is provably alive unless the
-  caller is serialized by the lock.
+  the whole claim+check+verdict purely as a work-avoidance fast path for
+  processes that share the lock path - it is not what makes the reclaim
+  safe.
 
 Where each blocking review finding of the previous attempt is fixed:
 
@@ -218,17 +224,18 @@ class GateRepairMixin:
 
         #882: the whole reconcile - including the force re-claim of a
         verdict-less record and the check run - happens while holding the
-        cross-process adoption lock on ``lock_path``. Two live processes
-        sharing the database and lock path therefore cannot rerun the check
-        concurrently: whoever holds the lock is the only driver, and a process
-        that died releases the flock with its process, so the next reconcile
-        force-reclaims exactly as the restart path always did (the claim-level
-        owner check in :func:`modules.gate_self_repair.claim_pending_repair`
-        additionally refuses a force re-claim while the previous owner is
-        provably alive and the caller is not serialized by this lock). When
-        the lock is held elsewhere this reconcile is skipped and retried by the
-        next trigger (restart recovery or the periodic reconciler). Never
-        raises.
+        cross-process adoption lock on ``lock_path``. That lock is only a
+        work-avoidance fast path for processes sharing the lock path; the
+        safety itself is enforced by the shared database:
+        :func:`modules.gate_self_repair.claim_pending_repair` refuses the
+        force re-claim while the recorded claim owner is provably alive, so
+        two live processes sharing the database but using different lock
+        paths (or no lock) still cannot rerun the check concurrently. A
+        process that died leaves a dead owner token, so the next reconcile
+        force-reclaims exactly as the restart path always did (restart
+        recovery is unchanged). When the lock is held elsewhere this
+        reconcile is skipped and retried by the next trigger (restart
+        recovery or the periodic reconciler). Never raises.
         """
         try:
             self.lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -388,12 +395,15 @@ class GateRepairMixin:
                 self._conn,
                 repair_issue=repair_issue,
                 force=force_claim,
-                # #882: stamp this process as the claim owner; a force re-claim
-                # is "serialized" because the caller (the after-merge hook runs
-                # inside the pipeline's adoption lock, the reconcile paths hold
-                # the lock themselves) holds the cross-process adoption lock.
+                # #882: stamp this process as the claim owner. The force
+                # re-claim of a verdict-less record is decided inside the
+                # claim's write transaction from the persisted owner and its
+                # liveness alone - not from any lock the caller holds - so it
+                # is refused while another live owner is mid-check (whatever
+                # its lock path) and allowed for a dead, stale, same or
+                # legacy (owner-less) owner, which is what keeps restart
+                # recovery safe.
                 owner=self._gate_repair_owner_token(),
-                serialized=True,
             )
         if claimed is None:
             # Not claimable: the state changed or a verdict landed meanwhile.
@@ -740,9 +750,12 @@ class GateRepairReconciler(threading.Thread):
     in-process processing was skipped or infrastructure-failed, without
     waiting for a restart; the restart path (``recover_after_restart``) still
     handles the startup case. Each tick is one
-    :meth:`GateRepairMixin.reconcile_pending_gate_repair` call, which is
-    serialized across live processes by the adoption lock and never reruns a
-    check that already has a verdict. Modeled on ``MailboxTaskWorker``.
+    :meth:`GateRepairMixin.reconcile_pending_gate_repair` call. The adoption
+    lock serializes the ticks of processes that share the lock path, and the
+    database itself refuses a force re-claim while the claim owner is alive,
+    so processes with different lock paths still never rerun the check
+    concurrently; a check that already has a verdict is never rerun.
+    Modeled on ``MailboxTaskWorker``.
     """
 
     def __init__(

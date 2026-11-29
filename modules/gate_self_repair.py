@@ -62,15 +62,20 @@ record once reporting is complete).
 #882 (review follow-up for #731): every claim also stamps a ``claim_owner``
 token (:func:`new_claim_owner` - host, pid, boot id, process start, unique id)
 so a *force* re-claim of a verdict-less claimed record can tell a dead claimer
-from a live one (:func:`claim_owner_alive`). A force re-claim is allowed only
-when the previous claim carries no owner (legacy record), belongs to the same
-owner, is provably dead, is stale beyond ``CLAIM_STALE_AFTER_SECONDS`` when
-liveness is indeterminate, or when the caller holds the cross-process lock
-that serializes gate-repair processing (``serialized=True`` - the adoption
-service holds the adoption lock for the whole claim+check, so no live process
-can be mid-check while it force-reclaims). This keeps the restart recovery
-(a dead process releases its lock and its pid) while preventing two live
-processes sharing the database from rerunning the check concurrently.
+from a live one (:func:`claim_owner_alive`). The force-re-claim decision is
+made inside the claim's ``BEGIN IMMEDIATE`` write transaction on the *shared
+database* and depends only on the persisted record - never on a caller
+assertion about held filesystem/adoption locks - so it holds for any two live
+processes sharing the database, whatever their lock paths: a force re-claim
+is refused while the recorded owner is provably alive, and allowed only when
+the previous claim carries no owner (a legacy record from before owner
+tracking: presumed dead), belongs to the same owner (this process re-driving
+its own interrupted attempt), is provably dead (the restart case: a dead
+process's pid is gone, and a recycled pid is caught by the boot id and the
+process start ticks), or is stale beyond ``CLAIM_STALE_AFTER_SECONDS`` when
+liveness is indeterminate (another host). This keeps the restart recovery
+while preventing two live processes sharing the database from rerunning the
+check concurrently.
 
 The terminal status strings mirror ``modules.experiment_service.models`` and
 are kept local on purpose, so this leaf module never imports the experiment
@@ -596,26 +601,26 @@ def _claim_is_stale(claimed_at: Any, now: str) -> bool:
     return (current - claimed).total_seconds() > CLAIM_STALE_AFTER_SECONDS
 
 
-def _force_reclaim_allowed(existing: dict[str, Any], owner: str | None, serialized: bool, now: str) -> bool:
+def _force_reclaim_allowed(existing: dict[str, Any], owner: str | None, now: str) -> bool:
     """Whether a *force* re-claim of the verdict-less claimed *existing* record is allowed (#882).
 
-    Allowed when the existing claim has no owner token (legacy record from
-    before owner tracking: presumed dead), when it belongs to the same owner
-    (this process re-driving its own interrupted attempt), when the caller
-    holds the cross-process lock that serializes gate-repair processing
-    (*serialized* - then no live process can be mid-check, so the previous
-    claimer is presumed dead or finished), when the owner is provably dead,
-    or when liveness is indeterminate and the claim is stale. Refused while
-    the owner is provably alive and the caller is not serialized: that is the
-    two-live-processes case, and rerunning the check concurrently would break
-    "run once".
+    The decision runs inside the claim's ``BEGIN IMMEDIATE`` write transaction on
+    the shared database and depends only on the persisted record and the recorded
+    owner's liveness - never on a caller assertion about held locks - so it is
+    enforced by the database itself for any two processes sharing it, whatever
+    their lock paths. Allowed when the existing claim has no owner token (a
+    legacy record from before owner tracking: presumed dead), when it belongs
+    to the same owner (this process re-driving its own interrupted attempt),
+    when the owner is provably dead (:func:`claim_owner_alive` False - the
+    restart case), or when liveness is indeterminate (another host, unreadable
+    token) and the claim is stale beyond ``CLAIM_STALE_AFTER_SECONDS``. Refused
+    while the owner is provably alive: that is the two-live-processes case, and
+    rerunning the check concurrently would break "run once".
     """
     existing_owner = existing.get("claim_owner")
     if not existing_owner:
         return True
     if owner and existing_owner == owner:
-        return True
-    if serialized:
         return True
     alive = claim_owner_alive(str(existing_owner))
     if alive is False:
@@ -751,7 +756,6 @@ def claim_pending_repair(
     repair_issue: int,
     force: bool = False,
     owner: str | None = None,
-    serialized: bool = False,
     now: str | None = None,
 ) -> dict[str, Any] | None:
     """Atomically claim the one verification run for *repair_issue* (#731, #882).
@@ -765,19 +769,19 @@ def claim_pending_repair(
     two live processes cannot both run the check. *force* re-claims a
     verdict-less ``claimed`` record and exists for the defined restart
     handling of an interrupted check; since #882 the force re-claim of a
-    record owned by someone else is additionally gated by
-    :func:`_force_reclaim_allowed`: it is refused while the previous owner is
-    provably alive (two live processes must not rerun the check concurrently),
-    and allowed when the owner is dead, the claim is stale, it is the same
-    owner, the record predates owner tracking, or *serialized* is True.
-    ``serialized=True`` asserts the caller holds the cross-process lock that
-    serializes gate-repair processing (the adoption service holds the
-    adoption lock for the whole claim+check), so no live process can be
-    mid-check and the previous claimer is presumed dead or finished - that is
-    the restart case: a dead process releases its lock and its pid. The check
-    has no result yet in all allowed cases, so "run once" still holds. The
-    claim and the state re-read run in one write transaction, so a concurrent
-    writer cannot interleave.
+    record owned by someone else is gated by :func:`_force_reclaim_allowed`,
+    which runs in the same write transaction on the shared database and
+    decides purely from the persisted ``claim_owner`` and its liveness: it is
+    refused while the previous owner is provably alive - two live processes
+    sharing the database (whatever their lock paths) must not rerun the check
+    concurrently - and allowed when the owner is dead, the claim is stale
+    while liveness is indeterminate, it is the same owner, or the record
+    predates owner tracking (presumed dead). There is deliberately no
+    "serialized caller" bypass: a lock-holding assertion is unverifiable
+    inside the database, so the previous review's concurrent-rerun hole stays
+    closed by the record itself. The check has no result yet in all allowed
+    cases, so "run once" still holds. The claim and the state re-read run in
+    one write transaction, so a concurrent writer cannot interleave.
     """
     if not is_valid_repair_issue(repair_issue):
         raise ValueError(f"repair issue must be a positive integer, got {repair_issue!r}")
@@ -795,7 +799,7 @@ def claim_pending_repair(
             _finish_write_transaction(conn, owns)
             return None
         if pending["status"] == PENDING_CLAIMED and not _force_reclaim_allowed(
-            pending, owner, serialized, timestamp
+            pending, owner, timestamp
         ):
             _finish_write_transaction(conn, owns)
             return None
