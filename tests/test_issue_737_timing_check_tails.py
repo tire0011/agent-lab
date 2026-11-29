@@ -223,7 +223,12 @@ def test_failed_closed_without_control_carries_drift_tails(service):
     run = _fake_run({b: "drift b"}, {}, "error")
     with patch("modules.timing_check.run_timing_check", side_effect=run):
         experiment_id, result = _verify(svc, repo, base)
-    assert result.error == "timing check failed closed: error: control run without drift gave no verdict"
+    assert result.error.startswith(
+        "timing check failed closed: error: control run without drift gave no verdict"
+    )
+    # #873: with tails recorded, the fail-closed reason also names the triaged
+    # top failure group ("drift b" has no exception line, so signature "unknown").
+    assert "top failure groups: unknown (1, " in result.error
     (event,) = _events(svc, experiment_id, "timing_check_failed_closed")
     assert event["tails"] == {b: "drift b"}
 

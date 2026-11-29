@@ -60,6 +60,44 @@ def list_local_localizations(conn: sqlite3.Connection, limit: int = 20) -> list[
     ]
 
 
+def record_failure_triage(
+    conn: sqlite3.Connection,
+    *,
+    experiment_id: str,
+    signature: str,
+    count: int,
+    label: str,
+    why: str | None,
+    created_at: str,
+) -> None:
+    """#873: store one triaged failure group of a fail-closed timing check.
+
+    Idempotent per (experiment, signature): a rerun of the same experiment
+    never duplicates a row (UNIQUE constraint + ON CONFLICT DO NOTHING).
+    """
+    with conn:
+        conn.execute(
+            """INSERT INTO failure_triage
+               (experiment_id, signature, count, label, why, created_at)
+               VALUES (?, ?, ?, ?, ?, ?)
+               ON CONFLICT(experiment_id, signature) DO NOTHING""",
+            (experiment_id, signature, int(count), label, why, created_at),
+        )
+
+
+def list_failure_triage(conn: sqlite3.Connection, limit: int = 50) -> list[dict[str, Any]]:
+    """#873: stored failure-triage rows, newest first."""
+    if limit <= 0:
+        return []
+    cursor = conn.execute(
+        """SELECT id, experiment_id, signature, count, label, why, created_at
+           FROM failure_triage ORDER BY created_at DESC, id DESC LIMIT ?""",
+        (min(int(limit), 200),),
+    )
+    columns = [description[0] for description in cursor.description]
+    return [dict(zip(columns, row)) for row in cursor.fetchall()]
+
+
 def get_applicable_price(
     conn: sqlite3.Connection,
     provider: str,

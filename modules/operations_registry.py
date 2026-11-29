@@ -267,6 +267,7 @@ class OperationsRegistry:
             "lessons_list": OperationSpec("lessons_list", "Gespeicherte Lessons aus fehlgeschlagen-then-fix Experimenten (#715): Regel, Ursache, Dateien, Evidence-IDs und Nutzung.", [limit10], ["lessons", "experiment", "history", "rules", "failures"], mutates_state=False),
             "local_replays_list": OperationSpec("local_replays_list", "Lokale Shadow-Replays gemergter Experimente mit lokaler Test-Passrate je Prompt-Variante.", [limit10], ["local", "replay", "benchmark", "pass rate", "variant", "local model"], mutates_state=False),
             "known_drift_tests_list": OperationSpec("known_drift_tests_list", "Tests auf main, die unter der Uhr-Drift des Timing-Checks auch auf dem Basis-Commit fehlschlagen (#725), mit Zähler und Issue.", [limit10], ["timing", "drift", "clock", "known drift", "flaky", "test"], mutates_state=False),
+            "failure_triage_list": OperationSpec("failure_triage_list", " gespeicherte Failure-Triage-Gruppen (#873): Signatur, Anzahl, Label (host_blocker/experiment_fault/unclear) und Grund der fehlgeschlagenen Timing-Checks, die needs_review wurden.", [limit10], ["failure", "triage", "timing", "needs_review", "host blocker", "host_blocker", "tests"], mutates_state=False),
             "reverifications_list": OperationSpec("reverifications_list", "Neueste kostenlose Re-Verifikationen geparkter Experimente.", [limit10], ["experiment", "reverification", "parked", "timing", "ready"], mutates_state=False),
             "measurement_health": OperationSpec(
                 "measurement_health", "Status der lokalen Messpipelines und wiederholte Fehler.",
@@ -785,6 +786,25 @@ class OperationsRegistry:
             for row in rows
         ]
         return OperationResult("known_drift_tests_list", True, lines or ["(no known drift tests stored)"], 0)
+
+    def _op_failure_triage_list(self, args: dict[str, Any]) -> OperationResult:
+        from modules.run_store import list_failure_triage
+
+        limit = self._limit(args, default=10, maximum=200)
+        conn = init_db(self.db_path)
+        try:
+            rows = list_failure_triage(conn, limit)
+        finally:
+            conn.close()
+        lines = [
+            redact(
+                f"{row['experiment_id']} ({row['created_at']}): {row['signature']} "
+                f"x{row['count']} [{row['label']}]"
+                + (f" - {sanitized_reason(str(row['why']))}" if row.get("why") else "")
+            )[:500]
+            for row in rows
+        ]
+        return OperationResult("failure_triage_list", True, lines or ["(no failure triage rows stored)"], 0)
 
     def _op_reverifications_list(self, args: dict[str, Any]) -> OperationResult:
         from modules.run_store import init_db

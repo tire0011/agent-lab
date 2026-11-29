@@ -22,7 +22,7 @@ from modules.central_logging import ExperimentLogger, sanitize_command
 from modules.experiment_evaluation import parse_git_status_short
 from modules.github_work_tracking import failing_test_names
 from modules.review_size_stats import DiffSize, parse_numstat
-from modules.run_store import get_setting, set_setting
+from modules.run_store import get_setting, record_failure_triage, set_setting
 from modules.test_run_log import global_heartbeat_bridge
 from modules import timing_check as timing_check_module
 from modules.verification_runner import (
@@ -64,6 +64,12 @@ TIMING_CHECK_HINT = (
 )
 # #725: every flagged test fails under the same drift on the base commit too.
 TIMING_VERDICT_KNOWN_DRIFT = "passed_with_known_drift"
+
+# #873 (part 3 of #727): when the timing check fails closed, the stored tails
+# are grouped and triaged (modules.failure_triage); the top groups are appended
+# to the needs_review reason (capped) and stored in run_store's failure_triage.
+TIMING_TRIAGE_TOP_GROUPS = 3
+TIMING_TRIAGE_REASON_MAX_CHARS = 600
 
 
 def timing_check_enabled() -> bool:
@@ -489,6 +495,8 @@ class VerificationMixin:
         A flagged test that fails under the same drift on the base commit too
         (#725) is known drift, not this change's fault: when all flagged tests
         are, the verdict is ``passed_with_known_drift`` and the change proceeds.
+        When the check fails closed, the stored tails are triaged (#873) and the
+        top groups are appended to the ``needs_review`` reason.
         """
         drift_env: dict[str, str] | None = None
         if not timing_check_enabled():
@@ -501,6 +509,9 @@ class VerificationMixin:
         drift_tails: dict[str, str] = {}
         control_tails: dict[str, str] = {}
         tests: list[str] = []
+        # Changed paths, kept for the #873 triage call after the check fails
+        # closed; empty when the run never got that far.
+        paths: set[str] = set()
         try:
             # The HEAD diff alone misses work a GitHub checkpoint already
             # committed, so the paths changed since the base count too.
@@ -606,8 +617,80 @@ class VerificationMixin:
         else:
             tails = dict(drift_tails)
         error = f"timing check failed closed: {result}"
+        # #873: name the top failure groups in the reason and store them; an
+        # error inside triage is logged and leaves the reason as it was.
+        triage_note = self._triage_timing_failures(experiment_id, tails, sorted(paths), elog)
+        if triage_note:
+            error = f"{error}; {triage_note}"
         elog.warning("verifying", "timing_check_failed_closed", error, tails=tails)
         return STATUS_NEEDS_REVIEW, error
+
+
+    def _triage_timing_failures(
+        self, experiment_id: str, tails: dict[str, str], changed_files: list[str],
+        elog: ExperimentLogger,
+    ) -> str:
+        """#873: group + triage the fail-closed tails; returns the reason suffix.
+
+        The groups (``modules.failure_triage.group_failures``) are labelled by
+        ``triage`` and stored in run_store's ``failure_triage`` table - one row
+        per (experiment, signature), so a rerun never duplicates. The returned
+        suffix names the top ``TIMING_TRIAGE_TOP_GROUPS`` groups as
+        ``signature (count, label)``, capped at ``TIMING_TRIAGE_REASON_MAX_CHARS``.
+
+        This never raises: any error inside triage or storage is logged and
+        yields "" - the verification verdict and the old reason stay unchanged.
+        """
+        from modules import failure_triage as failure_triage_module
+
+        try:
+            groups = failure_triage_module.group_failures(tails)
+            for group in groups:
+                group["tails"] = {
+                    test_id: tails[test_id] for test_id in group["test_ids"] if test_id in tails
+                }
+            results = failure_triage_module.triage(groups, changed_files)
+            if not results:
+                return ""
+            now = _utcnow_iso()
+            with self._lock:
+                for result, group in zip(results, groups):
+                    record_failure_triage(
+                        self._conn,
+                        experiment_id=experiment_id,
+                        signature=str(result["signature"]),
+                        count=int(group["count"]),
+                        label=str(result["label"]),
+                        why=str(result["why"]),
+                        created_at=now,
+                    )
+            top = list(zip(results, groups))[:TIMING_TRIAGE_TOP_GROUPS]
+            summary = "; ".join(
+                f"{result['signature']} ({group['count']}, {result['label']})"
+                for result, group in top
+            )
+            elog.info(
+                "verifying", "timing_check_failure_triaged",
+                f"Triaged {len(results)} failure group(s) of the fail-closed timing check "
+                f"for {experiment_id}",
+                groups=[
+                    {
+                        "signature": str(result["signature"]),
+                        "count": int(group["count"]),
+                        "label": str(result["label"]),
+                    }
+                    for result, group in zip(results, groups)
+                ],
+            )
+            return f"top failure groups: {summary}"[:TIMING_TRIAGE_REASON_MAX_CHARS]
+        except Exception as exc:  # noqa: BLE001 - triage never changes the verdict
+            elog.error(
+                "verifying", "failure_triage_failed",
+                "Failure triage of the timing-check tails failed; "
+                "the verification verdict and reason stay unchanged",
+                exc=exc,
+            )
+            return ""
 
 
     def _timing_local_repair(
