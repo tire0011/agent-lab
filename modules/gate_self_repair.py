@@ -6,8 +6,9 @@ experiment ends ``failed`` with a drift-only timing-check verdict. When the
 experiments, no single change caused it - the host did (a wall-clock budget
 this machine cannot meet under the drift fixture, say) - so repairing it
 experiment by experiment cannot help. This module detects that repetition and
-persists a durable switch-off state; part 2b reads it to switch the self-repair
-off.
+persists a durable switch-off state; part 2b (#852) reads it - exposed as the
+``gate_self_repair`` block of ``/status`` via :func:`status` - to bypass the
+timing check in experiment verification while the switch is off.
 
 Only finished (terminal) experiments count: a run still in
 ``queued``/``implementing``/``verifying`` has no outcome yet. The window is
@@ -401,3 +402,34 @@ def is_switched_off_at(db_path: str = DEFAULT_DB_PATH) -> bool:
         return is_switched_off(conn)
     finally:
         conn.close()
+
+
+def status(db_path: str = DEFAULT_DB_PATH) -> dict[str, Any]:
+    """The gate self-repair status block for the public API (#852).
+
+    Opens *db_path* read-only - a missing database is never created - and
+    reports the persisted switch-off state: ``switched_off`` and ``available``,
+    plus the record's ``signature``, ``experiment_ids`` and ``detected_at``
+    while the switch is off. ``available`` is False when the database could not
+    be read; an unreadable or corrupt record still counts as not switched off,
+    so a broken gate never looks switched off in the API. The database path
+    never appears in the result.
+    """
+    info: dict[str, Any] = {"switched_off": False, "available": False}
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return info
+    try:
+        record = read_switch_off_state(conn)
+    except sqlite3.Error:
+        return info
+    finally:
+        conn.close()
+    info["available"] = True
+    if record is not None:
+        info["switched_off"] = True
+        info["signature"] = record["signature"]
+        info["experiment_ids"] = list(record["experiment_ids"])
+        info["detected_at"] = record["detected_at"]
+    return info

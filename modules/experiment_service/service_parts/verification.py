@@ -26,6 +26,7 @@ from modules.review_size_stats import DiffSize, parse_numstat
 from modules.redaction import redact_outbound
 from modules.run_store import get_setting, replace_failure_triage, set_setting
 from modules.test_run_log import global_heartbeat_bridge
+from modules import gate_self_repair as gate_self_repair_module
 from modules import timing_check as timing_check_module
 from modules.verification_runner import (
     HungTest,
@@ -483,6 +484,19 @@ class VerificationMixin:
             )
 
 
+    def _gate_self_repair_switch_off(self) -> dict[str, Any] | None:
+        """#852: the persisted gate self-repair switch-off record (#851), or None.
+
+        Read from the service's shared run-store connection, so the verdict is
+        the same durable state the API exposes. Fail-closed: any error reading
+        it counts as not switched off, so a broken gate can never silently
+        skip the slow-machine check.
+        """
+        try:
+            return gate_self_repair_module.read_switch_off_state(self._conn)
+        except Exception:  # noqa: BLE001 - a broken gate must not bypass the check
+            return None
+
     def _run_timing_check(
         self, experiment_id: str, worktree_path: str, head_diff: str,
         elog: ExperimentLogger, *, watchdog: WatchdogConfig | None = None,
@@ -498,13 +512,25 @@ class VerificationMixin:
         (#725) is known drift, not this change's fault: when all flagged tests
         are, the verdict is ``passed_with_known_drift`` and the change proceeds.
         Triage enriches the ``needs_review`` reason when the control run confirms
-        the failures without drift (#873).
+        the failures without drift (#873). While the persisted gate self-repair
+        switch-off is active (#851/#852), the check is bypassed entirely: a
+        repeated host blocker must not keep failing - and re-starting - runs.
         """
         drift_env: dict[str, str] | None = None
         if not timing_check_enabled():
             elog.info(
                 "verifying", "timing_check_skipped",
                 f"Slow-machine check disabled by {TIMING_CHECK_ENV_VAR}=0",
+            )
+            return None
+        switch_off = self._gate_self_repair_switch_off()
+        if switch_off is not None:
+            elog.info(
+                "verifying", "timing_check_skipped",
+                "Slow-machine check bypassed: gate self-repair is switched off (#851)",
+                signature=switch_off.get("signature"),
+                experiment_ids=", ".join(switch_off.get("experiment_ids") or []),
+                detected_at=switch_off.get("detected_at"),
             )
             return None
         # Per-test failure text by exact node id (#737), for the events below.
