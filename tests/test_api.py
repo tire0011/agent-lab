@@ -697,6 +697,59 @@ class TestStartupOutboxRecovery(unittest.TestCase):
         approval_instance.publish_pending.assert_called_once()
 
 
+class TestGateRepairReconcilerLifespan(unittest.TestCase):
+    """#885 review finding 5: the API lifespan must start/stop the reconciler.
+
+    The lifespan starts ``GateRepairReconciler`` on the experiment adoption
+    service with its default 60 s interval and stops it on shutdown. Whether
+    the deployed API process actually ticks every 60 s can only be observed on
+    the VM after the merge (documented in api.py); here the wiring is pinned.
+    """
+
+    def _run_lifespan(self, reconciler_cls):
+        from unittest.mock import MagicMock, patch
+
+        mts = _mock_mailbox_task_service()
+        ocs = MagicMock()
+        ocs.recover_after_restart.return_value = None
+        adoption = _mock_adoption_service()
+
+        with (
+            patch.object(api, "OperationChainOutboxPublisher", MagicMock()),
+            patch.object(api, "TaskApprovalOutboxPublisher", MagicMock()),
+            patch("api.MailboxConfig") as mc_cls,
+            patch("api.MailboxTaskWorker") as worker_cls,
+            patch("api.GateRepairReconciler", reconciler_cls),
+            patch("api._resolve_mailbox_task_service", return_value=mts),
+            patch("api._resolve_codex_service", return_value=MagicMock()),
+            patch("api._resolve_experiment_adoption_service", return_value=adoption),
+            patch("api._resolve_operation_chain_service", return_value=ocs),
+        ):
+            mc_cls.from_env.return_value = MagicMock()
+            worker_cls.return_value.start.return_value = None
+            with TestClient(api.app, raise_server_exceptions=True):
+                pass  # triggers lifespan start and stop
+        return adoption
+
+    def test_lifespan_starts_and_stops_the_gate_repair_reconciler(self):
+        from unittest.mock import MagicMock
+
+        from modules.experiment_adoption_parts.gate_repair import (
+            GATE_REPAIR_RECONCILE_INTERVAL_SECONDS,
+        )
+
+        instance = MagicMock()
+        cls = MagicMock(return_value=instance)
+        adoption = self._run_lifespan(cls)
+
+        # Constructed on the adoption service with the default (60 s) interval -
+        # no explicit interval argument is passed in the lifespan.
+        cls.assert_called_once_with(adoption)
+        self.assertEqual(GATE_REPAIR_RECONCILE_INTERVAL_SECONDS, 60.0)
+        instance.start.assert_called_once()
+        instance.stop.assert_called_once()
+
+
 
 
 if __name__ == "__main__":

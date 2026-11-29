@@ -100,6 +100,21 @@ one host per shared database - or give each container a distinct hostname, the
 default - because a database lease/heartbeat would be needed to lift that
 assumption (documented here instead of implemented).
 
+The follow-up review of that change (the merge-blocking findings of #885) is
+also closed here:
+
+- :func:`process_claim_owner` caches the token keyed by the process id, so a
+  forked child (which inherits the parent's module state) mints its own token
+  instead of force-reclaiming the live parent's fresh default-owned claim
+  through the same-owner shortcut;
+- :func:`_force_reclaim_allowed` decides staleness BEFORE probing liveness, so a
+  stale claim is re-claimed whatever the owner token looks like - including a
+  malformed token whose pid is outside the OS integer range, which used to raise
+  ``OverflowError`` out of the claim transaction and roll back every retry even
+  after the claim expired. :func:`claim_owner_alive` reports such a pid as
+  indeterminate (None), never as dead, and never raises; for a FRESH claim an
+  indeterminate owner is still refused.
+
 The terminal status strings mirror ``modules.experiment_service.models`` and
 are kept local on purpose, so this leaf module never imports the experiment
 service package.
@@ -553,7 +568,16 @@ def _read_process_start_ticks(pid: int) -> str:
         return ""
 
 
-def _pid_exists(pid: int) -> bool:
+def _pid_exists(pid: int) -> bool | None:
+    """Whether *pid* exists on this host; None when the answer is indeterminate.
+
+    A pid that cannot be probed at all - a numeric value outside the OS
+    integer range makes ``os.kill`` raise :class:`OverflowError` - is NOT
+    evidence of death: the answer is None and the caller must fall back to
+    staleness (#885 review: a malformed pid must never raise out of the claim
+    transaction, and for a fresh claim it must read as indeterminate, not
+    dead).
+    """
     if pid <= 0:
         return False
     try:
@@ -562,6 +586,8 @@ def _pid_exists(pid: int) -> bool:
         return False
     except PermissionError:
         return True
+    except OverflowError:
+        return None
     except OSError:
         return True
     return True
@@ -573,18 +599,20 @@ def new_claim_owner() -> str:
     ``host|pid|boot_id|start_ticks|uuid``: :func:`claim_owner_alive` can decide
     from it whether the owning process is still alive on the same host.
     """
+    pid = os.getpid()
     return "|".join(
         [
             socket.gethostname(),
-            str(os.getpid()),
+            str(pid),
             _read_boot_id(),
-            _read_process_start_ticks(os.getpid()),
+            _read_process_start_ticks(pid),
             uuid.uuid4().hex,
         ]
     )
 
 
 _PROCESS_CLAIM_OWNER: str | None = None
+_PROCESS_CLAIM_OWNER_PID: int | None = None
 
 
 def process_claim_owner() -> str:
@@ -594,10 +622,18 @@ def process_claim_owner() -> str:
     owned even when the caller passes no explicit token: an owner-less record
     can then only be a legacy one (pre owner tracking), which
     :func:`_force_reclaim_allowed` reclaims only once stale.
+
+    The cache is keyed by the process id (#885 review): a forked child inherits
+    the parent's module state, so without the pid check it would reuse the
+    parent's token and immediately force-reclaim the live parent's fresh
+    default-owned claim through the same-owner shortcut. When the pid changes
+    (fork), a fresh token is minted for the child.
     """
-    global _PROCESS_CLAIM_OWNER
-    if _PROCESS_CLAIM_OWNER is None:
+    global _PROCESS_CLAIM_OWNER, _PROCESS_CLAIM_OWNER_PID
+    pid = os.getpid()
+    if _PROCESS_CLAIM_OWNER is None or _PROCESS_CLAIM_OWNER_PID != pid:
         _PROCESS_CLAIM_OWNER = new_claim_owner()
+        _PROCESS_CLAIM_OWNER_PID = pid
     return _PROCESS_CLAIM_OWNER
 
 
@@ -605,8 +641,11 @@ def claim_owner_alive(token: str) -> bool | None:
     """Whether the process that minted *token* is still alive (#882).
 
     True/False when the token names this host and the pid/boot/start evidence
-    answers; None when liveness cannot be determined (another host, or an
-    unreadable token) - the caller must then fall back to staleness or refuse.
+    answers; None when liveness cannot be determined (another host, an
+    unreadable token, or a pid that cannot be probed at all - e.g. a numeric
+    value outside the OS integer range, which :func:`_pid_exists` reports as
+    indeterminate instead of raising :class:`OverflowError`, #885 review) -
+    the caller must then fall back to staleness or refuse.
 
     Deployment assumption (#885): the same-host answer reads /proc and the
     hostname, so it is only meaningful when every process sharing the database
@@ -625,7 +664,11 @@ def claim_owner_alive(token: str) -> bool | None:
     if host != socket.gethostname():
         return None
     pid = int(pid_text)
-    if not _pid_exists(pid):
+    exists = _pid_exists(pid)
+    if exists is None:
+        # Malformed pid (out of the OS integer range): indeterminate, not dead.
+        return None
+    if exists is False:
         return False
     current_boot = _read_boot_id()
     if boot and current_boot and boot != current_boot:
@@ -637,8 +680,23 @@ def claim_owner_alive(token: str) -> bool | None:
     return True
 
 
+def claim_is_stale(claimed_at: Any, now: str | None = None) -> bool:
+    """Whether a claim timestamp is older than ``CLAIM_STALE_AFTER_SECONDS``.
+
+    Public wrapper around :func:`_claim_is_stale` for the adoption-side hung
+    -claim recovery, which decides from the persisted record alone whether a
+    verdict-less claim is old enough to be a hung attempt.
+    """
+    return _claim_is_stale(claimed_at, now or _utcnow_iso())
+
+
 def _claim_is_stale(claimed_at: Any, now: str) -> bool:
-    """Whether a claim timestamp is older than ``CLAIM_STALE_AFTER_SECONDS``."""
+    """Whether a claim timestamp is older than ``CLAIM_STALE_AFTER_SECONDS``.
+
+    An unparseable timestamp is NOT stale: a corrupt ``claimed_at`` cannot
+    prove freshness either, but it must also not let a fresh claim be
+    re-claimed on a technicality - only a provably old claim is.
+    """
     try:
         claimed = datetime.fromisoformat(str(claimed_at))
         current = datetime.fromisoformat(now)
@@ -658,36 +716,42 @@ def _force_reclaim_allowed(existing: dict[str, Any], owner: str | None, now: str
     the shared database and depends only on the persisted record and the recorded
     owner's liveness - never on a caller assertion about held locks - so it is
     enforced by the database itself for any two processes sharing it, whatever
-    their lock paths. Allowed when the existing claim belongs to the same owner
-    (this process re-driving its own interrupted attempt), when the owner is
-    provably dead (:func:`claim_owner_alive` False - the restart case, reclaimed
-    immediately), or when the claim is stale beyond ``CLAIM_STALE_AFTER_SECONDS``
-    whatever the liveness answer (#885): the limit is far beyond any legitimate
-    check run, so it covers an indeterminate owner (another host, unreadable
-    token), a legacy claim with no owner token (which a fresh claim can no
-    longer be, because new claims always stamp one - but a fresh owner-less
-    record may still belong to a live process that did not stamp an owner, so
-    it is NOT reclaimed before the limit), and a *live* owner whose check hung
-    forever. Refused only while a fresh claim's owner is provably alive or
-    indeterminate: that is the two-live-processes case, and rerunning the check
-    concurrently would break "run once". The verdict's "run once" survives a
-    stale re-claim itself: the re-claim mints a fresh ``claim_token``, so the
-    previous owner's late verdict is refused by :func:`record_repair_verdict`.
+    their lock paths.
+
+    #885 review: staleness is decided FIRST, before any liveness probe. A claim
+    older than ``CLAIM_STALE_AFTER_SECONDS`` is re-claimed whatever the owner
+    token looks like - a live owner whose check hung forever, an indeterminate
+    owner (another host, unreadable token), a legacy owner-less record, and a
+    malformed token whose pid cannot even be probed (an out-of-range pid used to
+    raise :class:`OverflowError` out of the claim transaction, rolling back every
+    retry even after the claim expired). Only a FRESH claim probes liveness, and
+    it is re-claimed only when the owner is provably dead (the restart case);
+    a fresh claim whose owner is alive or indeterminate - including a legacy
+    owner-less record, which may still belong to a live process that did not
+    stamp an owner - is refused, because two live processes sharing the database
+    must not rerun the check concurrently. The same owner can always re-drive
+    its own interrupted attempt. The verdict's "run once" survives a stale
+    re-claim itself: the re-claim mints a fresh ``claim_token``, so the previous
+    owner's late verdict is refused by :func:`record_repair_verdict`.
     """
     existing_owner = existing.get("claim_owner")
     if owner and existing_owner == owner:
         return True
-    stale = _claim_is_stale(existing.get("claimed_at"), now)
+    if _claim_is_stale(existing.get("claimed_at"), now):
+        # Stale before probing liveness (#885 review): whatever the token says,
+        # the claim is far beyond any legitimate check run.
+        return True
     if not existing_owner:
-        # Legacy record from before owner tracking (#882): liveness is
-        # indeterminate, so it is only re-claimable once stale (#885).
-        return stale
+        # Legacy record from before owner tracking (#882): a fresh owner-less
+        # claim may still belong to a live process that did not stamp an owner,
+        # so it is NOT reclaimed before the staleness limit (#885).
+        return False
     alive = claim_owner_alive(str(existing_owner))
     if alive is False:
         return True
-    # A live owner (True) or an indeterminate one (None): only a stale claim is
-    # re-claimed (#885), so a hung check of a live owner is eventually re-driven.
-    return stale
+    # A live owner (True) or an indeterminate one (None, including a malformed
+    # pid): only a stale claim is re-claimed, and this one is fresh.
+    return False
 
 
 def _is_valid_pending_record(data: Any) -> bool:

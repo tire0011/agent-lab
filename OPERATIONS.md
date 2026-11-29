@@ -355,6 +355,12 @@ locked database can never wedge the poll process again (#766).
 3. Validate agent run writes new artifact in `state/runs/`.
 4. Review run logs for token/runtime anomalies.
 5. Check `GET /mailbox/tasks` for tasks in `needs_review`.
+6. After deploying a change that touches the gate self-repair (#731/#882/#885):
+   confirm in the agent-api journal that the `GateRepairReconciler` thread is
+   ticking in the deployed API process every 60 s (it logs
+   `GateRepairReconciler started (interval=60s)` at startup and runs one
+   reconcile tick per interval), e.g.
+   `journalctl -u agent-api --since "30 min ago" | grep -i gate-repair`.
 
 ## Security operations
 
