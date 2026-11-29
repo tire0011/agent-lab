@@ -2,6 +2,9 @@
 
 Schema creation and additive migrations live in :mod:`.schema`; run, price,
 activity, and settings helpers live in :mod:`.records`.
+
+``record_failure_triage`` stays exported for tests only; production writes
+go through ``replace_failure_triage`` (#873).
 """
 
 from __future__ import annotations

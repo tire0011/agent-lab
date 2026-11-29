@@ -14,8 +14,13 @@ import a changed module is ``host_blocker`` by rule alone, with no model call
 (a repeated host-level blocker like #770 then costs no paid start). Every
 other group is labelled by the local llama-server with a JSON-schema answer;
 when the model is unavailable, too slow, or answers malformed or off-schema
-JSON, the label falls back to ``unclear``. Still no wiring into verification
-(later parts of #727 wire it in).
+JSON, the label falls back to ``unclear``.
+
+#873 (part 3 of #727): wired into the fail-closed timing check in
+``modules/experiment_service/service_parts/verification.py`` - confirmed
+host failures are grouped and labelled here, stored through
+``run_store.replace_failure_triage`` and summarised (top groups) in the
+needs_review reason.
 """
 
 from __future__ import annotations

@@ -76,6 +76,10 @@ def record_failure_triage(
 
     Idempotent per (experiment, signature): a rerun of the same experiment
     never duplicates a row (UNIQUE constraint + ON CONFLICT DO NOTHING).
+
+    Test-only since #873: production writes go through
+    :func:`replace_failure_triage`, which publishes a complete snapshot per
+    experiment. This insert-only helper stays exported for tests.
     """
     with conn:
         conn.execute(
