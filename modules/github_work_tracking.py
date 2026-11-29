@@ -1611,15 +1611,23 @@ class GitHubWorkTrackingService:
             logger.warning("could not post %s progress for experiment %s: %s", state, experiment_id, exc)
             return False
 
-    def _close_completed_issue(self, ref: GitHubWorkRef) -> None:
-        path = f"/repos/{self.repository}/issues/{ref.issue_number}"
+    def close_issue(self, number: int, *, state_reason: str = "completed") -> None:
+        """Close an issue by number (#731: the gate self-repair result close).
+
+        Idempotent: an issue GitHub already closed - e.g. by a merge's
+        "Fixes #N" - is success, not an error.
+        """
+        path = f"/repos/{self.repository}/issues/{number}"
         try:
-            self._request("PATCH", path, {"state": "closed", "state_reason": "completed"})
+            self._request("PATCH", path, {"state": "closed", "state_reason": state_reason})
         except GitHubWorkTrackingError:
             # The merge's "Fixes #N" can close the issue first; GitHub then
             # answers 422 "closed by another request". Closed is closed.
             if str((self._request("GET", path) or {}).get("state")) != "closed":
                 raise
+
+    def _close_completed_issue(self, ref: GitHubWorkRef) -> None:
+        self.close_issue(ref.issue_number)
 
     def _remote_branch_sha(self, branch_name: str) -> str:
         quoted = urllib.parse.quote(branch_name, safe="")

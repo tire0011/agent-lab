@@ -37,6 +37,14 @@ one. When the last finished window no longer repeats one failure, the state is
 cleared again (reset). An unreadable or incomplete stored value counts as not
 switched off: a corrupt gate must not silently disable self-repair.
 
+Part 3 (#731) builds on that state: the record may also carry ``repair_issue``
+(the GitHub issue whose merge is expected to repair the host blocker) and
+``needs_owner`` (set when the one verification run on the new main failed, so
+no further automatic switch-on is tried for that issue). Every switch-on/off
+is appended to a persisted event log (``gate_switched_off`` / ``gate_switched_on``)
+that :func:`status` exposes; :func:`switch_on` clears the switch-off state and
+logs the switch-on, :func:`mark_needs_owner` flags the record for the owner.
+
 The terminal status strings mirror ``modules.experiment_service.models`` and
 are kept local on purpose, so this leaf module never imports the experiment
 service package.
@@ -59,6 +67,17 @@ REPEAT_WINDOW = 3
 
 # ``service_settings`` key holding the JSON switch-off state.
 SETTING_KEY = "gate_self_repair.switch_off"
+
+# ``service_settings`` key holding the JSON list of gate switch events
+# (#731): ``{"event": ..., "at": ...}`` entries, oldest first.
+EVENTS_SETTING_KEY = "gate_self_repair.events"
+
+# Cap for the event log, so a long-lived database cannot grow it without bound.
+EVENTS_MAX = 100
+
+# The two switch events of the gate self-repair lifecycle.
+EVENT_SWITCHED_OFF = "gate_switched_off"
+EVENT_SWITCHED_ON = "gate_switched_on"
 
 # Only a run that ended ``failed`` carries a timing-check *failure*; every
 # other terminal status (needs_review included) breaks the streak.
@@ -252,7 +271,9 @@ def _switch_off_record(detection: BlockerDetection, timestamp: str) -> dict[str,
     }
 
 
-def _write_switch_off_record(conn: sqlite3.Connection, record: dict[str, Any]) -> None:
+def _write_switch_off_record(
+    conn: sqlite3.Connection, record: dict[str, Any], updated_at: str | None = None
+) -> None:
     """Upsert the record without committing; the caller owns the transaction."""
     conn.execute(
         """
@@ -260,7 +281,7 @@ def _write_switch_off_record(conn: sqlite3.Connection, record: dict[str, Any]) -
         VALUES (?, ?, ?)
         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
         """,
-        (SETTING_KEY, json.dumps(record), record["detected_at"]),
+        (SETTING_KEY, json.dumps(record), updated_at or record["detected_at"]),
     )
 
 
@@ -276,14 +297,18 @@ def persist_switch_off(
     """Write the switch-off state for a triggered *detection*; returns the record.
 
     A non-triggered detection is rejected before anything is written: only a
-    repeated blocker may switch the self-repair off.
+    repeated blocker may switch the self-repair off. The switch-off is also
+    appended to the persisted event log (#731), so every switch-off appears in
+    :func:`status`.
     """
     if not detection.triggered:
         raise ValueError("only a triggered detection can be persisted as switched off")
     if not detection.signature:
         raise ValueError("a triggered detection must carry a signature")
-    record = _switch_off_record(detection, now or _utcnow_iso())
-    _write_switch_off_record(conn, record)
+    timestamp = now or _utcnow_iso()
+    record = _switch_off_record(detection, timestamp)
+    _write_switch_off_record(conn, record, updated_at=timestamp)
+    _append_event(conn, EVENT_SWITCHED_OFF, timestamp, signature=record["signature"])
     conn.commit()
     return record
 
@@ -294,6 +319,135 @@ def clear_switch_off(conn: sqlite3.Connection) -> bool:
     A single DELETE decides: its rowcount says whether a state was present, so
     no separate read can disagree with the removal.
     """
+    removed = _delete_switch_off(conn)
+    conn.commit()
+    return removed
+
+
+def is_valid_repair_issue(value: Any) -> bool:
+    """Whether *value* can be a stored repair issue number: a positive int."""
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def stored_test_ids(record: dict[str, Any]) -> list[str]:
+    """The flagged test ids stored in a switch-off *record*'s signature (#731).
+
+    The signature is the JSON array of the sorted, deduplicated node ids the
+    repeated blocker flagged, so the ids the repair must clear on main are
+    recovered from it. Anything unreadable yields no ids - a repair check
+    without ids is no verdict, never a pass.
+    """
+    try:
+        ids = json.loads(record.get("signature") or "")
+    except ValueError:
+        return []
+    if not isinstance(ids, list):
+        return []
+    return [item for item in ids if isinstance(item, str) and item]
+
+
+def read_events(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """The persisted gate switch events, oldest first; [] when none or unreadable.
+
+    A corrupt or malformed log reads as empty: a broken log must never hide
+    the switch-off state it accompanies, and must never fabricate events.
+    """
+    raw = get_setting(conn, EVENTS_SETTING_KEY)
+    if raw is None:
+        return []
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return []
+    if not isinstance(data, list):
+        return []
+    events: list[dict[str, Any]] = []
+    for item in data:
+        if (
+            isinstance(item, dict)
+            and isinstance(item.get("event"), str)
+            and bool(item["event"])
+            and isinstance(item.get("at"), str)
+            and bool(item["at"])
+        ):
+            events.append(item)
+    return events
+
+
+def _append_event(
+    conn: sqlite3.Connection, event: str, timestamp: str, **fields: Any
+) -> dict[str, Any]:
+    """Append one switch event to the log without committing; returns the entry.
+
+    The log is capped at ``EVENTS_MAX`` entries (oldest dropped), so a
+    long-lived database cannot grow it without bound.
+    """
+    entry: dict[str, Any] = {"event": event, "at": timestamp}
+    for key, value in fields.items():
+        if value is not None:
+            entry[key] = value
+    events = read_events(conn)
+    events.append(entry)
+    conn.execute(
+        """
+        INSERT INTO service_settings (key, value, updated_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+        """,
+        (EVENTS_SETTING_KEY, json.dumps(events[-EVENTS_MAX:]), timestamp),
+    )
+    return entry
+
+
+def set_repair_issue(
+    conn: sqlite3.Connection, issue_number: int, *, now: str | None = None
+) -> dict[str, Any] | None:
+    """Record *issue_number* as the repair issue of the persisted switch-off state.
+
+    Returns the updated record, or None when no valid switch-off state exists
+    (with the gate on there is no repair issue to store). The issue number must
+    be a positive integer; anything else is a bug, not a repair issue.
+    """
+    if not is_valid_repair_issue(issue_number):
+        raise ValueError(f"repair issue must be a positive integer, got {issue_number!r}")
+    record = read_switch_off_state(conn)
+    if record is None:
+        return None
+    record["repair_issue"] = int(issue_number)
+    _write_switch_off_record(conn, record, updated_at=now or _utcnow_iso())
+    conn.commit()
+    return record
+
+
+def mark_needs_owner(conn: sqlite3.Connection, *, now: str | None = None) -> dict[str, Any] | None:
+    """Mark the persisted switch-off state ``needs_owner`` (#731); returns the record.
+
+    Set when the one verification run on the new main after the repair issue
+    merged did not pass: the gate stays off and no further automatic switch-on
+    is tried for that issue. None when no valid switch-off state exists.
+    """
+    record = read_switch_off_state(conn)
+    if record is None:
+        return None
+    timestamp = now or _utcnow_iso()
+    record["needs_owner"] = True
+    record["needs_owner_at"] = timestamp
+    _write_switch_off_record(conn, record, updated_at=timestamp)
+    conn.commit()
+    return record
+
+
+def switch_on(
+    conn: sqlite3.Connection, *, now: str | None = None, **event_fields: Any
+) -> bool:
+    """Switch the gate back on (#731): log ``gate_switched_on`` and clear the state.
+
+    The event is appended and the switch-off row removed in one commit, so a
+    crash between the two cannot leave a half-switched gate. Returns True when
+    a switch-off state was actually removed.
+    """
+    timestamp = now or _utcnow_iso()
+    _append_event(conn, EVENT_SWITCHED_ON, timestamp, **event_fields)
     removed = _delete_switch_off(conn)
     conn.commit()
     return removed
@@ -361,9 +515,16 @@ def check_and_persist_conn(
             )
             if not identical:
                 _write_switch_off_record(conn, record)
+                # #731: every switch-off is logged and appears in status().
+                _append_event(
+                    conn, EVENT_SWITCHED_OFF, timestamp, signature=record["signature"]
+                )
             changed = not identical
         elif existing is not None:
             changed = _delete_switch_off(conn)
+            if changed:
+                # The blocker no longer repeats, so the gate is on again.
+                _append_event(conn, EVENT_SWITCHED_ON, timestamp, reason="reset")
         else:
             changed = False
         _finish_write_transaction(conn, owns)
@@ -405,7 +566,7 @@ def is_switched_off_at(db_path: str = DEFAULT_DB_PATH) -> bool:
 
 
 def status(db_path: str = DEFAULT_DB_PATH) -> dict[str, Any]:
-    """The gate self-repair status block for the public API (#852).
+    """The gate self-repair status block for the public API (#852, #731).
 
     Opens *db_path* read-only - a missing database is never created - and
     reports the persisted switch-off state: ``switched_off`` and ``available``,
@@ -414,8 +575,13 @@ def status(db_path: str = DEFAULT_DB_PATH) -> dict[str, Any]:
     be read; an unreadable or corrupt record still counts as not switched off,
     so a broken gate never looks switched off in the API. The database path
     never appears in the result.
+
+    ``events`` (#731) always lists the persisted switch events
+    (``gate_switched_off`` / ``gate_switched_on``, oldest first) whenever the
+    database is readable, so every switch-on/off is visible here - also after
+    the state itself was cleared by a switch-on.
     """
-    info: dict[str, Any] = {"switched_off": False, "available": False}
+    info: dict[str, Any] = {"switched_off": False, "available": False, "events": []}
     try:
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     except sqlite3.Error:
@@ -424,12 +590,21 @@ def status(db_path: str = DEFAULT_DB_PATH) -> dict[str, Any]:
         record = read_switch_off_state(conn)
     except sqlite3.Error:
         return info
+    try:
+        events = read_events(conn)
+    except sqlite3.Error:
+        events = []
     finally:
         conn.close()
     info["available"] = True
+    info["events"] = events
     if record is not None:
         info["switched_off"] = True
         info["signature"] = record["signature"]
         info["experiment_ids"] = list(record["experiment_ids"])
         info["detected_at"] = record["detected_at"]
+        if record.get("repair_issue") is not None:
+            info["repair_issue"] = record["repair_issue"]
+        if record.get("needs_owner"):
+            info["needs_owner"] = True
     return info

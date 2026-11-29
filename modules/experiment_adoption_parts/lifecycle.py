@@ -354,6 +354,16 @@ class LifecycleMixin:
                 local_sync_pending=1,
                 updated_at=_utcnow_iso(),
             )
+            # #731: the merge still counts - if it was the stored repair issue,
+            # the gate is re-checked once on the new main here too.
+            try:
+                work_ref = self.github_work_tracking.for_experiment(experiment_id)
+            except Exception:  # noqa: BLE001 - recovery must not fail on this
+                work_ref = None
+            if work_ref is not None:
+                self._gate_self_repair_after_merge(
+                    work_ref, experiment_id, merged_sha, self._elog(experiment_id)
+                )
             return False
 
         merge_refusal = self._merge_refusal_for(experiment_id)

@@ -104,12 +104,12 @@ class StatusBlockTests(unittest.TestCase):
 
     def test_missing_database_is_unavailable_and_never_created(self) -> None:
         info = gate.status(self.db_path)
-        self.assertEqual(info, {"switched_off": False, "available": False})
+        self.assertEqual(info, {"switched_off": False, "available": False, "events": []})
         self.assertFalse(Path(self.db_path).exists())
 
     def test_fresh_database_is_available_and_not_switched_off(self) -> None:
         init_db(self.db_path)
-        self.assertEqual(gate.status(self.db_path), {"switched_off": False, "available": True})
+        self.assertEqual(gate.status(self.db_path), {"switched_off": False, "available": True, "events": []})
 
     def test_persisted_record_details_are_reported_without_the_path(self) -> None:
         record = persist_via_detection(self.db_path)
@@ -128,7 +128,7 @@ class StatusBlockTests(unittest.TestCase):
         finally:
             conn.close()
         info = gate.status(self.db_path)
-        self.assertEqual(info, {"switched_off": False, "available": True})
+        self.assertEqual(info, {"switched_off": False, "available": True, "events": []})
 
 
 class StatusApiTests(unittest.TestCase):
@@ -173,7 +173,7 @@ class StatusApiTests(unittest.TestCase):
 
     def test_missing_database_degrades_to_not_switched_off(self) -> None:
         block = self._block()
-        self.assertEqual(block, {"switched_off": False, "available": False})
+        self.assertEqual(block, {"switched_off": False, "available": False, "events": []})
         self.assertFalse(Path(self.db_path).exists())
 
     def test_corrupt_record_is_not_switched_off(self) -> None:

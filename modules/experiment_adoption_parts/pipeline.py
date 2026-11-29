@@ -624,6 +624,10 @@ class PipelineMixin:
                 f"Merged into {_DEFAULT_TARGET_BRANCH}"
                 + (f" as {published_sha[:12]}." if published_sha else "."),
             )
+            # #731: a merge of the stored repair issue re-checks the gate once
+            # on the new main; merges of other issues do nothing here. Never
+            # raises into the adoption it runs in.
+            self._gate_self_repair_after_merge(work_ref, experiment_id, published_sha, elog)
             return self.get(experiment_id)
         except ExperimentAdoptionError as exc:
             return self._finish_failure(experiment_id, reason=str(exc), elog=elog)

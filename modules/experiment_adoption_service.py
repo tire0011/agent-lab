@@ -73,6 +73,7 @@ from modules.experiment_adoption_parts.integration import IntegrationMixin
 from modules.experiment_adoption_parts.verification import VerificationMixin
 from modules.experiment_adoption_parts.github_pr import GitHubPrMixin
 from modules.experiment_adoption_parts.failure import FailureMixin
+from modules.experiment_adoption_parts.gate_repair import GateRepairMixin
 from modules.experiment_adoption_parts.pipeline import PipelineMixin
 
 
@@ -82,6 +83,7 @@ class ExperimentAdoptionService(
     VerificationMixin,
     GitHubPrMixin,
     FailureMixin,
+    GateRepairMixin,
     PipelineMixin,
 ):
     """Persisted, exactly-once experiment adoption state machine.
