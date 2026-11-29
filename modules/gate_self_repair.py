@@ -59,6 +59,24 @@ work (result comment, issue close) is persisted as pending report flags and
 retried without rerunning the check (:func:`mark_repair_reported` removes the
 record once reporting is complete).
 
+#882 (review follow-up for #731): every claim also stamps a ``claim_owner``
+token (:func:`new_claim_owner` - host, pid, boot id, process start, unique id)
+so a *force* re-claim of a verdict-less claimed record can tell a dead claimer
+from a live one (:func:`claim_owner_alive`). The force-re-claim decision is
+made inside the claim's ``BEGIN IMMEDIATE`` write transaction on the *shared
+database* and depends only on the persisted record - never on a caller
+assertion about held filesystem/adoption locks - so it holds for any two live
+processes sharing the database, whatever their lock paths: a force re-claim
+is refused while the recorded owner is provably alive, and allowed only when
+the previous claim carries no owner (a legacy record from before owner
+tracking: presumed dead), belongs to the same owner (this process re-driving
+its own interrupted attempt), is provably dead (the restart case: a dead
+process's pid is gone, and a recycled pid is caught by the boot id and the
+process start ticks), or is stale beyond ``CLAIM_STALE_AFTER_SECONDS`` when
+liveness is indeterminate (another host). This keeps the restart recovery
+while preventing two live processes sharing the database from rerunning the
+check concurrently.
+
 The terminal status strings mirror ``modules.experiment_service.models`` and
 are kept local on purpose, so this leaf module never imports the experiment
 service package.
@@ -67,10 +85,13 @@ service package.
 from __future__ import annotations
 
 import json
+import os
+import socket
 import sqlite3
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from modules.run_store import DEFAULT_DB_PATH, get_setting, init_db
@@ -99,6 +120,13 @@ _PENDING_STATUSES = (PENDING_PENDING, PENDING_CLAIMED, PENDING_VERDICT)
 
 # Cap for the event log, so a long-lived database cannot grow it without bound.
 EVENTS_MAX = 100
+
+# A claim whose owner liveness cannot be determined (the owner token names
+# another host, or is unreadable) is only force-reclaimable once it is this
+# old (#882): far beyond any legitimate check run, so a stale claim of a
+# vanished process is eventually re-driven even without a same-host liveness
+# answer.
+CLAIM_STALE_AFTER_SECONDS = 6 * 3600
 
 # The two switch events of the gate self-repair lifecycle.
 EVENT_SWITCHED_OFF = "gate_switched_off"
@@ -478,6 +506,130 @@ def switch_on(
     return removed
 
 
+def _read_boot_id() -> str:
+    """The Linux boot id, or "" when it cannot be read (#882 owner tokens)."""
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+    except OSError:
+        return ""
+
+
+def _read_process_start_ticks(pid: int) -> str:
+    """The starttime field of ``/proc/<pid>/stat``, or "" when unavailable.
+
+    Compared on a same-host liveness check so a recycled pid is not mistaken
+    for the original claimer. Field 22 overall; after the comm field the
+    remaining fields start at field 3, so starttime is index 19.
+    """
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+        return stat.rsplit(")", 1)[1].split()[19]
+    except (OSError, IndexError):
+        return ""
+
+
+def _pid_exists(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
+    return True
+
+
+def new_claim_owner() -> str:
+    """A fresh claim-owner token for this process (#882).
+
+    ``host|pid|boot_id|start_ticks|uuid``: :func:`claim_owner_alive` can decide
+    from it whether the owning process is still alive on the same host.
+    """
+    return "|".join(
+        [
+            socket.gethostname(),
+            str(os.getpid()),
+            _read_boot_id(),
+            _read_process_start_ticks(os.getpid()),
+            uuid.uuid4().hex,
+        ]
+    )
+
+
+def claim_owner_alive(token: str) -> bool | None:
+    """Whether the process that minted *token* is still alive (#882).
+
+    True/False when the token names this host and the pid/boot/start evidence
+    answers; None when liveness cannot be determined (another host, or an
+    unreadable token) - the caller must then fall back to staleness or refuse.
+    """
+    if not isinstance(token, str):
+        return None
+    parts = token.split("|")
+    if len(parts) != 5 or not parts[1].isdigit():
+        return None
+    host, pid_text, boot, start, _uuid = parts
+    if host != socket.gethostname():
+        return None
+    pid = int(pid_text)
+    if not _pid_exists(pid):
+        return False
+    current_boot = _read_boot_id()
+    if boot and current_boot and boot != current_boot:
+        return False  # pid recycled after a reboot: the claimer is gone
+    if start.isdigit():
+        current_start = _read_process_start_ticks(pid)
+        if current_start and current_start != start:
+            return False  # pid recycled within this boot
+    return True
+
+
+def _claim_is_stale(claimed_at: Any, now: str) -> bool:
+    """Whether a claim timestamp is older than ``CLAIM_STALE_AFTER_SECONDS``."""
+    try:
+        claimed = datetime.fromisoformat(str(claimed_at))
+        current = datetime.fromisoformat(now)
+    except ValueError:
+        return False
+    if claimed.tzinfo is None:
+        claimed = claimed.replace(tzinfo=timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    return (current - claimed).total_seconds() > CLAIM_STALE_AFTER_SECONDS
+
+
+def _force_reclaim_allowed(existing: dict[str, Any], owner: str | None, now: str) -> bool:
+    """Whether a *force* re-claim of the verdict-less claimed *existing* record is allowed (#882).
+
+    The decision runs inside the claim's ``BEGIN IMMEDIATE`` write transaction on
+    the shared database and depends only on the persisted record and the recorded
+    owner's liveness - never on a caller assertion about held locks - so it is
+    enforced by the database itself for any two processes sharing it, whatever
+    their lock paths. Allowed when the existing claim has no owner token (a
+    legacy record from before owner tracking: presumed dead), when it belongs
+    to the same owner (this process re-driving its own interrupted attempt),
+    when the owner is provably dead (:func:`claim_owner_alive` False - the
+    restart case), or when liveness is indeterminate (another host, unreadable
+    token) and the claim is stale beyond ``CLAIM_STALE_AFTER_SECONDS``. Refused
+    while the owner is provably alive: that is the two-live-processes case, and
+    rerunning the check concurrently would break "run once".
+    """
+    existing_owner = existing.get("claim_owner")
+    if not existing_owner:
+        return True
+    if owner and existing_owner == owner:
+        return True
+    alive = claim_owner_alive(str(existing_owner))
+    if alive is False:
+        return True
+    if alive is None:
+        return _claim_is_stale(existing.get("claimed_at"), now)
+    return False
+
+
 def _is_valid_pending_record(data: Any) -> bool:
     """A stored pending record only counts when every required field is typed."""
     if not isinstance(data, dict):
@@ -492,6 +644,11 @@ def _is_valid_pending_record(data: Any) -> bool:
     if status in (PENDING_CLAIMED, PENDING_VERDICT):
         token = data.get("claim_token")
         if not isinstance(token, str) or not token:
+            return False
+        # #882: the claim owner is optional (legacy claims have none) but,
+        # when present, must be a non-empty string.
+        claim_owner = data.get("claim_owner")
+        if claim_owner is not None and (not isinstance(claim_owner, str) or not claim_owner):
             return False
     if status == PENDING_VERDICT:
         if not isinstance(data.get("verdict"), str) or not data["verdict"]:
@@ -594,21 +751,37 @@ def record_pending_repair(
 
 
 def claim_pending_repair(
-    conn: sqlite3.Connection, *, repair_issue: int, force: bool = False, now: str | None = None
+    conn: sqlite3.Connection,
+    *,
+    repair_issue: int,
+    force: bool = False,
+    owner: str | None = None,
+    now: str | None = None,
 ) -> dict[str, Any] | None:
-    """Atomically claim the one verification run for *repair_issue* (#731).
+    """Atomically claim the one verification run for *repair_issue* (#731, #882).
 
-    Returns the claimed record (with its fresh ``claim_token``), or None when
-    the claim is not allowed: no pending record, a different repair issue, a
-    verdict already recorded, an already-claimed record (unless *force*), or
-    the switch-off state no longer active for this repair issue (cleared,
-    reset, or ``needs_owner``). A normal claim only takes a ``pending`` record,
-    so two live processes cannot both run the check; *force* re-claims a
+    Returns the claimed record (with its fresh ``claim_token`` and, when
+    *owner* is given, the stamped ``claim_owner``), or None when the claim is
+    not allowed: no pending record, a different repair issue, a verdict
+    already recorded, an already-claimed record (unless *force*), or the
+    switch-off state no longer active for this repair issue (cleared, reset,
+    or ``needs_owner``). A normal claim only takes a ``pending`` record, so
+    two live processes cannot both run the check. *force* re-claims a
     verdict-less ``claimed`` record and exists for the defined restart
-    handling of an interrupted check - the recovery path runs when the
-    previous claimer is presumed dead, and the check has no result yet, so
-    "run once" still holds. The claim and the state re-read run in one write
-    transaction, so a concurrent writer cannot interleave.
+    handling of an interrupted check; since #882 the force re-claim of a
+    record owned by someone else is gated by :func:`_force_reclaim_allowed`,
+    which runs in the same write transaction on the shared database and
+    decides purely from the persisted ``claim_owner`` and its liveness: it is
+    refused while the previous owner is provably alive - two live processes
+    sharing the database (whatever their lock paths) must not rerun the check
+    concurrently - and allowed when the owner is dead, the claim is stale
+    while liveness is indeterminate, it is the same owner, or the record
+    predates owner tracking (presumed dead). There is deliberately no
+    "serialized caller" bypass: a lock-holding assertion is unverifiable
+    inside the database, so the previous review's concurrent-rerun hole stays
+    closed by the record itself. The check has no result yet in all allowed
+    cases, so "run once" still holds. The claim and the state re-read run in
+    one write transaction, so a concurrent writer cannot interleave.
     """
     if not is_valid_repair_issue(repair_issue):
         raise ValueError(f"repair issue must be a positive integer, got {repair_issue!r}")
@@ -625,6 +798,11 @@ def claim_pending_repair(
         ):
             _finish_write_transaction(conn, owns)
             return None
+        if pending["status"] == PENDING_CLAIMED and not _force_reclaim_allowed(
+            pending, owner, timestamp
+        ):
+            _finish_write_transaction(conn, owns)
+            return None
         state = read_switch_off_state(conn)
         if (
             state is None
@@ -637,6 +815,8 @@ def claim_pending_repair(
         pending["status"] = PENDING_CLAIMED
         pending["claim_token"] = token
         pending["claimed_at"] = timestamp
+        if owner:
+            pending["claim_owner"] = str(owner)
         _write_pending(conn, pending, timestamp)
         _finish_write_transaction(conn, owns)
         return dict(pending)

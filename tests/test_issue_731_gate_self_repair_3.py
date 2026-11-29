@@ -78,6 +78,17 @@ def persist_state(conn, *, repair_issue: int | None = REPAIR_ISSUE, ids=(TEST_A,
     return record
 
 
+def dead_owner_token() -> str:
+    """An owner token of a process that is provably dead on this host (#882).
+
+    Used to simulate a process that died mid-check: after a real restart the
+    old process's pid is gone, so :func:`gate.claim_owner_alive` answers False
+    and the restart reconcile may force-reclaim its verdict-less claim.
+    """
+    parts = gate.new_claim_owner().split("|")
+    return "|".join([parts[0], "99999999", parts[2], parts[3], "d" * 32])
+
+
 class FakeTracking:
     """Minimal stand-in for GitHubWorkTrackingService used by the hook tests."""
 
@@ -747,6 +758,11 @@ class MergeHookTests(unittest.TestCase):
         self.assertIsNotNone(pending)
         self.assertEqual(pending["status"], gate.PENDING_PENDING)
         # The check is interrupted (the process dies mid-check): no verdict.
+        # Stamp the claim with a dead owner token - after a real process restart
+        # the old pid is gone, so the restart reconcile may force-reclaim the
+        # verdict-less claim (#882: the database decides from owner liveness,
+        # not from a lock-holding caller assertion).
+        self.service._gate_repair_owner = dead_owner_token()
         with self._patched_check("ok", side_effect=KeyboardInterrupt):
             with self.assertRaises(KeyboardInterrupt):
                 self._merge()
