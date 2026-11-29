@@ -422,10 +422,8 @@ def _migrate_experiment_lessons(conn: sqlite3.Connection) -> None:
 def _migrate_failure_triage(conn: sqlite3.Connection) -> None:
     """#873 (part 3 of #727): triaged failure groups of a fail-closed timing check.
 
-    One row per (experiment, signature); the UNIQUE constraint plus
-    ``ON CONFLICT DO NOTHING`` in the write keeps a rerun of the same experiment
-    from duplicating rows. ``CREATE TABLE IF NOT EXISTS`` makes the migration
-    itself idempotent.
+    The UNIQUE constraint enforces one row per (experiment, signature).
+    The migration is safe to run repeatedly.
     """
     conn.executescript(
         """

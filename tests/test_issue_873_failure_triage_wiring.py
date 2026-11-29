@@ -12,6 +12,7 @@ a timing check that passes writes nothing. The read side is the
 
 from __future__ import annotations
 
+import builtins
 import json
 import os
 import subprocess
@@ -98,6 +99,35 @@ class FailureTriageStoreTests(unittest.TestCase):
         self.assertEqual(list_failure_triage(self.conn, 0), [])
         self.assertEqual(len(list_failure_triage(self.conn, 1)), 1)
 
+    def test_process_crash_discards_uncommitted_snapshot(self) -> None:
+        record_failure_triage(
+            self.conn, experiment_id="e1", signature="old", count=1,
+            label="unclear", why="old reason", created_at="2026-01-01T00:00:01Z",
+        )
+        old = list_failure_triage(self.conn)
+        self.conn.execute(
+            """CREATE TRIGGER crash_second_group BEFORE INSERT ON failure_triage
+               WHEN NEW.signature = 'second' BEGIN SELECT crash(); END"""
+        )
+        child = subprocess.run(
+            [sys.executable, "-c", """
+import os
+import sqlite3
+import sys
+from modules.run_store import replace_failure_triage
+
+conn = sqlite3.connect(sys.argv[1])
+conn.create_function("crash", 0, lambda: os._exit(23))
+replace_failure_triage(
+    conn, "e1", [("first", 3, "unclear", "one"), ("second", 2, "unclear", "two")],
+    "2026-01-01T00:00:02Z",
+)
+""", self.db_path],
+            timeout=10,
+        )
+        self.assertEqual(child.returncode, 23)
+        self.assertEqual(list_failure_triage(self.conn), old)
+
     def test_same_experiment_and_signature_is_not_duplicated(self) -> None:
         for index in range(3):
             record_failure_triage(
@@ -130,6 +160,10 @@ TEST_IDS = (
     "tests/test_c.py::test_x",
     "tests/test_d.py::test_y",
 )
+HOST_FAILURE_REASON = (
+    "timing check failed closed: error: these tests fail on this host without drift too, "
+    "so there is no timing verdict: " + ", ".join(TEST_IDS)
+)
 DRIFT_TAILS = {
     TEST_IDS[0]: assert_tail("a"),
     TEST_IDS[1]: assert_tail("b"),
@@ -154,7 +188,7 @@ def _fail_closed_run():
     return _fake_run(DRIFT_TAILS, dict(DRIFT_TAILS), "timing_sensitive: " + ", ".join(TEST_IDS))
 
 
-def _fake_triage(groups, changed_files, client=None):
+def _fake_triage(groups, changed_files, *, worktree_path):
     """Deterministic stand-in for modules.failure_triage.triage (order preserved)."""
     return [
         {
@@ -242,10 +276,7 @@ def test_fail_closed_reason_contains_dominant_group_and_stores_rows(service):
     # The dominant group (3 of 4 tests) leads the appended top groups.
     assert f"top failure groups: {ASSERT_SIG} (3, host_blocker)" in result.error
     assert f"{VALUE_SIG} (1, unclear)" in result.error
-    # The appended part is capped.
-    appended = result.error.split("top failure groups: ", 1)[1]
-    assert len("top failure groups: " + appended) <= TIMING_TRIAGE_REASON_MAX_CHARS
-    assert len(appended) <= TIMING_TRIAGE_REASON_MAX_CHARS
+    assert len(result.error) <= TIMING_TRIAGE_REASON_MAX_CHARS
     # Both groups are stored, one row each.
     rows = {row["signature"]: row for row in _triage_rows(svc, experiment_id)}
     assert set(rows) == {ASSERT_SIG, VALUE_SIG}
@@ -305,11 +336,7 @@ def test_triage_exception_leaves_verdict_and_old_reason_unchanged(service):
 
     assert result.status == "needs_review"
     # Exactly the old fail-closed reason: no appended groups.
-    expected = (
-        "timing check failed closed: error: these tests fail on this host without drift too, "
-        "so there is no timing verdict: " + ", ".join(TEST_IDS)
-    )
-    assert result.error == expected
+    assert result.error == HOST_FAILURE_REASON
     assert "top failure groups" not in result.error
     assert _triage_rows(svc, experiment_id) == []
     (event,) = _events(svc, experiment_id, "failure_triage_failed")
@@ -333,8 +360,139 @@ def test_rerun_for_same_experiment_does_not_duplicate_rows(service):
     assert first[0] == second[0] == "needs_review"
     assert first[1] == second[1]
     assert len(rows_after_first) == 2
-    assert len(rows_after_second) == 2
+    assert rows_after_second == rows_after_first
     assert {row["signature"] for row in rows_after_second} == {ASSERT_SIG, VALUE_SIG}
+
+
+def test_long_reason_reserves_space_for_three_complete_group_counts_and_labels(service):
+    svc, repo, base = service
+    tails = {
+        f"tests/test_example.py::test_case[{marker * 650}]": f"ValueError: {marker * 650}"
+        for marker in "abcd"
+    }
+    run = _fake_run(tails, tails, "timing_sensitive: " + ", ".join(tails))
+    with patch("modules.timing_check.run_timing_check", side_effect=run), \
+            patch("modules.failure_triage.triage", side_effect=_fake_triage):
+        experiment_id, result = _verify(svc, repo, base)
+
+    assert result.status == "needs_review"
+    assert len(result.error) == TIMING_TRIAGE_REASON_MAX_CHARS
+    assert result.error.count("(1, unclear)") == 3
+    assert "top failure groups: ValueError: aaa" in result.error
+    assert len(_triage_rows(svc, experiment_id)) == 4
+
+
+@pytest.mark.parametrize("error", [RuntimeError("crashed"), KeyboardInterrupt(), SystemExit(1)])
+def test_failed_control_does_not_triage_partial_tails(service, error):
+    svc, repo, base = service
+
+    def run(repo, tests, drift_ms=50, **kwargs):
+        kwargs["tails"].update(DRIFT_TAILS)
+        if drift_ms:
+            return "timing_sensitive: " + ", ".join(TEST_IDS)
+        raise error
+
+    with patch("modules.timing_check.run_timing_check", side_effect=run), \
+            patch("modules.failure_triage.triage") as classify:
+        experiment_id, result = _verify(svc, repo, base)
+
+    assert result.status == "needs_review"
+    assert "top failure groups" not in result.error
+    classify.assert_not_called()
+    assert _triage_rows(svc, experiment_id) == []
+
+
+def test_failed_import_and_error_logging_preserve_verdict(service):
+    svc, repo, base = service
+    experiment = svc.create_experiment("Add a test")
+    svc._force_status(experiment.id, STATUS_VERIFYING, base_commit_sha=base)
+    elog = MagicMock()
+    elog.error.side_effect = OSError("log file unavailable")
+    original_import = builtins.__import__
+
+    def import_module(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "modules" and fromlist and "failure_triage" in fromlist:
+            raise ImportError("triage unavailable")
+        return original_import(name, globals, locals, fromlist, level)
+
+    with patch.dict("os.environ", {"NEXUS_TIMING_CHECK": "1"}), \
+            patch("modules.timing_check.run_timing_check", side_effect=_fail_closed_run()), \
+            patch("builtins.__import__", side_effect=import_module):
+        result = svc._run_timing_check(experiment.id, str(repo), "", elog)
+
+    assert result == ("needs_review", HOST_FAILURE_REASON)
+    elog.error.assert_called_once()
+    assert _triage_rows(svc, experiment.id) == []
+
+
+@pytest.mark.parametrize("interruption", [KeyboardInterrupt(), SystemExit(1)])
+def test_interrupted_triage_preserves_verdict(service, interruption):
+    svc, repo, base = service
+    with patch("modules.timing_check.run_timing_check", side_effect=_fail_closed_run()), \
+            patch("modules.failure_triage.triage", side_effect=interruption):
+        experiment_id, result = _verify(svc, repo, base)
+
+    assert (result.status, result.error) == ("needs_review", HOST_FAILURE_REASON)
+    assert _triage_rows(svc, experiment_id) == []
+
+
+@pytest.mark.parametrize("previous_snapshot", [False, True])
+def test_second_insert_failure_rolls_back_and_retry_replaces_snapshot(service, previous_snapshot):
+    svc, repo, base = service
+    experiment = svc.create_experiment("Add a test")
+    svc._force_status(experiment.id, STATUS_VERIFYING, base_commit_sha=base)
+    elog = svc.get_experiment_logger(experiment.id)
+    if previous_snapshot:
+        record_failure_triage(
+            svc._conn, experiment_id=experiment.id, signature="old signature", count=2,
+            label="unclear", why="old classification", created_at="2026-01-01T00:00:01Z",
+        )
+    before = _triage_rows(svc, experiment.id)
+    svc._conn.execute(
+        """CREATE TRIGGER reject_second_group BEFORE INSERT ON failure_triage
+           WHEN NEW.signature LIKE 'ValueError:%'
+           BEGIN SELECT RAISE(FAIL, 'second row rejected'); END"""
+    )
+
+    with patch.dict("os.environ", {"NEXUS_TIMING_CHECK": "1"}), \
+            patch("modules.timing_check.run_timing_check", side_effect=_fail_closed_run()), \
+            patch("modules.failure_triage.triage", side_effect=_fake_triage):
+        assert svc._run_timing_check(experiment.id, str(repo), "", elog) == (
+            "needs_review", HOST_FAILURE_REASON,
+        )
+        assert _triage_rows(svc, experiment.id) == before
+        assert not svc._conn.in_transaction
+        svc._conn.execute("DROP TRIGGER reject_second_group")
+        status, reason = svc._run_timing_check(experiment.id, str(repo), "", elog)
+
+    assert status == "needs_review"
+    assert f"{ASSERT_SIG} (3, host_blocker)" in reason
+    assert {row["signature"] for row in _triage_rows(svc, experiment.id)} == {ASSERT_SIG, VALUE_SIG}
+
+
+def test_tails_and_model_explanations_are_redacted(service):
+    svc, repo, base = service
+    fake_secret = "synthetic-credential-123456"
+    tails = {TEST_IDS[0]: f"ValueError: {fake_secret}"}
+    run = _fake_run(tails, tails, "timing_sensitive: " + TEST_IDS[0])
+
+    def classify(groups, changed_files, *, worktree_path):
+        assert worktree_path == str(repo)
+        assert groups[0]["signature"] == "ValueError: ****"
+        assert groups[0]["tails"] == {TEST_IDS[0]: "ValueError: ****"}
+        return [{**_fake_triage(groups, changed_files, worktree_path=worktree_path)[0],
+                 "why": f"model echoed {fake_secret}"}]
+
+    with patch.dict("os.environ", {"TRIAGE_TEST_TOKEN": fake_secret}), \
+            patch("modules.timing_check.run_timing_check", side_effect=run), \
+            patch("modules.failure_triage.triage", side_effect=classify):
+        experiment_id, result = _verify(svc, repo, base)
+
+    assert "ValueError: **** (1, unclear)" in result.error
+    (row,) = svc._conn.execute(
+        "SELECT signature, why FROM failure_triage WHERE experiment_id = ?", (experiment_id,),
+    ).fetchall()
+    assert tuple(row) == ("ValueError: ****", "model echoed ****")
 
 
 # --- read operation and MCP tool ---------------------------------------------------
@@ -407,6 +565,11 @@ class FailureTriageListTests(unittest.TestCase):
         )
         self.addCleanup(service.close)
         fake = FakeMcp()
+        with service._conn:
+            service._conn.execute(
+                "UPDATE failure_triage SET why = why || ?",
+                ("; token=synthetic-readback-1234",),
+            )
         with patch.object(nexus_mcp, "MCPServer", return_value=fake), \
                 patch.object(api, "_resolve_experiment_service", return_value=service):
             nexus_mcp._build_mount_app()
@@ -417,7 +580,7 @@ class FailureTriageListTests(unittest.TestCase):
         row = listed["failure_triage"][0]
         self.assertEqual(
             (row["experiment_id"], row["signature"], row["count"], row["label"], row["why"]),
-            ("exp-1", ASSERT_SIG, 12, "host_blocker", "rule: 12 tests share this signature"),
+            ("exp-1", ASSERT_SIG, 12, "host_blocker", "rule: 12 tests share this signature; token=****"),
         )
 
 

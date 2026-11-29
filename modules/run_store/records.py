@@ -3,6 +3,8 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from modules.redaction import redact_outbound
+
 from .prices import WILDCARD_MODEL
 
 
@@ -85,6 +87,30 @@ def record_failure_triage(
         )
 
 
+def replace_failure_triage(
+    conn: sqlite3.Connection,
+    experiment_id: str,
+    groups: list[tuple[str, int, str, str]],
+    created_at: str,
+) -> None:
+    """Publish a complete triage snapshot, preserving identical retries."""
+    existing = conn.execute(
+        "SELECT signature, count, label, why FROM failure_triage WHERE experiment_id = ?",
+        (experiment_id,),
+    )
+    if sorted(map(tuple, existing)) == sorted(groups):
+        return
+
+    with conn:
+        conn.execute("DELETE FROM failure_triage WHERE experiment_id = ?", (experiment_id,))
+        conn.executemany(
+            """INSERT INTO failure_triage
+               (experiment_id, signature, count, label, why, created_at)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            [(experiment_id, *group, created_at) for group in groups],
+        )
+
+
 def list_failure_triage(conn: sqlite3.Connection, limit: int = 50) -> list[dict[str, Any]]:
     """#873: stored failure-triage rows, newest first."""
     if limit <= 0:
@@ -95,7 +121,12 @@ def list_failure_triage(conn: sqlite3.Connection, limit: int = 50) -> list[dict[
         (min(int(limit), 200),),
     )
     columns = [description[0] for description in cursor.description]
-    return [dict(zip(columns, row)) for row in cursor.fetchall()]
+    rows = [dict(zip(columns, row)) for row in cursor.fetchall()]
+    for row in rows:
+        row["signature"] = redact_outbound(row["signature"])
+        if row["why"] is not None:
+            row["why"] = redact_outbound(row["why"])
+    return rows
 
 
 def get_applicable_price(
