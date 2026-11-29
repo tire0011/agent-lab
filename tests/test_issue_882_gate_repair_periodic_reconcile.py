@@ -217,11 +217,43 @@ class ForceClaimSafetyTests(unittest.TestCase):
         reclaimed = self._claim(force=True, owner=gate.new_claim_owner())
         self.assertIsNotNone(reclaimed)
 
-    def test_force_allowed_for_a_legacy_claim_without_owner(self) -> None:
-        claimed = self._claim()  # no owner stamped (pre-#882 claim)
-        self.assertNotIn("claim_owner", claimed)
-        reclaimed = self._claim(force=True)
+    def _legacy_ownerless_claim(self, claimed_at: str) -> dict:
+        """A pre-#882 claimed record: the ``claim_owner`` stripped from the stored JSON."""
+        claimed = self._claim(owner=dead_owner_token(), now=claimed_at)
+        self.assertIsNotNone(claimed)
+        row = self.conn.execute(
+            "SELECT value FROM service_settings WHERE key = ?", (gate.PENDING_SETTING_KEY,)
+        ).fetchone()
+        record = json.loads(row[0])
+        record.pop("claim_owner", None)
+        self.conn.execute(
+            "UPDATE service_settings SET value = ? WHERE key = ?",
+            (json.dumps(record), gate.PENDING_SETTING_KEY),
+        )
+        self.conn.commit()
+        pending = gate.read_pending_repair(self.conn)
+        self.assertIsNotNone(pending)  # still a valid record: owner stays optional on read
+        self.assertNotIn("claim_owner", pending)
+        return record
+
+    def test_force_refused_for_a_fresh_legacy_claim_without_owner(self) -> None:
+        # #885: an owner-less claim is no longer presumed dead on sight - while
+        # it is fresh it may still belong to a live process that did not stamp
+        # an owner, so a second live process must not force-reclaim it.
+        record = self._legacy_ownerless_claim(NOW)
+        refused = self._claim(force=True, owner=gate.new_claim_owner())
+        self.assertIsNone(refused)
+        pending = gate.read_pending_repair(self.conn)
+        self.assertEqual(pending["claim_token"], record["claim_token"])
+        self.assertNotIn("claim_owner", pending)
+
+    def test_force_allowed_for_a_stale_legacy_claim_without_owner(self) -> None:
+        record = self._legacy_ownerless_claim(NOW)
+        later = (datetime.fromisoformat(NOW) + timedelta(seconds=gate.CLAIM_STALE_AFTER_SECONDS + 60)).isoformat()
+        reclaimed = self._claim(force=True, owner=gate.new_claim_owner(), now=later)
         self.assertIsNotNone(reclaimed)
+        self.assertNotEqual(reclaimed["claim_token"], record["claim_token"])
+        self.assertIn("claim_owner", reclaimed)  # the re-claim itself is owned
 
     def test_force_refused_for_an_indeterminate_owner_unless_stale(self) -> None:
         self._claim(owner=other_host_owner_token())
