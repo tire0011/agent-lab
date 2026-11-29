@@ -41,6 +41,7 @@ from modules.nexus_chat_jobs import NexusChatJobService, STATUS_FAILED, STATUS_S
 from modules.heartbeat import resolve_stale_timeout
 from modules.nexus_task_store import NexusTaskStore
 from modules.task_orchestrator import TaskOrchestratorError
+from modules.experiment_adoption_parts.gate_repair import GateRepairReconciler
 from modules.experiment_adoption_service import ExperimentAdoptionError, ExperimentAdoptionService
 from modules.experiment_service import (
     ExperimentNotCancellableError,
@@ -541,6 +542,10 @@ async def lifespan(app: FastAPI):
 
         worker = MailboxTaskWorker(mts)
         worker.start()
+        # #882: periodically re-drive a persisted pending gate self-repair
+        # record in this long-running process, without waiting for a restart.
+        gate_reconciler = GateRepairReconciler(_resolve_experiment_adoption_service())
+        gate_reconciler.start()
         stall_sweep_stop = threading.Event()
         _start_stall_sweeper(stall_sweep_stop)
         try:
@@ -548,6 +553,7 @@ async def lifespan(app: FastAPI):
         finally:
             stall_sweep_stop.set()
             worker.stop()
+            gate_reconciler.stop()
 
 
 app = FastAPI(lifespan=lifespan)

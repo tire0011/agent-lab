@@ -39,6 +39,27 @@ repair issue is deferred on every path (``Fixes``/``Closes``/
 ``_close_completed_issue``) until the verification passed, so the issue cannot
 close before the result is known.
 
+#882 (review follow-up for #731) closes the two gaps the review found:
+
+- *Periodic reconcile*: a long-running process also re-drives a pending record
+  without a restart - e.g. a fetch/sync exception in the pipeline after the
+  merge evidence was persisted but before :meth:`_gate_self_repair_after_merge`
+  ran, or an infrastructure failure that left the record claimed without a
+  verdict. :meth:`reconcile_pending_gate_repair` is one such tick;
+  :class:`GateRepairReconciler` runs it periodically in the API process (the
+  restart path above still handles startup).
+- *Concurrent-claimer safety*: every reconcile that may force-reclaim a
+  verdict-less claimed record holds the cross-process adoption lock
+  (:class:`modules.mailbox.MailboxLock` on the service's ``lock_path``) for
+  the whole claim+check+verdict, so two live processes sharing the database
+  and lock path cannot rerun the check concurrently - whoever holds the lock
+  is the only driver. A process that died releases the flock with its
+  process, so the next reconcile force-reclaims exactly as before (restart
+  recovery is unchanged). The claim itself additionally stamps a
+  ``claim_owner`` token, and :func:`modules.gate_self_repair.claim_pending_repair`
+  refuses a force re-claim while that owner is provably alive unless the
+  caller is serialized by the lock.
+
 Where each blocking review finding of the previous attempt is fixed:
 
 1. repair-issue producer wired into the production workflow:
@@ -77,14 +98,23 @@ import logging
 import shutil
 import subprocess
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
 from modules import gate_self_repair, timing_check
 from modules.experiment_adoption_parts.core import _DEFAULT_TARGET_BRANCH
+from modules.mailbox import MailboxLock
 from modules.redaction import redact_outbound
 
 logger = logging.getLogger("modules.experiment_adoption_service")
+
+# How often the periodic reconciler (#882) re-checks for a persisted pending
+# gate repair record in a long-running process. The restart path
+# (``recover_after_restart``) handles the startup case; this closes the gap for
+# records whose in-process processing was skipped or infrastructure-failed
+# without a restart.
+GATE_REPAIR_RECONCILE_INTERVAL_SECONDS = 60.0
 
 
 def _gate_repair_marker(repair_issue: int, commit: str, *, passed: bool) -> str:
@@ -162,29 +192,100 @@ class GateRepairMixin:
                 "gate self-repair check after the merge of %s failed", experiment_id
             )
 
+    def _gate_repair_owner_token(self) -> str:
+        """This process's claim-owner token (#882), minted once per service."""
+        owner = getattr(self, "_gate_repair_owner", None)
+        if not owner:
+            owner = gate_self_repair.new_claim_owner()
+            self._gate_repair_owner = owner
+        return owner
+
+    def _gate_repair_busy_lock(self) -> threading.Lock:
+        """The in-process guard: one gate-repair processing run at a time (#882)."""
+        lock = getattr(self, "_gate_repair_busy", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._gate_repair_busy = lock
+        return lock
+
     def _reconcile_gate_repair(self) -> None:
-        """Reconcile a persisted pending repair verification after a restart (#731).
+        """Reconcile a persisted pending repair verification (#731, #882).
 
         Independent of any adoption row: the merge evidence is already durable
         in the pending record. A verdict-less record is claimed (again) and
         checked; a record with a verdict only finishes its reporting - the
-        timing check is never rerun once it has a verdict. Never raises.
+        timing check is never rerun once it has a verdict.
+
+        #882: the whole reconcile - including the force re-claim of a
+        verdict-less record and the check run - happens while holding the
+        cross-process adoption lock on ``lock_path``. Two live processes
+        sharing the database and lock path therefore cannot rerun the check
+        concurrently: whoever holds the lock is the only driver, and a process
+        that died releases the flock with its process, so the next reconcile
+        force-reclaims exactly as the restart path always did (the claim-level
+        owner check in :func:`modules.gate_self_repair.claim_pending_repair`
+        additionally refuses a force re-claim while the previous owner is
+        provably alive and the caller is not serialized by this lock). When
+        the lock is held elsewhere this reconcile is skipped and retried by the
+        next trigger (restart recovery or the periodic reconciler). Never
+        raises.
+        """
+        try:
+            self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+            lock = MailboxLock(self.lock_path)
+            if not lock.acquire():
+                logger.info(
+                    "gate self-repair reconcile skipped: the adoption lock at %s is "
+                    "held by another live process",
+                    self.lock_path,
+                )
+                return
+            try:
+                with self._lock:
+                    pending = gate_self_repair.read_pending_repair(self._conn)
+                if pending is None:
+                    return
+                experiment_id = (
+                    pending.get("experiment_id")
+                    or f"gate-repair-#{pending['repair_issue']}"
+                )
+                # force_claim: this is the restart/periodic path, running under
+                # the adoption lock, so a verdict-less claim left behind by an
+                # interrupted (dead) process is re-claimed and the check rerun -
+                # it has no result yet.
+                self._process_gate_repair(
+                    experiment_id, self._elog(experiment_id), force_claim=True
+                )
+            finally:
+                lock.release()
+        except Exception:  # noqa: BLE001 - reconciliation must not break recovery
+            logger.exception("gate self-repair reconcile failed")
+
+    def reconcile_pending_gate_repair(self) -> bool:
+        """One periodic reconcile tick in a long-running process (#882).
+
+        Re-drives a persisted pending repair record without a restart: a
+        record whose in-process processing was skipped (e.g. a fetch/sync
+        exception in the pipeline after the merge evidence was persisted but
+        before the after-merge hook ran) is claimed and checked here, a
+        verdict-less claim left by an infrastructure failure is re-driven, and
+        a record with a verdict only finishes its reporting - the check is
+        never rerun once it has a verdict. Returns True when a pending record
+        existed. Never raises.
         """
         try:
             with self._lock:
                 pending = gate_self_repair.read_pending_repair(self._conn)
-            if pending is None:
-                return
-            experiment_id = (
-                pending.get("experiment_id")
-                or f"gate-repair-#{pending['repair_issue']}"
+        except Exception:  # noqa: BLE001 - a tick must never fail its caller
+            logger.warning(
+                "gate self-repair periodic reconcile: pending record unreadable",
+                exc_info=True,
             )
-            # force_claim: this is the restart path, so a verdict-less claim
-            # left behind by an interrupted (dead) process is re-claimed and
-            # the check rerun - it has no result yet.
-            self._process_gate_repair(experiment_id, self._elog(experiment_id), force_claim=True)
-        except Exception:  # noqa: BLE001 - reconciliation must not break recovery
-            logger.exception("gate self-repair reconcile failed")
+            return False
+        if pending is None:
+            return False
+        self._reconcile_gate_repair()
+        return True
 
     def _ensure_gate_repair_issue(self) -> None:
         """Land the part-2 repair-issue producer: persist the repair issue number (#731).
@@ -254,13 +355,26 @@ class GateRepairMixin:
     # ------------------------------------------------------------------ processing
 
     def _process_gate_repair(self, experiment_id: str, elog: Any, *, force_claim: bool = False) -> None:
-        """Drive the persisted pending repair record to completion, once.
+        """Drive the persisted pending repair record to completion, once (#731, #882).
 
         Claim -> resolve the authoritative new main -> run the timing check
         once -> record the verdict (conditional on the claim) -> report.
         A record that already has a verdict is only reported, never re-checked.
-        *force_claim* is the restart path's re-claim of an interrupted attempt.
+        *force_claim* is the restart/periodic path's re-claim of an interrupted
+        attempt. At most one processing run is active per process at a time
+        (#882): when another run holds the in-process guard, this call returns
+        and the running one drives the record to its verdict.
         """
+        busy = self._gate_repair_busy_lock()
+        if not busy.acquire(blocking=False):
+            return
+        try:
+            self._process_gate_repair_locked(experiment_id, elog, force_claim=force_claim)
+        finally:
+            busy.release()
+
+    def _process_gate_repair_locked(self, experiment_id: str, elog: Any, *, force_claim: bool = False) -> None:
+        """The processing body of :meth:`_process_gate_repair`; caller holds the busy guard."""
         with self._lock:
             pending = gate_self_repair.read_pending_repair(self._conn)
         if pending is None:
@@ -271,7 +385,15 @@ class GateRepairMixin:
             return
         with self._lock:
             claimed = gate_self_repair.claim_pending_repair(
-                self._conn, repair_issue=repair_issue, force=force_claim
+                self._conn,
+                repair_issue=repair_issue,
+                force=force_claim,
+                # #882: stamp this process as the claim owner; a force re-claim
+                # is "serialized" because the caller (the after-merge hook runs
+                # inside the pipeline's adoption lock, the reconcile paths hold
+                # the lock themselves) holds the cross-process adoption lock.
+                owner=self._gate_repair_owner_token(),
+                serialized=True,
             )
         if claimed is None:
             # Not claimable: the state changed or a verdict landed meanwhile.
@@ -609,3 +731,36 @@ class GateRepairMixin:
             "tried for this issue.",
         ])
         return "\n".join(lines)
+
+
+class GateRepairReconciler(threading.Thread):
+    """Periodic trigger for the pending gate self-repair reconcile (#882).
+
+    A long-running process re-drives a persisted pending repair record whose
+    in-process processing was skipped or infrastructure-failed, without
+    waiting for a restart; the restart path (``recover_after_restart``) still
+    handles the startup case. Each tick is one
+    :meth:`GateRepairMixin.reconcile_pending_gate_repair` call, which is
+    serialized across live processes by the adoption lock and never reruns a
+    check that already has a verdict. Modeled on ``MailboxTaskWorker``.
+    """
+
+    def __init__(
+        self, service: Any, interval: float = GATE_REPAIR_RECONCILE_INTERVAL_SECONDS
+    ) -> None:
+        super().__init__(daemon=True, name="gate-repair-reconciler")
+        self._service = service
+        self._interval = max(0.05, float(interval))
+        self._stop_event = threading.Event()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+
+    def run(self) -> None:
+        logger.info("GateRepairReconciler started (interval=%.0fs)", self._interval)
+        while not self._stop_event.wait(self._interval):
+            try:
+                self._service.reconcile_pending_gate_repair()
+            except Exception:  # noqa: BLE001 - a tick must never kill the worker
+                logger.exception("GateRepairReconciler: reconcile tick failed")
+        logger.info("GateRepairReconciler stopped")
