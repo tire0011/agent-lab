@@ -37,6 +37,28 @@ one. When the last finished window no longer repeats one failure, the state is
 cleared again (reset). An unreadable or incomplete stored value counts as not
 switched off: a corrupt gate must not silently disable self-repair.
 
+Part 3 (#731) builds on that state: the record may also carry ``repair_issue``
+(the GitHub issue whose merge is expected to repair the host blocker) and
+``needs_owner`` (set when the one verification run on the new main failed, so
+no further automatic switch-on is tried for that issue). Every switch-on/off
+is appended to a persisted event log (``gate_switched_off`` / ``gate_switched_on``)
+that :func:`status` exposes; :func:`switch_on` clears the switch-off state and
+logs the switch-on, :func:`mark_needs_owner` flags the record for the owner.
+
+Part 3 also persists the *pending repair verification* under
+``PENDING_SETTING_KEY``: when confirmed merge evidence shows the stored repair
+issue merged, the adoption path records the pending verification here before
+anything else (local sync, issue closing, terminal adoption status) can fail,
+and a restart reconciles it independently of the adoption rows. The record is
+claimed atomically (:func:`claim_pending_repair`, one write transaction with a
+fresh ``claim_token``), the timing-check verdict is written only while that
+claim still holds (:func:`record_repair_verdict`, which also applies the gate
+transition - switch-on or ``needs_owner`` - conditionally on the *current*
+switch-off record still naming the same repair issue), and the GitHub reporting
+work (result comment, issue close) is persisted as pending report flags and
+retried without rerunning the check (:func:`mark_repair_reported` removes the
+record once reporting is complete).
+
 The terminal status strings mirror ``modules.experiment_service.models`` and
 are kept local on purpose, so this leaf module never imports the experiment
 service package.
@@ -46,6 +68,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -59,6 +82,27 @@ REPEAT_WINDOW = 3
 
 # ``service_settings`` key holding the JSON switch-off state.
 SETTING_KEY = "gate_self_repair.switch_off"
+
+# ``service_settings`` key holding the JSON list of gate switch events
+# (#731): ``{"event": ..., "at": ...}`` entries, oldest first.
+EVENTS_SETTING_KEY = "gate_self_repair.events"
+
+# ``service_settings`` key holding the JSON pending-repair-verification record
+# (#731): written from confirmed merge evidence, reconciled across restarts.
+PENDING_SETTING_KEY = "gate_self_repair.pending_repair"
+
+# Lifecycle of the pending repair verification record (#731).
+PENDING_PENDING = "pending"    # merge evidence recorded, no attempt claimed yet
+PENDING_CLAIMED = "claimed"    # a process durably claimed the one check run
+PENDING_VERDICT = "verdict"    # the check ran once; reporting may still be open
+_PENDING_STATUSES = (PENDING_PENDING, PENDING_CLAIMED, PENDING_VERDICT)
+
+# Cap for the event log, so a long-lived database cannot grow it without bound.
+EVENTS_MAX = 100
+
+# The two switch events of the gate self-repair lifecycle.
+EVENT_SWITCHED_OFF = "gate_switched_off"
+EVENT_SWITCHED_ON = "gate_switched_on"
 
 # Only a run that ended ``failed`` carries a timing-check *failure*; every
 # other terminal status (needs_review included) breaks the streak.
@@ -252,7 +296,9 @@ def _switch_off_record(detection: BlockerDetection, timestamp: str) -> dict[str,
     }
 
 
-def _write_switch_off_record(conn: sqlite3.Connection, record: dict[str, Any]) -> None:
+def _write_switch_off_record(
+    conn: sqlite3.Connection, record: dict[str, Any], updated_at: str | None = None
+) -> None:
     """Upsert the record without committing; the caller owns the transaction."""
     conn.execute(
         """
@@ -260,7 +306,7 @@ def _write_switch_off_record(conn: sqlite3.Connection, record: dict[str, Any]) -
         VALUES (?, ?, ?)
         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
         """,
-        (SETTING_KEY, json.dumps(record), record["detected_at"]),
+        (SETTING_KEY, json.dumps(record), updated_at or record["detected_at"]),
     )
 
 
@@ -276,14 +322,18 @@ def persist_switch_off(
     """Write the switch-off state for a triggered *detection*; returns the record.
 
     A non-triggered detection is rejected before anything is written: only a
-    repeated blocker may switch the self-repair off.
+    repeated blocker may switch the self-repair off. The switch-off is also
+    appended to the persisted event log (#731), so every switch-off appears in
+    :func:`status`.
     """
     if not detection.triggered:
         raise ValueError("only a triggered detection can be persisted as switched off")
     if not detection.signature:
         raise ValueError("a triggered detection must carry a signature")
-    record = _switch_off_record(detection, now or _utcnow_iso())
-    _write_switch_off_record(conn, record)
+    timestamp = now or _utcnow_iso()
+    record = _switch_off_record(detection, timestamp)
+    _write_switch_off_record(conn, record, updated_at=timestamp)
+    _append_event(conn, EVENT_SWITCHED_OFF, timestamp, signature=record["signature"])
     conn.commit()
     return record
 
@@ -297,6 +347,449 @@ def clear_switch_off(conn: sqlite3.Connection) -> bool:
     removed = _delete_switch_off(conn)
     conn.commit()
     return removed
+
+
+def is_valid_repair_issue(value: Any) -> bool:
+    """Whether *value* can be a stored repair issue number: a positive int."""
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def stored_test_ids(record: dict[str, Any]) -> list[str]:
+    """The flagged test ids stored in a switch-off *record*'s signature (#731).
+
+    The signature is the JSON array of the sorted, deduplicated node ids the
+    repeated blocker flagged, so the ids the repair must clear on main are
+    recovered from it. Anything unreadable yields no ids - a repair check
+    without ids is no verdict, never a pass.
+    """
+    try:
+        ids = json.loads(record.get("signature") or "")
+    except ValueError:
+        return []
+    if not isinstance(ids, list):
+        return []
+    return [item for item in ids if isinstance(item, str) and item]
+
+
+def read_events(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """The persisted gate switch events, oldest first; [] when none or unreadable.
+
+    A corrupt or malformed log reads as empty: a broken log must never hide
+    the switch-off state it accompanies, and must never fabricate events.
+    """
+    raw = get_setting(conn, EVENTS_SETTING_KEY)
+    if raw is None:
+        return []
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return []
+    if not isinstance(data, list):
+        return []
+    events: list[dict[str, Any]] = []
+    for item in data:
+        if (
+            isinstance(item, dict)
+            and isinstance(item.get("event"), str)
+            and bool(item["event"])
+            and isinstance(item.get("at"), str)
+            and bool(item["at"])
+        ):
+            events.append(item)
+    return events
+
+
+def _append_event(
+    conn: sqlite3.Connection, event: str, timestamp: str, **fields: Any
+) -> dict[str, Any]:
+    """Append one switch event to the log without committing; returns the entry.
+
+    The log is capped at ``EVENTS_MAX`` entries (oldest dropped), so a
+    long-lived database cannot grow it without bound.
+    """
+    entry: dict[str, Any] = {"event": event, "at": timestamp}
+    for key, value in fields.items():
+        if value is not None:
+            entry[key] = value
+    events = read_events(conn)
+    events.append(entry)
+    conn.execute(
+        """
+        INSERT INTO service_settings (key, value, updated_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+        """,
+        (EVENTS_SETTING_KEY, json.dumps(events[-EVENTS_MAX:]), timestamp),
+    )
+    return entry
+
+
+def set_repair_issue(
+    conn: sqlite3.Connection, issue_number: int, *, now: str | None = None
+) -> dict[str, Any] | None:
+    """Record *issue_number* as the repair issue of the persisted switch-off state.
+
+    Returns the updated record, or None when no valid switch-off state exists
+    (with the gate on there is no repair issue to store). The issue number must
+    be a positive integer; anything else is a bug, not a repair issue.
+    """
+    if not is_valid_repair_issue(issue_number):
+        raise ValueError(f"repair issue must be a positive integer, got {issue_number!r}")
+    record = read_switch_off_state(conn)
+    if record is None:
+        return None
+    record["repair_issue"] = int(issue_number)
+    _write_switch_off_record(conn, record, updated_at=now or _utcnow_iso())
+    conn.commit()
+    return record
+
+
+def mark_needs_owner(conn: sqlite3.Connection, *, now: str | None = None) -> dict[str, Any] | None:
+    """Mark the persisted switch-off state ``needs_owner`` (#731); returns the record.
+
+    Set when the one verification run on the new main after the repair issue
+    merged did not pass: the gate stays off and no further automatic switch-on
+    is tried for that issue. None when no valid switch-off state exists.
+    """
+    record = read_switch_off_state(conn)
+    if record is None:
+        return None
+    timestamp = now or _utcnow_iso()
+    record["needs_owner"] = True
+    record["needs_owner_at"] = timestamp
+    _write_switch_off_record(conn, record, updated_at=timestamp)
+    conn.commit()
+    return record
+
+
+def switch_on(
+    conn: sqlite3.Connection, *, now: str | None = None, **event_fields: Any
+) -> bool:
+    """Switch the gate back on (#731): log ``gate_switched_on`` and clear the state.
+
+    The event is appended and the switch-off row removed in one commit, so a
+    crash between the two cannot leave a half-switched gate. Returns True when
+    a switch-off state was actually removed.
+    """
+    timestamp = now or _utcnow_iso()
+    _append_event(conn, EVENT_SWITCHED_ON, timestamp, **event_fields)
+    removed = _delete_switch_off(conn)
+    conn.commit()
+    return removed
+
+
+def _is_valid_pending_record(data: Any) -> bool:
+    """A stored pending record only counts when every required field is typed."""
+    if not isinstance(data, dict):
+        return False
+    if not is_valid_repair_issue(data.get("repair_issue")):
+        return False
+    if data.get("status") not in _PENDING_STATUSES:
+        return False
+    if not isinstance(data.get("recorded_at"), str) or not data["recorded_at"]:
+        return False
+    status = data["status"]
+    if status in (PENDING_CLAIMED, PENDING_VERDICT):
+        token = data.get("claim_token")
+        if not isinstance(token, str) or not token:
+            return False
+    if status == PENDING_VERDICT:
+        if not isinstance(data.get("verdict"), str) or not data["verdict"]:
+            return False
+        report = data.get("report")
+        if report is not None and not isinstance(report, dict):
+            return False
+    return True
+
+
+def read_pending_repair(conn: sqlite3.Connection) -> dict[str, Any] | None:
+    """The persisted pending repair verification record, or None.
+
+    A stored value that is not a complete, valid record reads as None: a
+    corrupt pending record must never drive a check run or a gate transition.
+    """
+    raw = get_setting(conn, PENDING_SETTING_KEY)
+    if raw is None:
+        return None
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return None
+    if _is_valid_pending_record(data):
+        return data
+    return None
+
+
+def _write_pending(conn: sqlite3.Connection, record: dict[str, Any], updated_at: str) -> None:
+    """Upsert the pending record without committing; the caller owns the transaction."""
+    conn.execute(
+        """
+        INSERT INTO service_settings (key, value, updated_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+        """,
+        (PENDING_SETTING_KEY, json.dumps(record), updated_at),
+    )
+
+
+def _delete_pending(conn: sqlite3.Connection) -> bool:
+    """Remove the pending record without committing; True when a row was removed."""
+    cursor = conn.execute("DELETE FROM service_settings WHERE key = ?", (PENDING_SETTING_KEY,))
+    return cursor.rowcount > 0
+
+
+def record_pending_repair(
+    conn: sqlite3.Connection,
+    *,
+    repair_issue: int,
+    experiment_id: str = "",
+    merge_sha: str = "",
+    now: str | None = None,
+) -> bool:
+    """Persist the pending repair verification from confirmed merge evidence (#731).
+
+    Returns True when a new pending record was written. The write runs in one
+    write transaction together with the switch-off state read, and only happens
+    when the state is switched off, is not ``needs_owner``, names *repair_issue*
+    as its repair issue, and no pending record exists yet - so a merge of
+    another issue, a repeated merge, or a needs_owner state are all no-ops, and
+    an older writer can never overwrite a newer pending record. Any failure
+    rolls the whole transaction back.
+    """
+    if not is_valid_repair_issue(repair_issue):
+        raise ValueError(f"repair issue must be a positive integer, got {repair_issue!r}")
+    timestamp = now or _utcnow_iso()
+    owns: bool | None = None
+    try:
+        owns = _begin_write_transaction(conn)
+        state = read_switch_off_state(conn)
+        if (
+            state is None
+            or state.get("needs_owner")
+            or state.get("repair_issue") != repair_issue
+        ):
+            _finish_write_transaction(conn, owns)
+            return False
+        if read_pending_repair(conn) is not None:
+            # Already recorded (or already finished): the processor owns it now.
+            _finish_write_transaction(conn, owns)
+            return False
+        _write_pending(
+            conn,
+            {
+                "repair_issue": int(repair_issue),
+                "experiment_id": str(experiment_id or ""),
+                "merge_sha": str(merge_sha or ""),
+                "recorded_at": timestamp,
+                "status": PENDING_PENDING,
+            },
+            timestamp,
+        )
+        _finish_write_transaction(conn, owns)
+        return True
+    except BaseException:
+        if owns is not None:
+            _abort_write_transaction(conn, owns)
+        raise
+
+
+def claim_pending_repair(
+    conn: sqlite3.Connection, *, repair_issue: int, force: bool = False, now: str | None = None
+) -> dict[str, Any] | None:
+    """Atomically claim the one verification run for *repair_issue* (#731).
+
+    Returns the claimed record (with its fresh ``claim_token``), or None when
+    the claim is not allowed: no pending record, a different repair issue, a
+    verdict already recorded, an already-claimed record (unless *force*), or
+    the switch-off state no longer active for this repair issue (cleared,
+    reset, or ``needs_owner``). A normal claim only takes a ``pending`` record,
+    so two live processes cannot both run the check; *force* re-claims a
+    verdict-less ``claimed`` record and exists for the defined restart
+    handling of an interrupted check - the recovery path runs when the
+    previous claimer is presumed dead, and the check has no result yet, so
+    "run once" still holds. The claim and the state re-read run in one write
+    transaction, so a concurrent writer cannot interleave.
+    """
+    if not is_valid_repair_issue(repair_issue):
+        raise ValueError(f"repair issue must be a positive integer, got {repair_issue!r}")
+    timestamp = now or _utcnow_iso()
+    owns: bool | None = None
+    try:
+        owns = _begin_write_transaction(conn)
+        pending = read_pending_repair(conn)
+        if (
+            pending is None
+            or pending["repair_issue"] != repair_issue
+            or pending["status"] == PENDING_VERDICT
+            or (pending["status"] == PENDING_CLAIMED and not force)
+        ):
+            _finish_write_transaction(conn, owns)
+            return None
+        state = read_switch_off_state(conn)
+        if (
+            state is None
+            or state.get("needs_owner")
+            or state.get("repair_issue") != repair_issue
+        ):
+            _finish_write_transaction(conn, owns)
+            return None
+        token = uuid.uuid4().hex
+        pending["status"] = PENDING_CLAIMED
+        pending["claim_token"] = token
+        pending["claimed_at"] = timestamp
+        _write_pending(conn, pending, timestamp)
+        _finish_write_transaction(conn, owns)
+        return dict(pending)
+    except BaseException:
+        if owns is not None:
+            _abort_write_transaction(conn, owns)
+        raise
+
+
+def record_repair_verdict(
+    conn: sqlite3.Connection,
+    *,
+    claim_token: str,
+    repair_issue: int,
+    verdict: str,
+    tails: dict[str, str] | None = None,
+    commit: str = "",
+    now: str | None = None,
+) -> bool:
+    """Write the one timing-check *verdict* while the claim still holds (#731).
+
+    Returns True when the verdict was persisted. The whole update - verdict,
+    report flags, and the gate transition - runs in one write transaction and
+    only while the pending record is still claimed with *claim_token* for
+    *repair_issue*: a re-entrant or interrupted attempt with a stale token, or
+    a record another writer replaced meanwhile, changes nothing (False), so a
+    result can never clear or mark the wrong repair. The transition itself is
+    additionally conditioned on the *current* switch-off record still naming
+    this repair issue and not being ``needs_owner``:
+
+    - ``verdict == "ok"``: append ``gate_switched_on`` and clear the switch-off
+      state (the gate is on again), and leave the pending record with open
+      report flags so the issue close is retried, not rerun;
+    - anything else: mark the switch-off record ``needs_owner`` (the gate
+      stays off, no further automatic switch-on for this issue) and keep the
+      pending record for the single owner comment.
+    """
+    if not isinstance(verdict, str) or not verdict:
+        raise ValueError("verdict must be a non-empty string")
+    timestamp = now or _utcnow_iso()
+    owns: bool | None = None
+    try:
+        owns = _begin_write_transaction(conn)
+        pending = read_pending_repair(conn)
+        if (
+            pending is None
+            or pending["status"] != PENDING_CLAIMED
+            or pending.get("claim_token") != claim_token
+            or pending["repair_issue"] != repair_issue
+        ):
+            _finish_write_transaction(conn, owns)
+            return False
+        state = read_switch_off_state(conn)
+        transition = (
+            state is not None
+            and state.get("repair_issue") == repair_issue
+            and not state.get("needs_owner")
+        )
+        if verdict == "ok":
+            if transition:
+                _append_event(
+                    conn, EVENT_SWITCHED_ON, timestamp,
+                    repair_issue=repair_issue, commit=(commit or None),
+                )
+                _delete_switch_off(conn)
+        else:
+            if transition:
+                state["needs_owner"] = True
+                state["needs_owner_at"] = timestamp
+                _write_switch_off_record(conn, state, updated_at=timestamp)
+        pending["status"] = PENDING_VERDICT
+        pending["verdict"] = verdict
+        pending["tails"] = {str(k): str(v) for k, v in (tails or {}).items()}
+        pending["commit"] = str(commit or "")
+        pending["verdict_at"] = timestamp
+        pending["report"] = {"comment_posted": False, "issue_closed": False}
+        _write_pending(conn, pending, timestamp)
+        _finish_write_transaction(conn, owns)
+        return True
+    except BaseException:
+        if owns is not None:
+            _abort_write_transaction(conn, owns)
+        raise
+
+
+def mark_repair_reported(
+    conn: sqlite3.Connection,
+    *,
+    repair_issue: int,
+    comment_posted: bool = False,
+    issue_closed: bool = False,
+    now: str | None = None,
+) -> dict[str, Any] | None:
+    """Record finished reporting work for the pending repair (#731).
+
+    Sets the given report flags on the verdict record and removes the pending
+    record once reporting is complete - the comment is posted, plus the issue
+    close on a pass - so the repair is fully done exactly once. Returns the
+    updated record, or None when it was removed (finished) or no matching
+    verdict record exists.
+    """
+    timestamp = now or _utcnow_iso()
+    owns: bool | None = None
+    try:
+        owns = _begin_write_transaction(conn)
+        pending = read_pending_repair(conn)
+        if (
+            pending is None
+            or pending["status"] != PENDING_VERDICT
+            or pending["repair_issue"] != repair_issue
+        ):
+            _finish_write_transaction(conn, owns)
+            return None
+        report = dict(pending.get("report") or {})
+        if comment_posted:
+            report["comment_posted"] = True
+        if issue_closed:
+            report["issue_closed"] = True
+        complete = bool(report.get("comment_posted")) and (
+            bool(report.get("issue_closed")) if pending.get("verdict") == "ok" else True
+        )
+        if complete:
+            _delete_pending(conn)
+            _finish_write_transaction(conn, owns)
+            return None
+        pending["report"] = report
+        _write_pending(conn, pending, timestamp)
+        _finish_write_transaction(conn, owns)
+        return dict(pending)
+    except BaseException:
+        if owns is not None:
+            _abort_write_transaction(conn, owns)
+        raise
+
+
+def clear_pending_repair(conn: sqlite3.Connection) -> bool:
+    """Remove any persisted pending repair record; True when a row was removed."""
+    removed = _delete_pending(conn)
+    conn.commit()
+    return removed
+
+
+def pending_repair_summary(record: dict[str, Any]) -> dict[str, Any]:
+    """The status-facing summary of a pending repair record (no secrets, no paths)."""
+    summary: dict[str, Any] = {
+        "repair_issue": record["repair_issue"],
+        "status": record["status"],
+        "recorded_at": record["recorded_at"],
+    }
+    for key in ("experiment_id", "merge_sha", "verdict", "commit", "verdict_at"):
+        if record.get(key):
+            summary[key] = record[key]
+    return summary
 
 
 def _begin_write_transaction(conn: sqlite3.Connection) -> bool:
@@ -361,9 +854,16 @@ def check_and_persist_conn(
             )
             if not identical:
                 _write_switch_off_record(conn, record)
+                # #731: every switch-off is logged and appears in status().
+                _append_event(
+                    conn, EVENT_SWITCHED_OFF, timestamp, signature=record["signature"]
+                )
             changed = not identical
         elif existing is not None:
             changed = _delete_switch_off(conn)
+            if changed:
+                # The blocker no longer repeats, so the gate is on again.
+                _append_event(conn, EVENT_SWITCHED_ON, timestamp, reason="reset")
         else:
             changed = False
         _finish_write_transaction(conn, owns)
@@ -405,7 +905,7 @@ def is_switched_off_at(db_path: str = DEFAULT_DB_PATH) -> bool:
 
 
 def status(db_path: str = DEFAULT_DB_PATH) -> dict[str, Any]:
-    """The gate self-repair status block for the public API (#852).
+    """The gate self-repair status block for the public API (#852, #731).
 
     Opens *db_path* read-only - a missing database is never created - and
     reports the persisted switch-off state: ``switched_off`` and ``available``,
@@ -414,8 +914,14 @@ def status(db_path: str = DEFAULT_DB_PATH) -> dict[str, Any]:
     be read; an unreadable or corrupt record still counts as not switched off,
     so a broken gate never looks switched off in the API. The database path
     never appears in the result.
+
+    ``events`` (#731) always lists the persisted switch events
+    (``gate_switched_off`` / ``gate_switched_on``, oldest first) whenever the
+    database is readable, so every switch-on/off is visible here - also after
+    the state itself was cleared by a switch-on. ``pending_repair`` (#731)
+    appears while a repair verification merged but has not finished reporting.
     """
-    info: dict[str, Any] = {"switched_off": False, "available": False}
+    info: dict[str, Any] = {"switched_off": False, "available": False, "events": []}
     try:
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     except sqlite3.Error:
@@ -424,12 +930,27 @@ def status(db_path: str = DEFAULT_DB_PATH) -> dict[str, Any]:
         record = read_switch_off_state(conn)
     except sqlite3.Error:
         return info
+    try:
+        events = read_events(conn)
+    except sqlite3.Error:
+        events = []
+    try:
+        pending = read_pending_repair(conn)
+    except sqlite3.Error:
+        pending = None
     finally:
         conn.close()
     info["available"] = True
+    info["events"] = events
+    if pending is not None:
+        info["pending_repair"] = pending_repair_summary(pending)
     if record is not None:
         info["switched_off"] = True
         info["signature"] = record["signature"]
         info["experiment_ids"] = list(record["experiment_ids"])
         info["detected_at"] = record["detected_at"]
+        if record.get("repair_issue") is not None:
+            info["repair_issue"] = record["repair_issue"]
+        if record.get("needs_owner"):
+            info["needs_owner"] = True
     return info

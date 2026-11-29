@@ -528,8 +528,16 @@ class PipelineMixin:
             if isinstance(experiment.plan, dict):
                 plan_title = str(experiment.plan.get("title") or "")
             pr_title = _collapse_summary(plan_title or experiment.goal, max_chars=200)
+            # #731: the active repair issue must not be closed by the PR's
+            # "Fixes #N" keyword - its close is deferred until the gate
+            # verification on the new main passed, so a plain reference is used.
+            issue_link = (
+                f"Refs #{work_ref.issue_number}"
+                if self._gate_repair_defers_issue_close(work_ref.issue_number)
+                else f"Fixes #{work_ref.issue_number}"
+            )
             pr_body = (
-                f"Fixes #{work_ref.issue_number}\n\n"
+                f"{issue_link}\n\n"
                 f"Nexus experiment: `{experiment_id}`\n\n"
                 f"Goal: {_collapse_summary(experiment.goal, max_chars=1000)}\n\n"
                 f"Verification: {verification_summary}; deterministic quality gate passed.\n\n"
@@ -564,6 +572,10 @@ class PipelineMixin:
                     work_ref,
                     expected_head_sha=published_sha,
                 ) or published_sha
+                # #731: confirmed merge evidence - persist the pending repair
+                # verification now, before the fetch/sync/terminal writes below
+                # can fail, so a restart reconciles it independently of this row.
+                self._gate_self_repair_record_merge(work_ref, experiment_id, published_sha)
             except MergeForbiddenError as exc:
                 elog.warning(
                     "adoption", "merge_refused", str(exc),
@@ -624,6 +636,10 @@ class PipelineMixin:
                 f"Merged into {_DEFAULT_TARGET_BRANCH}"
                 + (f" as {published_sha[:12]}." if published_sha else "."),
             )
+            # #731: a merge of the stored repair issue re-checks the gate once
+            # on the new main; merges of other issues do nothing here. Never
+            # raises into the adoption it runs in.
+            self._gate_self_repair_after_merge(work_ref, experiment_id, published_sha, elog)
             return self.get(experiment_id)
         except ExperimentAdoptionError as exc:
             return self._finish_failure(experiment_id, reason=str(exc), elog=elog)

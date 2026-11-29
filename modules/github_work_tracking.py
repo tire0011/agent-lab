@@ -1502,9 +1502,35 @@ class GitHubWorkTrackingService:
             )
         return refusal
 
+    def _deferred_repair_issue(self) -> int | None:
+        """The active gate self-repair issue whose close is deferred (#731), else None.
+
+        While the persisted switch-off state (#851/#852) is active for a repair
+        issue and not ``needs_owner``, no merge flow may close that issue: it
+        stays open until the part-3 verification on the new main passed (or the
+        owner was informed once). Read from the shared run-store connection, so
+        every process sees the same durable state. Any read failure defers
+        nothing - a broken gate must not block merges.
+        """
+        try:
+            from modules import gate_self_repair
+
+            record = gate_self_repair.read_switch_off_state(self._conn)
+        except Exception:  # noqa: BLE001 - an unreadable gate defers nothing
+            return None
+        if record is None or record.get("needs_owner"):
+            return None
+        issue = record.get("repair_issue")
+        return int(issue) if gate_self_repair.is_valid_repair_issue(issue) else None
+
     def merge_and_complete(self, ref: GitHubWorkRef, *, expected_head_sha: str | None = None) -> str:
         if ref.pr_number is None:
             raise GitHubWorkTrackingError("cannot merge work without a pull request")
+
+        # #731: the active repair issue must not be closed by this merge - not
+        # by the "Closes #N" commit message, not by _close_completed_issue -
+        # until the gate verification on the new main passed.
+        defer_close = self._deferred_repair_issue() == ref.issue_number
 
         # A pull request that GitHub already reports as merged must never be
         # merged a second time: after a restart mid-adoption the merge may
@@ -1528,7 +1554,10 @@ class GitHubWorkTrackingService:
             payload["commit_title"] = _issue_commit_title(ref.issue_title, ref.issue_number)
             payload["commit_message"] = "\n\n".join(
                 part
-                for part in (f"Closes #{ref.issue_number}", _experiment_trailer(ref.experiment_id))
+                for part in (
+                    None if defer_close else f"Closes #{ref.issue_number}",
+                    _experiment_trailer(ref.experiment_id),
+                )
                 if part
             )
         if expected_head_sha:
@@ -1611,15 +1640,33 @@ class GitHubWorkTrackingService:
             logger.warning("could not post %s progress for experiment %s: %s", state, experiment_id, exc)
             return False
 
-    def _close_completed_issue(self, ref: GitHubWorkRef) -> None:
-        path = f"/repos/{self.repository}/issues/{ref.issue_number}"
+    def close_issue(self, number: int, *, state_reason: str = "completed") -> None:
+        """Close an issue by number (#731: the gate self-repair result close).
+
+        Idempotent: an issue GitHub already closed - e.g. by a merge's
+        "Fixes #N" - is success, not an error.
+        """
+        path = f"/repos/{self.repository}/issues/{number}"
         try:
-            self._request("PATCH", path, {"state": "closed", "state_reason": "completed"})
+            self._request("PATCH", path, {"state": "closed", "state_reason": state_reason})
         except GitHubWorkTrackingError:
             # The merge's "Fixes #N" can close the issue first; GitHub then
             # answers 422 "closed by another request". Closed is closed.
             if str((self._request("GET", path) or {}).get("state")) != "closed":
                 raise
+
+    def _close_completed_issue(self, ref: GitHubWorkRef) -> None:
+        if self._deferred_repair_issue() == ref.issue_number:
+            # #731: the active repair issue stays open until the gate
+            # verification on the new main passed (the part-3 hook closes it
+            # with the result, or leaves it open with a needs_owner comment).
+            logger.info(
+                "deferring the close of the active repair issue #%s until the "
+                "gate check on the new main passed (#731)",
+                ref.issue_number,
+            )
+            return
+        self.close_issue(ref.issue_number)
 
     def _remote_branch_sha(self, branch_name: str) -> str:
         quoted = urllib.parse.quote(branch_name, safe="")

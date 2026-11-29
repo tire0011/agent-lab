@@ -12,6 +12,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from modules import gate_self_repair
 from modules.experiment_service import _utcnow_iso
 from modules.github_work_tracking import GitHubWorkTrackingService
 from modules.mailbox import MailboxLock
@@ -300,6 +301,14 @@ class LifecycleMixin:
         is spent, mark ``needs_review`` naming the obstacle. Returns the experiment
         ids it acted on.
         """
+        # #731: land the part-2 repair-issue producer first - a switch-off
+        # state without a recorded repair issue gets one here, so the adoption
+        # hook can match its merge. Quick; a no-op without a switch-off state.
+        try:
+            self._ensure_gate_repair_issue()
+        except Exception:  # noqa: BLE001 - recovery must not fail on the producer
+            logger.exception("gate self-repair issue producer failed")
+
         with self._lock:
             rows = self._conn.execute(
                 "SELECT * FROM experiment_adoptions WHERE status IN (?, ?) "
@@ -331,6 +340,24 @@ class LifecycleMixin:
                     ),
                     updated_at=_utcnow_iso(),
                 )
+        # #731: reconcile a persisted pending gate-repair verification in the
+        # background, independently of the adoption rows above - the merge
+        # evidence is already durable, so a restart after the merge but before
+        # the check still runs it exactly once. Startup must not block on the
+        # timing check, so this runs in its own daemon thread.
+        try:
+            with self._lock:
+                pending_repair = gate_self_repair.read_pending_repair(self._conn)
+            if pending_repair is not None:
+                thread = threading.Thread(
+                    target=self._reconcile_gate_repair,
+                    daemon=True,
+                    name=f"{ADOPTION_THREAD_PREFIX}gate-repair",
+                )
+                self._threads["gate-repair"] = thread
+                thread.start()
+        except Exception:  # noqa: BLE001 - recovery must not fail on the gate repair
+            logger.exception("gate self-repair reconcile could not be scheduled")
         return handled
 
 
@@ -341,6 +368,16 @@ class LifecycleMixin:
 
         merged_sha = self._merged_sha_for(experiment_id)
         if merged_sha:
+            # #731: persist the pending repair verification from this confirmed
+            # merge evidence *before* the terminal write below, so a crash in
+            # between still leaves durable evidence for the reconcile step in
+            # recover_after_restart (independent of this adoption row).
+            try:
+                work_ref = self.github_work_tracking.for_experiment(experiment_id)
+            except Exception:  # noqa: BLE001 - recovery must not fail on this
+                work_ref = None
+            if work_ref is not None:
+                self._gate_self_repair_record_merge(work_ref, experiment_id, merged_sha)
             # The merge landed before the restart; finishing it again would be a
             # duplicate. Persist what actually happened instead.
             self._set_status(
