@@ -25,6 +25,11 @@ class StatusResponse(BaseModel):
     # Home-GPU block (#761): enabled flag, PC-off state, VM night window and
     # the savings summary. Never contains paths or credentials.
     home_gpu: dict[str, Any] | None = None
+    # Gate self-repair block (#852): the persisted switch-off state of the
+    # timing-check self-repair (#851) - switched_off flag plus, while off, the
+    # record's signature, experiment ids and detection time. Never contains
+    # paths or credentials.
+    gate_self_repair: dict[str, Any] | None = None
 
 
 class Problem(BaseModel):

@@ -373,6 +373,9 @@ class McpApiTests(unittest.TestCase):
         # savings). Its clock-dependent fields are checked structurally, not
         # by value.
         home_gpu = structured.pop("home_gpu")
+        # #852: /status also carries the gate_self_repair block (the persisted
+        # #851 switch-off state); no test persists a switch-off here.
+        gate_self_repair = structured.pop("gate_self_repair")
         self.assertEqual(
             structured,
             {
@@ -389,6 +392,12 @@ class McpApiTests(unittest.TestCase):
             self.assertIn("pc_off", home_gpu)
             self.assertIn("savings", home_gpu)
             self.assertIn("vm_seconds_saved", home_gpu["savings"])
+        self.assertIs(gate_self_repair["switched_off"], False)
+        self.assertIn("available", gate_self_repair)
+        # Not switched off, so no persisted record details are present.
+        self.assertNotIn("signature", gate_self_repair)
+        self.assertNotIn("experiment_ids", gate_self_repair)
+        self.assertNotIn("detected_at", gate_self_repair)
 
     def test_experiment_logs_tool_reuses_existing_route_logic(self):
         experiment = SimpleNamespace(id="exp-123", status="failed")

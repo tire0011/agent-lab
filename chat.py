@@ -29,6 +29,7 @@ def build_status() -> dict:
         "api_version": API_VERSION,
         "components": COMPONENTS,
         "home_gpu": _home_gpu_status(),
+        "gate_self_repair": _gate_self_repair_status(),
     }
 
 
@@ -49,3 +50,22 @@ def _home_gpu_status() -> dict:
         return home_gpu_status(db_path)
     except Exception:  # noqa: BLE001 - /status must never fail on this block
         return {"enabled": home_gpu_enabled(), "available": False}
+
+
+def _gate_self_repair_status() -> dict:
+    """The ``gate_self_repair`` block of ``/status`` (#852): the persisted
+    switch-off state of the timing-gate self-repair (#851), read from the run
+    database read-only.
+
+    The database path is resolved at call time (tests point ``AGENT_DB_PATH``
+    at a temporary file) and never appears in the result. Any failure - no
+    database yet, unreadable file - degrades to not-switched-off instead of
+    failing the status endpoint.
+    """
+    from modules import gate_self_repair
+
+    db_path = (os.environ.get("AGENT_DB_PATH") or "").strip() or "/var/lib/nexus/agent.db"
+    try:
+        return gate_self_repair.status(db_path)
+    except Exception:  # noqa: BLE001 - /status must never fail on this block
+        return {"switched_off": False, "available": False}
