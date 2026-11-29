@@ -544,6 +544,12 @@ async def lifespan(app: FastAPI):
         worker.start()
         # #882: periodically re-drive a persisted pending gate self-repair
         # record in this long-running process, without waiting for a restart.
+        # The reconciler ticks every GATE_REPAIR_RECONCILE_INTERVAL_SECONDS
+        # (60 s); each tick runs on its own daemon thread and every check
+        # attempt is bounded, so a hung check cannot stall the loop (#885).
+        # Post-deploy check on the VM: the API journal must show
+        # "GateRepairReconciler started (interval=60s)" and repeated
+        # reconcile ticks in the deployed API process.
         gate_reconciler = GateRepairReconciler(_resolve_experiment_adoption_service())
         gate_reconciler.start()
         stall_sweep_stop = threading.Event()

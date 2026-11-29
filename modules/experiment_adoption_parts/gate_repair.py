@@ -51,15 +51,24 @@ close before the result is known.
 - *Concurrent-claimer safety*: the force-reclaim decision is enforced by the
   shared database itself, not by locks: :func:`modules.gate_self_repair.claim_pending_repair`
   runs it inside its ``BEGIN IMMEDIATE`` write transaction and refuses a
-  force re-claim of a verdict-less claimed record while the stamped
-  ``claim_owner`` is provably alive (:func:`modules.gate_self_repair.claim_owner_alive`),
+  force re-claim of a fresh verdict-less claimed record while the stamped
+  ``claim_owner`` is provably alive or indeterminate
+  (:func:`modules.gate_self_repair.claim_owner_alive`),
   whatever the caller's lock path - so two live processes sharing the
   database (even with different ``lock_path`` values, or a caller that holds
   no lock at all) cannot rerun the check concurrently. A process that died
   leaves a dead owner token (its pid is gone; a recycled pid is caught by the
   boot id and process start ticks), so the next reconcile force-reclaims
-  exactly as before (restart recovery is unchanged); an indeterminate owner
-  (another host) is reclaimed only once the claim is stale. The reconcile
+  exactly as before (restart recovery is unchanged). #885 tightens the rest:
+  every new claim stamps an owner (an omitted one defaults to the claiming
+  process's token), so a legacy owner-less claim is reclaimed only once it is
+  stale, and a claim stale beyond ``CLAIM_STALE_AFTER_SECONDS`` is re-driven
+  whatever the liveness answer - which is what eventually re-drives a check
+  that hung forever in a still-live owner (the re-claim mints a fresh claim
+  token, so the hung owner's late verdict is still refused). The same-host
+  liveness answer assumes one host (same hostname, shared PID namespace) per
+  shared database; see :func:`modules.gate_self_repair.claim_owner_alive`.
+  The reconcile
   additionally holds the cross-process adoption lock
   (:class:`modules.mailbox.MailboxLock` on the service's ``lock_path``) for
   the whole claim+check+verdict purely as a work-avoidance fast path for
@@ -96,6 +105,30 @@ Where each blocking review finding of the previous attempt is fixed:
    ``_run_gate_repair_main_check`` in this file;
 8. cleanup failures never override the verdict: the ``finally`` block of
    ``_run_gate_repair_main_check`` in this file.
+
+#885 (the merge-blocking review findings of the previous attempt) is closed in
+this file too:
+
+- *Hung live owner recoverable in the normal deployment*: the timing-check
+  attempt is bounded by ``GATE_REPAIR_CHECK_TIMEOUT_SECONDS``
+  (:meth:`GateRepairMixin._run_gate_repair_check_bounded`), so a check that
+  hangs forever releases the in-process busy guard and the caller's adoption
+  lock instead of holding them forever; and a stale verdict-less claim is
+  re-driven by :meth:`GateRepairMixin.recover_hung_gate_repair`, which takes
+  NEITHER the adoption lock NOR the busy guard - so a hung attempt holding both
+  (the pipeline holds the adoption lock across the after-merge check) cannot
+  block recovery. The periodic tick
+  (:meth:`GateRepairMixin.reconcile_pending_gate_repair`) runs that recovery on
+  a dedicated daemon thread, so the reconciler's own tick loop keeps ticking,
+  and each reconciler tick itself runs on its own thread. The database claim
+  remains what serializes concurrent attempts.
+- *Rejected verdict returns immediately*: in
+  :meth:`GateRepairMixin._process_gate_repair_locked`, an attempt whose
+  ``record_repair_verdict`` is refused (the record was re-claimed and a
+  replacement verdict may already be persisted) returns at once - it neither
+  logs its discarded result as the outcome nor races the replacement to a
+  duplicate GitHub comment; reporting is left to the successful claimant or a
+  subsequent reconcile.
 """
 
 from __future__ import annotations
@@ -121,6 +154,17 @@ logger = logging.getLogger("modules.experiment_adoption_service")
 # records whose in-process processing was skipped or infrastructure-failed
 # without a restart.
 GATE_REPAIR_RECONCILE_INTERVAL_SECONDS = 60.0
+
+# Hard wall-clock bound for ONE gate-repair timing-check attempt (#885 review).
+# The watchdog's safety cap bounds a legitimate run (90 minutes by default),
+# so two hours leaves ample margin; the bound exists so a check that hangs
+# forever still releases the in-process busy guard and the caller's adoption
+# lock - after the timeout the attempt is treated like an infrastructure
+# failure (no verdict, the claim stays verdict-less) and the hung-claim
+# recovery re-drives it. Must stay below
+# ``gate_self_repair.CLAIM_STALE_AFTER_SECONDS`` so a bounded-then-abandoned
+# attempt becomes stale before the staleness limit does.
+GATE_REPAIR_CHECK_TIMEOUT_SECONDS = 2 * 3600
 
 
 def _gate_repair_marker(repair_issue: int, commit: str, *, passed: bool) -> str:
@@ -214,6 +258,21 @@ class GateRepairMixin:
             self._gate_repair_busy = lock
         return lock
 
+    def _gate_repair_recovery_owner_token(self) -> str:
+        """This service's hung-claim-recovery owner token, minted once (#885 review).
+
+        Distinct from :meth:`_gate_repair_owner_token` on purpose: the recovery
+        must NOT be allowed by the same-owner shortcut against a claim the normal
+        processing made - only against its OWN previous recovery attempt (so a
+        recovery that crashed after claiming can be retried in-process), or
+        because the claim is stale.
+        """
+        owner = getattr(self, "_gate_repair_recovery_owner", None)
+        if not owner:
+            owner = gate_self_repair.new_claim_owner()
+            self._gate_repair_recovery_owner = owner
+        return owner
+
     def _reconcile_gate_repair(self) -> None:
         """Reconcile a persisted pending repair verification (#731, #882).
 
@@ -222,20 +281,25 @@ class GateRepairMixin:
         checked; a record with a verdict only finishes its reporting - the
         timing check is never rerun once it has a verdict.
 
-        #882: the whole reconcile - including the force re-claim of a
+        #882/#885: the whole reconcile - including the force re-claim of a
         verdict-less record and the check run - happens while holding the
         cross-process adoption lock on ``lock_path``. That lock is only a
         work-avoidance fast path for processes sharing the lock path; the
         safety itself is enforced by the shared database:
         :func:`modules.gate_self_repair.claim_pending_repair` refuses the
-        force re-claim while the recorded claim owner is provably alive, so
-        two live processes sharing the database but using different lock
-        paths (or no lock) still cannot rerun the check concurrently. A
-        process that died leaves a dead owner token, so the next reconcile
-        force-reclaims exactly as the restart path always did (restart
-        recovery is unchanged). When the lock is held elsewhere this
-        reconcile is skipped and retried by the next trigger (restart
-        recovery or the periodic reconciler). Never raises.
+        force re-claim of a fresh record while the recorded claim owner is
+        provably alive or indeterminate, so two live processes sharing the
+        database but using different lock paths (or no lock) still cannot
+        rerun the check concurrently. A process that died leaves a dead owner
+        token, so the next reconcile force-reclaims exactly as the restart
+        path always did (restart recovery is unchanged); a claim stale beyond
+        ``CLAIM_STALE_AFTER_SECONDS`` is re-driven whatever the liveness
+        answer (#885), which also covers a check that hung forever in a
+        still-live owner and a legacy owner-less claim. When the lock is held
+        elsewhere this reconcile is skipped, but a *stale* claim is then
+        re-driven anyway by the lock-free :meth:`recover_hung_gate_repair` path
+        (spawned by the periodic tick), so a hung attempt holding this lock
+        cannot block recovery. Never raises.
         """
         try:
             self.lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -277,7 +341,12 @@ class GateRepairMixin:
         before the after-merge hook ran) is claimed and checked here, a
         verdict-less claim left by an infrastructure failure is re-driven, and
         a record with a verdict only finishes its reporting - the check is
-        never rerun once it has a verdict. Returns True when a pending record
+        never rerun once it has a verdict. A verdict-less claim stale beyond
+        ``CLAIM_STALE_AFTER_SECONDS`` (#885: possibly a check that hung forever
+        in a still-live owner, holding the adoption lock and the busy guard)
+        is re-driven by :meth:`recover_hung_gate_repair` on a dedicated daemon
+        thread that takes neither guard, so this tick returns immediately and
+        the reconciler's loop keeps ticking. Returns True when a pending record
         existed. Never raises.
         """
         try:
@@ -291,7 +360,107 @@ class GateRepairMixin:
             return False
         if pending is None:
             return False
+        if (
+            pending["status"] == gate_self_repair.PENDING_CLAIMED
+            and gate_self_repair.claim_is_stale(pending.get("claimed_at"))
+        ):
+            # A stale verdict-less claim may be a hung attempt holding both the
+            # adoption lock and the busy guard (#885 review): re-drive it
+            # independently of those guards, on its own thread.
+            self._spawn_hung_claim_recovery()
+            return True
         self._reconcile_gate_repair()
+        return True
+
+    def _gate_repair_recovery_lock(self) -> threading.Lock:
+        """The guard so at most one hung-claim recovery run is in flight (#885)."""
+        lock = getattr(self, "_gate_repair_recovery_running", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._gate_repair_recovery_running = lock
+        return lock
+
+    def _spawn_hung_claim_recovery(self) -> bool:
+        """Start one :meth:`recover_hung_gate_repair` run on a dedicated daemon thread.
+
+        Running the recovery on its own thread keeps the caller (a reconciler
+        tick) responsive even if the recovery's own check hangs; the non-blocking
+        guard keeps at most one recovery in flight, and the database claim makes
+        repeated runs idempotent. Returns True when a run was started.
+        """
+        lock = self._gate_repair_recovery_lock()
+        if not lock.acquire(blocking=False):
+            return False  # a recovery run is already in flight
+
+        def _run() -> None:
+            try:
+                self.recover_hung_gate_repair()
+            finally:
+                lock.release()
+
+        thread = threading.Thread(
+            target=_run, daemon=True, name="gate-repair-hung-recovery"
+        )
+        self._threads["gate-repair-hung-recovery"] = thread
+        thread.start()
+        return True
+
+    def recover_hung_gate_repair(self) -> bool:
+        """Re-drive a stale verdict-less claim independently of any hung attempt (#885 review).
+
+        This is the recovery path for a check that hung forever in a still-live
+        owner: the hung attempt may hold the cross-process adoption lock (the
+        pipeline holds it across the after-merge check) AND the in-process busy
+        guard, and a reconciler tick that hung cannot run another tick - so this
+        path takes NEITHER lock. The safety is the database claim itself: it
+        force-claims with a FRESH owner token, so the takeover is allowed only
+        because the claim is stale beyond ``CLAIM_STALE_AFTER_SECONDS``, never by
+        the same-owner shortcut (a fresh claim of the hung live owner stays
+        refused). The hung attempt's late verdict is refused by the fresh claim
+        token and returns immediately. Runs inline in the caller's thread;
+        :meth:`_spawn_hung_claim_recovery` is the threaded variant used by the
+        periodic tick. Returns True when a stale verdict-less claim was found and
+        recovery ran. Never raises.
+        """
+        try:
+            with self._lock:
+                pending = gate_self_repair.read_pending_repair(self._conn)
+        except Exception:  # noqa: BLE001 - recovery must never break the caller
+            logger.warning(
+                "gate self-repair hung-claim recovery: pending record unreadable",
+                exc_info=True,
+            )
+            return False
+        if pending is None or pending["status"] != gate_self_repair.PENDING_CLAIMED:
+            return False
+        recovery_owner = self._gate_repair_recovery_owner_token()
+        stale = gate_self_repair.claim_is_stale(pending.get("claimed_at"))
+        # Proceed when the claim is stale (the hung attempt, whatever it holds)
+        # or when it is this service's OWN previous recovery attempt that
+        # crashed after claiming - so a retry re-drives it in-process.
+        if not (stale or pending.get("claim_owner") == recovery_owner):
+            return False
+        repair_issue = int(pending["repair_issue"])
+        experiment_id = pending.get("experiment_id") or f"gate-repair-#{repair_issue}"
+        logger.warning(
+            "gate self-repair: re-driving the stale verdict-less claim of #%s "
+            "(claimed at %s) independently of the possibly-hung attempt",
+            repair_issue, pending.get("claimed_at"),
+        )
+        try:
+            self._process_gate_repair_locked(
+                experiment_id,
+                self._elog(experiment_id),
+                force_claim=True,
+                # The recovery's own token, NOT the normal service token: the
+                # same-owner shortcut must not apply to the hung attempt's
+                # claim - only staleness (or a previous recovery) may reclaim.
+                owner=recovery_owner,
+            )
+        except Exception:  # noqa: BLE001 - recovery must never break the caller
+            logger.exception(
+                "gate self-repair hung-claim recovery failed for #%s", repair_issue
+            )
         return True
 
     def _ensure_gate_repair_issue(self) -> None:
@@ -370,7 +539,9 @@ class GateRepairMixin:
         *force_claim* is the restart/periodic path's re-claim of an interrupted
         attempt. At most one processing run is active per process at a time
         (#882): when another run holds the in-process guard, this call returns
-        and the running one drives the record to its verdict.
+        and the running one drives the record to its verdict. (The hung-claim
+        recovery path :meth:`recover_hung_gate_repair` deliberately bypasses
+        this guard so a hung attempt holding it cannot block recovery.)
         """
         busy = self._gate_repair_busy_lock()
         if not busy.acquire(blocking=False):
@@ -380,8 +551,15 @@ class GateRepairMixin:
         finally:
             busy.release()
 
-    def _process_gate_repair_locked(self, experiment_id: str, elog: Any, *, force_claim: bool = False) -> None:
-        """The processing body of :meth:`_process_gate_repair`; caller holds the busy guard."""
+    def _process_gate_repair_locked(
+        self, experiment_id: str, elog: Any, *, force_claim: bool = False, owner: str | None = None
+    ) -> None:
+        """The processing body of :meth:`_process_gate_repair`; caller holds the busy guard.
+
+        *owner* overrides the claim-owner token (default: this service's token,
+        :meth:`_gate_repair_owner_token`); the hung-claim recovery passes a
+        fresh token so the same-owner shortcut cannot reclaim a fresh claim.
+        """
         with self._lock:
             pending = gate_self_repair.read_pending_repair(self._conn)
         if pending is None:
@@ -395,15 +573,17 @@ class GateRepairMixin:
                 self._conn,
                 repair_issue=repair_issue,
                 force=force_claim,
-                # #882: stamp this process as the claim owner. The force
+                # #882/#885: stamp this process as the claim owner. The force
                 # re-claim of a verdict-less record is decided inside the
                 # claim's write transaction from the persisted owner and its
-                # liveness alone - not from any lock the caller holds - so it
-                # is refused while another live owner is mid-check (whatever
-                # its lock path) and allowed for a dead, stale, same or
-                # legacy (owner-less) owner, which is what keeps restart
-                # recovery safe.
-                owner=self._gate_repair_owner_token(),
+                # liveness alone - not from any lock the caller holds - so a
+                # fresh claim is refused while another owner is alive or
+                # indeterminate (whatever its lock path) and allowed for the
+                # same owner, a provably dead owner, or any claim stale beyond
+                # CLAIM_STALE_AFTER_SECONDS (a hung live owner's check, an
+                # indeterminate owner, a legacy owner-less record), which is
+                # what keeps restart recovery safe.
+                owner=owner or self._gate_repair_owner_token(),
             )
         if claimed is None:
             # Not claimable: the state changed or a verdict landed meanwhile.
@@ -441,7 +621,9 @@ class GateRepairMixin:
             f"{_DEFAULT_TARGET_BRANCH}",
             issue_number=repair_issue, test_ids=test_ids, commit=commit,
         )
-        outcome = self._run_gate_repair_main_check(experiment_id, test_ids, commit, elog)
+        outcome = self._run_gate_repair_check_bounded(
+            experiment_id, repair_issue, test_ids, commit, elog
+        )
         if outcome is None:
             elog.warning(
                 "adoption", "gate_repair_check_infra",
@@ -461,10 +643,18 @@ class GateRepairMixin:
                 commit=commit,
             )
         if not recorded:
+            # #885 review: the claim no longer holds - the record was re-claimed
+            # and a replacement attempt may already have persisted a verdict.
+            # Return immediately: this discarded result must not be logged as
+            # the outcome, and this attempt must not race the replacement to a
+            # duplicate GitHub comment. Reporting belongs to the successful
+            # claimant or to a subsequent reconcile.
             logger.warning(
-                "gate repair verdict for #%s was not recorded (the claim no longer holds)",
+                "gate repair verdict for #%s was not recorded (the claim no longer holds); "
+                "discarding this attempt's result without logging or reporting",
                 repair_issue,
             )
+            return
         with self._lock:
             pending = gate_self_repair.read_pending_repair(self._conn)
         if pending is None or pending["status"] != gate_self_repair.PENDING_VERDICT:
@@ -486,6 +676,53 @@ class GateRepairMixin:
         self._gate_repair_report_pending(pending, elog)
 
     # ------------------------------------------------------------------ the check
+
+    def _run_gate_repair_check_bounded(
+        self, experiment_id: str, repair_issue: int, test_ids: list[str], commit: str, elog: Any
+    ) -> tuple[str, dict[str, str]] | None:
+        """Run :meth:`_run_gate_repair_main_check` in a worker thread with a hard wall-clock bound.
+
+        #885 review: a check that hangs forever must not hold the in-process
+        busy guard or the caller's adoption lock forever (the pipeline holds the
+        adoption lock across the after-merge check, and a reconciler tick runs
+        in its own thread). The check therefore runs in a daemon worker joined
+        with ``GATE_REPAIR_CHECK_TIMEOUT_SECONDS``; on expiry this returns None -
+        exactly like an infrastructure failure: no verdict, the claim stays
+        verdict-less, the guards are released, and the hung-claim recovery
+        (:meth:`recover_hung_gate_repair`) re-drives the record later. The
+        abandoned worker's late outcome is dropped here, and its verdict would
+        still be refused by the fresh claim token once the record is re-claimed.
+        """
+        outcome_box: dict[str, Any] = {}
+
+        def _target() -> None:
+            try:
+                outcome_box["outcome"] = self._run_gate_repair_main_check(
+                    experiment_id, test_ids, commit, elog
+                )
+            except BaseException as exc:  # re-raised in the caller's thread below
+                outcome_box["error"] = exc
+
+        worker = threading.Thread(
+            target=_target, daemon=True, name=f"gate-repair-check-{experiment_id[:8]}"
+        )
+        worker.start()
+        worker.join(timeout=GATE_REPAIR_CHECK_TIMEOUT_SECONDS)
+        if worker.is_alive():
+            logger.warning(
+                "gate repair: the timing check for #%s exceeded the %.0fs bound; "
+                "abandoning this attempt (guards released, claim left verdict-less "
+                "for the hung-claim recovery to re-drive)",
+                repair_issue, GATE_REPAIR_CHECK_TIMEOUT_SECONDS,
+            )
+            return None
+        if "error" in outcome_box:
+            # A BaseException in the check (e.g. KeyboardInterrupt: the process is
+            # dying mid-check) still propagates in the caller's thread, exactly as
+            # it did when the check ran inline - the guards are released by the
+            # callers' finally blocks and the claim stays verdict-less.
+            raise outcome_box["error"]
+        return outcome_box.get("outcome")
 
     def _resolve_main_merge_commit(self, merged_sha: str, elog: Any) -> str | None:
         """Fetch ``origin/main`` and return the authoritative new-main commit (#731).
@@ -752,10 +989,16 @@ class GateRepairReconciler(threading.Thread):
     handles the startup case. Each tick is one
     :meth:`GateRepairMixin.reconcile_pending_gate_repair` call. The adoption
     lock serializes the ticks of processes that share the lock path, and the
-    database itself refuses a force re-claim while the claim owner is alive,
-    so processes with different lock paths still never rerun the check
-    concurrently; a check that already has a verdict is never rerun.
-    Modeled on ``MailboxTaskWorker``.
+    database itself refuses a force re-claim of a fresh claim while its owner
+    is alive or indeterminate, so processes with different lock paths still
+    never rerun the check concurrently; a claim stale beyond
+    ``CLAIM_STALE_AFTER_SECONDS`` is re-driven whatever the liveness answer
+    (#885, e.g. a hung check of a live owner) via the lock-free
+    :meth:`GateRepairMixin.recover_hung_gate_repair`, and a check that already
+    has a verdict is never rerun. Each tick runs on its own daemon thread
+    (#885 review: a hung tick must not stop the loop), and every check attempt
+    is bounded by ``GATE_REPAIR_CHECK_TIMEOUT_SECONDS``. Modeled on
+    ``MailboxTaskWorker``.
     """
 
     def __init__(
@@ -772,8 +1015,20 @@ class GateRepairReconciler(threading.Thread):
     def run(self) -> None:
         logger.info("GateRepairReconciler started (interval=%.0fs)", self._interval)
         while not self._stop_event.wait(self._interval):
-            try:
-                self._service.reconcile_pending_gate_repair()
-            except Exception:  # noqa: BLE001 - a tick must never kill the worker
-                logger.exception("GateRepairReconciler: reconcile tick failed")
+            # #885 review: each tick runs on its own daemon thread, so a tick
+            # that hangs (e.g. inside a check) can never prevent the next tick.
+            # Overlapping ticks are safe: the adoption lock and the busy guard
+            # are non-blocking fast paths, the hung-claim recovery is guarded by
+            # its own non-blocking lock, and the database claim serializes the
+            # check itself.
+            tick = threading.Thread(
+                target=self._tick_safely, daemon=True, name="gate-repair-tick"
+            )
+            tick.start()
         logger.info("GateRepairReconciler stopped")
+
+    def _tick_safely(self) -> None:
+        try:
+            self._service.reconcile_pending_gate_repair()
+        except Exception:  # noqa: BLE001 - a tick must never kill the worker
+            logger.exception("GateRepairReconciler: reconcile tick failed")
