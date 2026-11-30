@@ -58,6 +58,11 @@ LOCAL_MODEL_URL_ENVS = ("LOCAL_MODEL_URL", "LLAMA_CPP_BASE_URL", "LLAMA_API_URL"
 # own TMPDIR below this parent; the tick prunes old run directories.
 TEST_TMP_PARENT_NAME = "nexus-test-tmp"
 TEST_TMP_MAX_AGE_SECONDS = 6 * 3600  # longer than any run's safety cap
+# 2026-11-30 the 6 h window still held ~4 GB (about 8 runs an hour). Each run
+# directory carries its creator's pid; once that process has exited, the
+# directory goes at the next prune. The 6 h age stays as the fallback.
+DEAD_OWNER_GRACE_SECONDS = 60
+_RUN_PID = re.compile(r"^run-(\d+)-")
 
 
 def verification_tmp_parent() -> Path:
@@ -67,7 +72,21 @@ def verification_tmp_parent() -> Path:
 def new_test_tmp_dir() -> Path:
     parent = verification_tmp_parent()
     parent.mkdir(parents=True, exist_ok=True)
-    return Path(tempfile.mkdtemp(prefix="run-", dir=parent))
+    return Path(tempfile.mkdtemp(prefix=f"run-{os.getpid()}-", dir=parent))
+
+
+def _owner_gone(name: str) -> bool:
+    """True when the directory name carries a pid and that process has exited."""
+    match = _RUN_PID.match(name)
+    if not match:
+        return False
+    try:
+        os.kill(int(match.group(1)), 0)
+    except ProcessLookupError:
+        return True
+    except (OSError, ValueError, OverflowError):
+        return False  # alive under another user, or unknowable: keep
+    return False
 
 
 def prune_test_tmp(max_age_seconds: float = TEST_TMP_MAX_AGE_SECONDS,
@@ -81,7 +100,10 @@ def prune_test_tmp(max_age_seconds: float = TEST_TMP_MAX_AGE_SECONDS,
     removed = 0
     for child in parent.iterdir():
         try:
-            if now - child.stat().st_mtime < max_age_seconds:
+            age = now - child.stat().st_mtime
+            if age < max_age_seconds and not (
+                age >= DEAD_OWNER_GRACE_SECONDS and _owner_gone(child.name)
+            ):
                 continue
             if child.is_dir() and not child.is_symlink():
                 shutil.rmtree(child, ignore_errors=True)
