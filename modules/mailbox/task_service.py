@@ -81,9 +81,13 @@ _NON_TERMINAL_STATUSES = {
     _STATUS_SUBMITTED, _STATUS_RUNNING, _STATUS_NEXUS_DECIDING,
     _STATUS_RESULT_PENDING,
 }
-_EXP_TERMINAL = {"succeeded", "failed", "timed_out", "needs_review", "rejected", "interrupted"}
+# ``retired`` (#897): the tick retires a parked ``needs_review`` experiment
+# whose issues are all closed. For its task it is the same parked end as
+# ``needs_review``; without it here a task row would stay ``running`` forever.
+_EXP_PARKED = {"needs_review", "retired"}
+_EXP_TERMINAL = {"succeeded", "failed", "timed_out", "rejected", "interrupted"} | _EXP_PARKED
 _EXP_RUNNING = {"selecting", "implementing", "verifying"}
-_EXP_FAILED_TERMINAL = {"failed", "timed_out", "needs_review", "interrupted"}
+_EXP_FAILED_TERMINAL = {"failed", "timed_out", "interrupted"} | _EXP_PARKED
 # Verified, and left open because the task forbids the merge (#185).
 _STATUS_READY_FOR_REVIEW = "ready_for_review"
 _TERMINAL_STATUSES.add(_STATUS_READY_FOR_REVIEW)
@@ -1000,7 +1004,7 @@ class MailboxTaskService:
         )
 
         status = (
-            _STATUS_NEEDS_REVIEW if experiment.status == "needs_review" else _STATUS_FAILED
+            _STATUS_NEEDS_REVIEW if experiment.status in _EXP_PARKED else _STATUS_FAILED
         )
         attempts = len(
             self._with_task_store(
@@ -1211,7 +1215,7 @@ class MailboxTaskService:
                 continue
             elif exp.status in ("failed", "timed_out", "interrupted"):
                 self._transition_terminal(approval, _STATUS_FAILED, exp)
-            elif exp.status == "needs_review":
+            elif exp.status in _EXP_PARKED:
                 self._transition_terminal(approval, _STATUS_NEEDS_REVIEW, exp)
 
     def recover_after_restart(self) -> None:

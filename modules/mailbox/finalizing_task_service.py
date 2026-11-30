@@ -91,7 +91,8 @@ class FinalizingMailboxTaskService(_base.MailboxTaskService):
                 continue
             elif exp.status in ("failed", "timed_out", "interrupted"):
                 self._transition_terminal(approval, _base._STATUS_FAILED, exp)
-            elif exp.status == "needs_review":
+            elif exp.status in _base._EXP_PARKED:
+                # needs_review, or retired by the tick before this cycle (#897).
                 self._transition_terminal(approval, _base._STATUS_NEEDS_REVIEW, exp)
 
     def _advance_verified(self, approval: Any, exp: Any) -> None:

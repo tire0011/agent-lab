@@ -129,6 +129,8 @@ _EXPERIMENT_LIFECYCLE: dict[str, str] = {
     # Startup recovery's verdict on a run whose thread died with the process
     # (#281, #371): it went quiet without an outcome, like an abandoned claim.
     "interrupted": LIFECYCLE_ABANDONED,
+    # #897: parked needs_review retired because all linked issues are closed.
+    "retired": LIFECYCLE_ABANDONED,
 }
 
 _ADOPTION_LIFECYCLE: dict[str, str] = {

@@ -159,8 +159,12 @@ def test_reflection_setting_disables_sweep(tmp_path):
 def test_slow_reflector_does_not_hold_up_tick(tmp_path):
     path = _db(tmp_path)
 
+    # The reflector sleeps far longer than the tick's join timeout. A tick that
+    # blocked on the sweep would take the whole second; the bound only needs to
+    # sit well below that, with slack for loaded CI runners (thread startup and
+    # the tick's own sqlite work measured ~0.3s there).
     def slow(**_kwargs):
-        time.sleep(0.3)
+        time.sleep(1.0)
 
     initiative = _initiative(path, slow, reflection_timeout_seconds=0.02)
     started = time.monotonic()
@@ -168,7 +172,8 @@ def test_slow_reflector_does_not_hold_up_tick(tmp_path):
         initiative.tick()
     finally:
         initiative.close()
-    assert time.monotonic() - started < 0.2
+    elapsed = time.monotonic() - started
+    assert elapsed < 0.5, f"tick blocked on the slow reflector for {elapsed:.3f}s"
 
 
 def test_zero_suggestions_and_compact_prompt(tmp_path):

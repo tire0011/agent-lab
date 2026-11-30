@@ -297,6 +297,22 @@ class WhitespaceAutofixVerificationTests(unittest.TestCase):
         # The auto-fix is mentioned in the verification summary (stored test output).
         self.assertIn("diff_check_autofixed", result.test_output or "")
 
+    def test_blank_line_at_eof_only_is_autofixed_and_verification_continues(self) -> None:
+        # Only a "new blank line at EOF" finding: no trailing whitespace anywhere.
+        (self.repo / "app.py").write_text("VALUE = 'good'\nNEW = 1\n\n", encoding="utf-8")
+
+        experiment_id, result = self._verify()
+
+        self.assertEqual(result.status, "succeeded", result.error)
+        self.assertIsNone(result.error)
+        # The worktree file was actually fixed and the diff no longer has the blank line.
+        self.assertEqual((self.repo / "app.py").read_text(encoding="utf-8"), "VALUE = 'good'\nNEW = 1\n")
+        self.assertEqual(result.diff_text, self._git("diff", "--cached", "HEAD"))
+        self.assertNotIn("\n+\n", result.diff_text)
+        autofix = [e for e in self._log_events(experiment_id) if e.get("event") == "diff_check_autofixed"]
+        self.assertEqual(len(autofix), 1)
+        self.assertIn("app.py", autofix[0].get("files", []))
+
     def test_git_failure_after_fix_preserves_original_report(self) -> None:
         run_git = verification._run_git
         cases = [
