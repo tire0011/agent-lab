@@ -489,13 +489,17 @@ class PeriodicReconcileTests(unittest.TestCase):
 
     def test_reconcile_refuses_a_fresh_foreign_host_claim(self) -> None:
         # Same host situation but indeterminate liveness and not stale: even a
-        # reconcile under our own lock must not force-reclaim it.
+        # reconcile under our own lock must not force-reclaim it. The claim must
+        # be fresh relative to the reconcile's real wall clock (staleness is
+        # measured against it), so stamp it with the current time rather than
+        # the fixed NOW, which ages past CLAIM_STALE_AFTER_SECONDS.
         self._persist_state()
         self._record_merge_only()
+        fresh_now = datetime.now(timezone.utc).isoformat()
         conn = init_db(self.db_path)
         try:
             claimed = gate.claim_pending_repair(
-                conn, repair_issue=REPAIR_ISSUE, owner=other_host_owner_token(), now=NOW,
+                conn, repair_issue=REPAIR_ISSUE, owner=other_host_owner_token(), now=fresh_now,
             )
             self.assertIsNotNone(claimed)
         finally:
