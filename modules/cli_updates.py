@@ -93,6 +93,33 @@ def _mark(db_path: str, now: datetime) -> None:
         conn.close()
 
 
+# 2026-11-30: ``codex update`` keeps every release it ever installed (~430 MB
+# each, 1.3 GB on the VM). After the update only the current release and the
+# newest other one (for a rollback) stay.
+CODEX_RELEASES = Path.home() / ".codex" / "packages" / "standalone" / "releases"
+KEEP_OLD_RELEASES = 1
+
+
+def prune_codex_releases(releases: Path | None = None, keep_old: int = KEEP_OLD_RELEASES) -> int:
+    """Remove old Codex releases; how many went. The one ``current`` points at
+    always stays; without a readable ``current`` nothing is removed."""
+    releases = releases or CODEX_RELEASES
+    try:
+        current = (releases.parent / "current").resolve(strict=True)
+        entries = [e for e in releases.iterdir() if e.is_dir() and not e.is_symlink()]
+    except OSError:
+        return 0
+    keep = {e for e in entries if e.resolve() == current or current.is_relative_to(e.resolve())}
+    if not keep:
+        return 0
+    old = sorted((e for e in entries if e not in keep), key=lambda e: e.stat().st_mtime, reverse=True)
+    removed = 0
+    for entry in old[keep_old:]:
+        shutil.rmtree(entry, ignore_errors=True)
+        removed += not entry.exists()
+    return removed
+
+
 def update_all(db_path: str, now: datetime | None = None) -> str | None:
     """Update every installed CLI once a week; one summary line, or ``None``
     when not due. The week counts from this attempt, failed or not."""
@@ -113,4 +140,7 @@ def update_all(db_path: str, now: datetime | None = None) -> str | None:
             parts.append(f"{name} {before} -> {after}")
         else:
             parts.append(f"{name} unchanged ({after})")
+    pruned = prune_codex_releases()
+    if pruned:
+        parts.append(f"removed {pruned} old codex release(s)")
     return "Weekly CLI update: " + "; ".join(parts) if parts else None

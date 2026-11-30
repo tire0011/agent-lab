@@ -43,6 +43,36 @@ class TestTmpTests(unittest.TestCase):
         self.assertFalse(old.exists())
         self.assertTrue(fresh.exists())
 
+    def test_prune_removes_run_dirs_whose_creator_has_exited(self):
+        """2026-11-30: the 6 h window alone still held ~4 GB of finished runs."""
+        child = subprocess.run(
+            [sys.executable, "-c", "from modules.verification_env import new_test_tmp_dir; print(new_test_tmp_dir())"],
+            capture_output=True, text=True, check=True, cwd=Path(__file__).resolve().parents[1],
+            env={**os.environ, "TMPDIR": str(Path(tempfile.gettempdir()))},
+        ).stdout.strip()
+        finished = verification_tmp_parent() / Path(child).name
+        finished.mkdir(parents=True, exist_ok=True)
+        mine = Path(build_verification_test_env({})["TMPDIR"])
+        legacy = verification_tmp_parent() / "run-abc"
+        legacy.mkdir()
+        past = time.time() - 120
+        for path in (finished, mine, legacy):
+            os.utime(path, (past, past))
+        self.assertEqual(prune_test_tmp(), 1)
+        self.assertFalse(finished.exists())
+        self.assertTrue(mine.exists())  # this process still runs
+        self.assertTrue(legacy.exists())  # no pid: only the 6 h age applies
+
+    def test_a_just_finished_run_dir_stays_for_the_grace_period(self):
+        name = "run-999999999-x"
+        young = verification_tmp_parent() / name
+        young.mkdir(parents=True)
+        with mock.patch.object(verification_env, "_owner_gone", return_value=True):
+            self.assertEqual(prune_test_tmp(), 0)
+            past = time.time() - 120
+            os.utime(young, (past, past))
+            self.assertEqual(prune_test_tmp(), 1)
+
     def test_prune_without_parent_is_a_no_op(self):
         self.assertEqual(prune_test_tmp(), 0)
 

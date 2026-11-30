@@ -41,6 +41,9 @@ class CliUpdateTests(unittest.TestCase):
         local = mock.patch.object(cli_updates, "_LOCAL_BIN", self.bin / "none")
         local.start()
         self.addCleanup(local.stop)
+        releases = mock.patch.object(cli_updates, "CODEX_RELEASES", self.bin / "no-codex" / "releases")
+        releases.start()
+        self.addCleanup(releases.stop)
 
     def fake(self, name, *, new="2.0", fail="no", updater=None):
         for tool in {name, updater or name}:
@@ -65,6 +68,24 @@ class CliUpdateTests(unittest.TestCase):
         summary = cli_updates.update_all(self.db, now)
         self.assertIn("claude update failed (network down), still claude 1.0", summary)
         self.assertIsNone(cli_updates.update_all(self.db, now + timedelta(hours=1)))
+
+    def test_old_codex_releases_go_current_and_one_previous_stay(self):
+        """2026-11-30: every codex update left its release behind (1.3 GB)."""
+        releases = self.bin / "standalone" / "releases"
+        for age, name in enumerate(["0.172.0", "0.171.0", "0.147.0", "0.140.0"]):
+            (releases / name / "bin").mkdir(parents=True)
+            past = 1_000_000 - age * 1000
+            os.utime(releases / name, (past, past))
+        (releases.parent / "current").symlink_to(releases / "0.172.0")
+        self.assertEqual(cli_updates.prune_codex_releases(releases), 2)
+        self.assertEqual(sorted(p.name for p in releases.iterdir()), ["0.171.0", "0.172.0"])
+
+    def test_codex_releases_stay_without_a_readable_current(self):
+        releases = self.bin / "standalone" / "releases"
+        for name in ["0.172.0", "0.171.0", "0.147.0"]:
+            (releases / name).mkdir(parents=True)
+        self.assertEqual(cli_updates.prune_codex_releases(releases), 0)
+        self.assertEqual(len(list(releases.iterdir())), 3)
 
     def test_switched_off_does_nothing(self):
         self.fake("claude")
