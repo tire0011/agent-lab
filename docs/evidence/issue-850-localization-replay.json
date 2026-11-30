@@ -8,15 +8,17 @@
   "verification": {
     "original_database_available": false,
     "original_database_note": "localization_replay_850.db lived in /tmp on the replay VM and was never committed; the temp directory was cleaned up, so the rows can no longer be re-read from the source database.",
-    "method": "With the original database gone, the tracked rows are verified for internal consistency: every row's recall_at_5/precision_at_5 must equal metrics(predicted, actual), commit SHAs must be distinct 40-hex strings, seconds must be finite and non-negative, and the stored summary (including its row count and misses) must equal summarize_rows(rows) recomputed from the rows. rows_sha256 pins the exact row payload so any later edit to this file is detectable even when the consistency checks still pass.",
+    "method": "With the original database gone, the tracked rows are only checked for internal consistency: every row's recall_at_5/precision_at_5 must equal metrics(predicted, actual), commit SHAs must be distinct 40-hex strings, seconds must be finite and non-negative, and the stored summary (including its row count, thresholds and misses) must equal summarize_rows(rows) recomputed with the stored thresholds. rows_sha256 compares the committed row payload with the digest recorded here and pinned in REVIEWED_REPLAYS, so a later edit to the rows is detectable. None of these checks can establish that the rows match the original VM database.",
     "checks": [
       "distinct 40-hex commit_sha per row",
       "metrics(predicted, actual) == (recall_at_5, precision_at_5) per row",
       "seconds finite and >= 0 per row",
-      "summary == summarize_rows(rows), including summary.rows == len(rows) and summary.misses",
-      "rows_sha256 == sha256 of the canonical JSON serialization of rows"
+      "summary == summarize_rows(rows, recall_at_5_target, median_seconds_limit), including summary.rows == len(rows) and summary.misses",
+      "rows_sha256 present, equal to the REVIEWED_REPLAYS pin, and equal to sha256 of the canonical JSON serialization of rows",
+      "context and thresholds equal the REVIEWED_REPLAYS entry"
     ],
-    "enforced_by": "scripts/localization_replay_followup.py followup_body() on every preview and --apply; covered by tests/test_issue_850_localization_followup.py",
+    "enforced_by": "scripts/localization_replay_followup.py validate_evidence() on every preview and --apply (a missing or null rows_sha256 is rejected); covered by tests/test_issue_850_localization_followup.py",
+    "cannot_verify": "Whether these rows are the rows of the original /tmp replay database. The checksum was computed from the copied rows when they were committed, so it proves only that the committed payload has not changed since then.",
     "rows_sha256": "87c2db34a3ad38d29ab3b9ceb9683641889126334ad028200c6ecf46326342f4"
   },
   "rows": [

@@ -94,12 +94,19 @@ def percentile(values: list[float], q: float) -> float | None:
     return ordered[low] + (ordered[high] - ordered[low]) * (rank - low)
 
 
-def summarize_rows(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+def summarize_rows(
+    rows: list[dict[str, Any]],
+    *,
+    recall_at_5_target: float = RECALL_AT_5_TARGET,
+    median_seconds_limit: float = MEDIAN_SECONDS_LIMIT,
+) -> dict[str, Any] | None:
     """#721 part 3 report summary, computed from stored replay rows only.
 
     The flag decision follows the issue text: ``NEXUS_LOCAL_LOCALIZE`` goes on
     by default only if mean recall@5 >= 0.6 and median seconds < 60; every
     missed threshold is named in ``misses`` so the failure evidence is explicit.
+    A later replay may be gated on other thresholds (#894); the #721 values
+    stay the defaults.
     """
     if not rows:
         return None
@@ -109,9 +116,9 @@ def summarize_rows(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
     mean_recall = statistics.fmean(recalls)
     median_seconds = statistics.median(seconds)
     misses = []
-    if mean_recall < RECALL_AT_5_TARGET:
+    if mean_recall < recall_at_5_target:
         misses.append("recall_at_5")
-    if not median_seconds < MEDIAN_SECONDS_LIMIT:
+    if not median_seconds < median_seconds_limit:
         misses.append("median_seconds")
     return {
         "rows": len(rows),
@@ -120,8 +127,8 @@ def summarize_rows(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
         "mean_seconds": statistics.fmean(seconds),
         "median_seconds": median_seconds,
         "p90_seconds": percentile(seconds, 90),
-        "recall_at_5_target": RECALL_AT_5_TARGET,
-        "median_seconds_limit": MEDIAN_SECONDS_LIMIT,
+        "recall_at_5_target": recall_at_5_target,
+        "median_seconds_limit": median_seconds_limit,
         "misses": misses,
         "enable_localize": not misses,
     }
