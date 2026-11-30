@@ -129,6 +129,13 @@ from .service_parts.implementation import ImplementationMixin, _final_issue_prog
 from .service_parts.verification import VerificationMixin
 from .service_parts.stall import StallSweepMixin
 from .service_parts.cleanup import CleanupMixin
+from .service_parts.retire import (
+    DEFAULT_ISSUE_STATE_CACHE_TTL_SECONDS,
+    ISSUE_STATE_CACHE_TTL_ENV_VAR,
+    RetirementMixin,
+    RetirementResult,
+    issue_state_cache_ttl_seconds,
+)
 
 
 class ExperimentService(
@@ -138,6 +145,7 @@ class ExperimentService(
     VerificationMixin,
     StallSweepMixin,
     CleanupMixin,
+    RetirementMixin,
 ):
     """Orchestrates one bounded self-development experiment at a time, using the
     external coding-agent workers (``CodexWorker``/``ClaudeWorker``) for the read-only

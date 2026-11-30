@@ -22,6 +22,10 @@ STATUS_TIMED_OUT = "timed_out"
 STATUS_NEEDS_REVIEW = "needs_review"
 STATUS_CANCELLED = "cancelled"
 STATUS_INTERRUPTED = "interrupted"
+# Final status of a parked ``needs_review`` experiment whose linked issues are
+# all closed (or that has no issue and is old enough): nothing will adopt it,
+# so the tick retires it and removes its worktree (#897).
+STATUS_RETIRED = "retired"
 
 
 _TERMINAL_STATUSES = (
@@ -32,6 +36,7 @@ _TERMINAL_STATUSES = (
     STATUS_NEEDS_REVIEW,
     STATUS_CANCELLED,
     STATUS_INTERRUPTED,
+    STATUS_RETIRED,
 )
 
 # Valid forward transitions; run_experiment walks this graph and refuses to run
@@ -42,6 +47,8 @@ _STATE_TRANSITIONS: dict[str, tuple[str, ...]] = {
     STATUS_SELECTING: (STATUS_REJECTED, STATUS_IMPLEMENTING, STATUS_FAILED, STATUS_TIMED_OUT),
     STATUS_IMPLEMENTING: (STATUS_VERIFYING, STATUS_REJECTED, STATUS_FAILED, STATUS_TIMED_OUT, STATUS_CANCELLED, STATUS_INTERRUPTED),
     STATUS_VERIFYING: (STATUS_SUCCEEDED, STATUS_FAILED, STATUS_NEEDS_REVIEW, STATUS_TIMED_OUT, STATUS_CANCELLED, STATUS_INTERRUPTED),
+    # The retirement pass (#897) is the only writer of this transition.
+    STATUS_NEEDS_REVIEW: (STATUS_RETIRED,),
 }
 
 class ExperimentNotFoundError(LookupError):

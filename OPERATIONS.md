@@ -74,7 +74,8 @@ API at startup and every `nexus_tick` run remove those that are no longer needed
 
 - `NEXUS_EXPERIMENT_WORKTREE_RETENTION_HOURS` (default 168, i.e. 7 days) - how
   long after its `ended_at` a terminal experiment (`succeeded`, `failed`,
-  `interrupted`, `timed_out`, `needs_review`, `cancelled`, `rejected`) keeps its
+  `interrupted`, `timed_out`, `needs_review`, `cancelled`, `rejected`,
+  `retired`) keeps its
   worktree. Only the directory is removed: the experiment row, its log and its
   branch are kept. Worktrees of non-terminal experiments, of experiments with
   an unfinished adoption, of experiments with no `ended_at`, and paths outside
@@ -82,6 +83,20 @@ API at startup and every `nexus_tick` run remove those that are no longer needed
   unparsable or negative value. Each removal is recorded as a
   `worktree_removed` activity event, and each failure as
   `worktree_cleanup_failed`. A failure never blocks startup or a tick.
+
+Optional, for the tick's parked-experiment retirement (issue #897). Every
+`nexus_tick` run retires an experiment still in `needs_review` when every
+GitHub issue linked to it (work-tracking link, progress link, `source_id`, or
+a goal mention) is closed, or when it has no linked issue and is older than 14
+days. Retirement sets the final `retired` status, removes the worktree
+immediately, and records an `experiment_retired` activity event. Running
+experiments are never touched, experiments with an unfinished adoption are
+skipped, and an unreadable issue state retires nothing. Issue states cost one
+`gh issue view` per issue per cache window:
+
+- `NEXUS_ISSUE_STATE_CACHE_SECONDS` (default 21600, i.e. 6 h) - how long a
+  cached issue state in `github_issue_state_cache` is reused before it is read
+  again. `0` disables the cache (one read per issue per pass).
 
 Optional, for per-experiment coding-agent token budgets (issues #532/#533):
 

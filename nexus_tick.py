@@ -422,6 +422,56 @@ def _reconcile_stale_claims(db_path: str) -> None:
                 pass
 
 
+def _issue_state(repo_root: str, number: int) -> str | None:
+    """One GitHub read: the state of issue *number* (``open``/``closed``), or ``None``.
+
+    ``None`` means unknown (no gh, no auth, unparsable answer); callers must
+    treat it as "not known closed", never as closed.
+    """
+    try:
+        proc = subprocess.run(
+            ["gh", "issue", "view", str(number), "--json", "state"],
+            cwd=repo_root, capture_output=True, text=True, timeout=60, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    try:
+        state = str(json.loads(proc.stdout or "{}").get("state") or "").strip().lower()
+    except json.JSONDecodeError:
+        return None
+    return state if state in {"open", "closed"} else None
+
+
+def _retire_parked_experiments(service, issue_state_reader) -> None:
+    """Retire parked needs_review experiments whose issues are all closed (#897).
+
+    Runs from every tick next to the worktree retention pass: one cached
+    GitHub issue-state read per experiment at most, never for running
+    experiments. Never fails the tick.
+    """
+    experiment_service = getattr(service, "experiment_service", None)
+    if experiment_service is None or not hasattr(experiment_service, "retire_orphaned_needs_review"):
+        return
+    try:
+        result = experiment_service.retire_orphaned_needs_review(
+            issue_state_reader=issue_state_reader
+        )
+    except Exception as exc:  # noqa: BLE001 - retirement must not break a tick
+        logger.warning("could not retire parked experiments: %s", exc)
+        return
+    for experiment_id in result.retired:
+        logger.info(
+            "retired parked experiment %s (%d GitHub issue read(s) this pass)",
+            experiment_id[:8], result.issue_reads,
+        )
+    for experiment_id, reason in result.errors.items():
+        logger.warning(
+            "could not remove worktree of retired experiment %s: %s", experiment_id[:8], reason
+        )
+
+
 def _cleanup_expired_worktrees(service) -> None:
     """Remove worktrees of terminal experiments past their retention (#376).
 
@@ -852,6 +902,11 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         _wait_for_experiments(None if args.dry_run else service)
         if not args.dry_run:
+            # Before the retention pass: a retired parked experiment loses its
+            # worktree immediately instead of after the retention window (#897).
+            _retire_parked_experiments(
+                service, lambda number: _issue_state(args.repo_root, number)
+            )
             _cleanup_expired_worktrees(service)
             _prune_test_tmp()
             _prune_old_logs(args.repo_root, args.db_path)

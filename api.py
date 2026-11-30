@@ -648,6 +648,8 @@ _PUBLIC_PHASES = {
     "needs_review": "needs_review", "timed_out": "failed", "rejected": "needs_review",
     "cancelled": "failed",
     "interrupted": "failed",
+    # #897: parked work retired because its issues are closed is final, not reviewable.
+    "retired": "failed",
 }
 
 
@@ -672,6 +674,8 @@ def _failure_reason(experiment) -> str | None:
         return "Experiment was interrupted by a service restart."
     if experiment.status == "needs_review":
         return "Experiment requires human review."
+    if experiment.status == "retired":
+        return "Parked experiment was retired because its linked issues are closed."
     if experiment.status == "failed":
         if experiment.test_exit_code is not None:
             return "Automated tests failed."

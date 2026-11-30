@@ -297,6 +297,15 @@ def init_db(db_path: str = DEFAULT_DB_PATH) -> sqlite3.Connection:
         CREATE INDEX IF NOT EXISTS idx_reverifications_created
             ON reverifications(created_at DESC, id DESC);
 
+        -- #897: cached GitHub issue states read by the tick's parked-experiment
+        -- retirement pass: one read per issue per TTL window. States only, no
+        -- token or secret is ever stored here.
+        CREATE TABLE IF NOT EXISTS github_issue_state_cache (
+            issue_number INTEGER PRIMARY KEY,
+            state TEXT NOT NULL,
+            fetched_at TEXT NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS service_settings (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL,
