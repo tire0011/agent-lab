@@ -138,6 +138,9 @@ class GitHubWriteGuardTests(unittest.TestCase):
             with self.subTest(command=command):
                 observation, run = self._command(command)
                 self.assertEqual(observation.get("error"), "github_write_refused")
+                # 2026-11-30: pointing to new_experiment sent comment-only work (#850)
+                # into code experiments; the refusal names the direct GitHub tool.
+                self.assertIn("github_mcp_call", observation.get("reason", ""))
                 run.assert_not_called()
 
     def test_github_reads_still_run(self):
