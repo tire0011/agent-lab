@@ -355,12 +355,19 @@ locked database can never wedge the poll process again (#766).
 3. Validate agent run writes new artifact in `state/runs/`.
 4. Review run logs for token/runtime anomalies.
 5. Check `GET /mailbox/tasks` for tasks in `needs_review`.
-6. After deploying a change that touches the gate self-repair (#731/#882/#885):
+6. After deploying a change that touches the gate self-repair (#731/#882/#885/#887):
    confirm in the agent-api journal that the `GateRepairReconciler` thread is
-   ticking in the deployed API process every 60 s (it logs
-   `GateRepairReconciler started (interval=60s)` at startup and runs one
-   reconcile tick per interval), e.g.
-   `journalctl -u agent-api --since "30 min ago" | grep -i gate-repair`.
+   ticking in the deployed API process every 60 s. It logs
+   `GateRepairReconciler started (interval=60s)` once at startup and then a
+   `GateRepairReconciler tick` heartbeat on every tick (one per interval,
+   #887), each followed by `GateRepairReconciler tick done (pending_record=...)`.
+   Verify with:
+   `journalctl -u agent-api --since "30 min ago" | grep -i "GateRepairReconciler tick"`.
+   In a 30-minute window expect about 30 heartbeats, spaced ~60 s apart
+   (check the timestamps); count only the heartbeats with
+   `grep -c "GateRepairReconciler tick$"` - each is followed by a
+   `GateRepairReconciler tick done ...` line. A missing or irregular heartbeat
+   means the reconciler loop is not ticking in the deployed process.
 
 ## Security operations
 
