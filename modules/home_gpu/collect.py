@@ -14,35 +14,33 @@ into the mailbox outbox in the ``mailbox_client`` reply format::
     <answer text>
 
 ``reply_to`` carries the job id; ``in_reply_to`` is not used. ``collect_replies``
-matches each reply to its ``queued`` ``home_gpu_jobs`` row, writes the answer
-atomically to ``<state_dir>/home_gpu/<job_id>.txt`` (temp file plus rename)
-*before* the row is updated, and then flips the row to ``answered`` with the
-answer hash, path and the reply's numbers in one transaction.
+matches each reply to its ``queued`` ``home_gpu_jobs`` row and, in one
+transaction, claims the row (``answered`` with the answer hash, absolute path
+and the reply's numbers), writes the answer atomically to
+``<state_dir>/home_gpu/<job_id>.txt`` (temp file plus rename) and marks the
+reply seen.
 
 Unknown job ids, a repeated reply for an already answered row and answers over
 256 KB are ignored; each such file is logged once, and the set of seen files is
 kept in the ``service_settings`` table so a later copy of the same file is
 skipped silently.
 
-Failure handling across the file/transaction boundary: the answer file is
-written before the row update, so a crash or a failed transaction can leave a
-file on disk that no row represents. A retry safely *replaces* such an orphan
-(the write is an atomic tmp-file-plus-rename), and when a transaction fails
-after the file landed, ``_reconcile_orphan`` removes the orphan again - but
-only when the row does not reference the path and the file content is exactly
-the bytes this collector wrote, so a concurrent winner's answer is never
-deleted. All database work runs inside savepoints (``_tx``), and schema
-initialization never commits, so a caller's open transaction on the shared
-connection is preserved end to end.
-
-A periodic sweep (:func:`sweep_orphan_answers`, run at the start of every
-:func:`collect_replies`) removes any ``<state_dir>/home_gpu/*.txt`` file that
-no ``answered`` row points to. The sweep reads through the same connection, so
-it is transaction-aware: a file referenced by a row answered inside a still
-open caller transaction is preserved, while a file whose row update was rolled
-back together with the caller's transaction - or never committed at all after
-a hard crash between the file rename and the commit - is removed on the next
-collection, even when that job never gets another reply.
+Failure handling across the file/transaction boundary (#854): an answer file is
+only ever published while the publishing connection holds the database write
+lock - the claiming UPDATE runs *before* the file write, the commit after it.
+A failure in between removes the file before the rollback, still under the
+lock. What a unit cannot clean up itself - a hard crash between the rename and
+the commit, an interrupted temp-file write, or a caller rolling back an outer
+transaction that contained a successful collection - is removed by
+:func:`sweep_orphan_answers`, which runs at the start of every collection. The
+sweep takes the same write lock (``BEGIN IMMEDIATE``) across its reference read
+and its unlinks, so it can never delete an answer another connection is about
+to commit, and it is deferred while the caller has a transaction open, so an
+uncommitted view never justifies a deletion. References are matched by the
+canonical ``<job_id>.txt`` name, never by resolving a stored relative path
+against the working directory. All database work runs inside savepoints, and
+schema initialization never commits, so a caller's open transaction on the
+shared connection is preserved end to end.
 
 Everything here is off unless the tick calls it, and the tick only calls it
 when ``NEXUS_HOME_GPU=1`` (``modules.home_gpu.jobs.home_gpu_enabled``).
@@ -55,6 +53,7 @@ import itertools
 import json
 import logging
 import math
+import os
 import re
 import sqlite3
 from contextlib import contextmanager
@@ -79,6 +78,10 @@ SEEN_FILES_SETTING = "home_gpu.collect.seen_reply_files"
 #: Job ids are generated as ``hg-<timestamp>-<hex>`` (#759); anything else in
 #: ``reply_to`` cannot name a row and must never become a file name.
 _JOB_ID = re.compile(r"[A-Za-z0-9-]+\Z")
+
+#: Temp file of ``mailbox_core._atomic_write`` (``<name>.tmp-<hex>``); one that
+#: survives was left by a write that was interrupted before its rename.
+_TMP_ARTIFACT = re.compile(r"\.txt\.tmp-[0-9a-f]+\Z")
 
 # ``CREATE TABLE IF NOT EXISTS`` mirrors the #812 migration so this module also
 # works against a database whose schema predates it; the columns are identical.
@@ -226,32 +229,18 @@ def _ignore(
         _save_seen(db, seen)
 
 
-def _reconcile_orphan(
-    db: sqlite3.Connection, answer_path: Path, digest: str, job_id: str
-) -> None:
-    """Remove an answer file whose row update did not commit.
+def _discard_own_answer(answer_path: Path, digest: str, job_id: str) -> None:
+    """Remove the answer file this collector just wrote, before its claim rolls back.
 
-    The answer file is written before the row is updated, so a failed or
-    interrupted transaction can leave a file on disk that no row represents.
-    The file is removed only when the row does *not* reference it (still
-    queued, missing, or answered with a different path) *and* the file's
-    content hashes to *digest* - i.e. it is exactly the bytes this collector
-    wrote. A concurrent winner's answer (row answered with this path, or a
-    file with different content) is never deleted. A retry after a plain
-    crash needs no cleanup here: the atomic tmp-plus-rename write safely
-    replaces the orphan on the next attempt. A hard-crash orphan whose job
-    never gets another reply is covered by the periodic
-    :func:`sweep_orphan_answers`, which runs on every collection.
+    Called only while the claiming savepoint is still open, i.e. while this
+    connection still holds the database write lock and its claim is not
+    committed. Every answer file is published only under that lock (the
+    claiming UPDATE runs *before* the file write), so no other connection can
+    have written or committed an answer for this path in the meantime: the file
+    is ours and no committed row refers to it. The content hash is checked as a
+    second guard, so a file with different bytes is never deleted. A missing
+    file is a no-op.
     """
-    try:
-        row = db.execute(
-            "SELECT status, answer_path FROM home_gpu_jobs WHERE job_id = ?",
-            (job_id,),
-        ).fetchone()
-    except sqlite3.Error:
-        row = None
-    if row is not None and row[0] == "answered" and row[1] == str(answer_path):
-        return
     try:
         data = answer_path.read_bytes()
     except OSError:
@@ -260,56 +249,141 @@ def _reconcile_orphan(
         return
     try:
         answer_path.unlink()
-        logger.info("Removed orphaned answer file=%s job_id=%s", answer_path, job_id)
+        logger.info("Removed uncommitted answer file=%s job_id=%s", answer_path.name, job_id)
+    except FileNotFoundError:
+        pass
     except OSError:
         logger.warning(
-            "Could not remove orphaned answer file=%s job_id=%s", answer_path, job_id
+            "Could not remove uncommitted answer file=%s job_id=%s", answer_path.name, job_id
         )
 
 
-def sweep_orphan_answers(db: sqlite3.Connection, state_dir: Path | str) -> int:
-    """Remove answer files that no ``answered`` ``home_gpu_jobs`` row references.
+def _answers_dir(state_dir: Path | str) -> Path:
+    """The absolute ``<state_dir>/home_gpu`` directory.
 
-    Every ``<state_dir>/home_gpu/*.txt`` file whose path is not the
-    ``answer_path`` of an ``answered`` row is an orphan: either the row update
-    was rolled back with a caller's transaction after the file landed, or the
-    process died between the file rename and the commit (a hard crash), or the
-    row was expired/never answered. Such a file is unlinked; files referenced
-    by a currently valid answered row are always preserved. Returns the number
-    of files removed.
-
-    The referenced set is read through *db* itself, so the sweep is
-    transaction-aware: with a caller's transaction open, rows answered inside
-    it are visible and their files are kept, while rows that the caller later
-    rolls back lose their file on the next sweep. Paths are compared resolved,
-    so a differently spelled (relative vs absolute) ``state_dir`` still
-    matches. A missing directory, a missing ``home_gpu_jobs`` table or an
-    unreadable file entry is not an error - the sweep just has nothing (or
-    nothing more) to do.
+    Made absolute once, at call time, so the ``answer_path`` stored in a row
+    never depends on the working directory of a later reader.
     """
-    answers_dir = Path(state_dir) / "home_gpu"
+    return Path(os.path.abspath(Path(state_dir) / "home_gpu"))
+
+
+def _same_dir(left: Path, right: Path) -> bool:
+    try:
+        return left.resolve() == right.resolve()
+    except (OSError, RuntimeError):
+        return False
+
+
+def _referenced_names(rows: list[tuple[Any, Any]], answers_dir: Path) -> set[str]:
+    """File names in *answers_dir* that a committed answer may still need.
+
+    The collector always names an answer ``<job_id>.txt``, so the canonical
+    name of every answered row is protected by its job id alone - this keeps a
+    legacy *relative* ``answer_path`` (stored before #854) valid no matter
+    which directory a later sweep runs from: such a path is never resolved
+    against the current working directory. An *absolute* stored path inside
+    *answers_dir* additionally protects its own file name.
+    """
+    names: set[str] = set()
+    for job_id, stored in rows:
+        if job_id:
+            names.add(f"{job_id}.txt")
+        if not stored:
+            continue
+        stored_path = Path(str(stored))
+        if stored_path.is_absolute() and _same_dir(stored_path.parent, answers_dir):
+            names.add(stored_path.name)
+    return names
+
+
+def _is_answer_artifact(name: str) -> bool:
+    """An answer file (``*.txt``) or a temp file left by an interrupted write."""
+    return name.endswith(".txt") or _TMP_ARTIFACT.search(name) is not None
+
+
+def sweep_orphan_answers(db: sqlite3.Connection, state_dir: Path | str) -> int:
+    """Remove answer files that no committed ``home_gpu_jobs`` answer references.
+
+    Covers what ``collect_replies`` cannot clean up itself: a file left by a
+    hard crash between the file rename and the commit, a temp file of an
+    interrupted write, and a file whose row update was rolled back together
+    with a caller's transaction - even when that job never gets another reply.
+    Returns the number of files removed.
+
+    Safety against concurrent collectors: answer files are only ever published
+    while the publishing connection holds the database write lock (the claim
+    UPDATE runs before the file write, the commit or rollback after it). The
+    sweep takes that same lock with ``BEGIN IMMEDIATE`` and keeps it across both
+    the reference read and every unlink, so it can neither see a half-published
+    answer nor race a publication that starts after its snapshot. When the
+    lock is held elsewhere the sweep is deferred (``busy_timeout`` 0, so it
+    never stalls the tick) and the next collection tries again.
+
+    Safety against the caller's own transaction: when *db* already has a
+    transaction open, its view may contain uncommitted deletes or path changes
+    that a later rollback undoes, so the destructive sweep is deferred
+    entirely - nothing is deleted on the strength of an uncommitted view.
+
+    Referenced files are matched by their canonical ``<job_id>.txt`` name (see
+    :func:`_referenced_names`), never by resolving a stored relative path
+    against the working directory. A missing directory, a missing
+    ``home_gpu_jobs`` table or a database error is not an error for the
+    caller: the sweep deletes nothing and returns 0.
+    """
+    answers_dir = _answers_dir(state_dir)
     if not answers_dir.is_dir():
         return 0
+    if db.in_transaction:
+        logger.debug("Deferring home-GPU orphan sweep: caller transaction open")
+        return 0
     try:
-        rows = db.execute(
-            "SELECT answer_path FROM home_gpu_jobs "
-            "WHERE status = 'answered' AND answer_path IS NOT NULL"
-        ).fetchall()
+        exists = db.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'home_gpu_jobs'"
+        ).fetchone()[0]
+        previous_timeout = int(db.execute("PRAGMA busy_timeout").fetchone()[0])
     except sqlite3.Error:
         return 0
-    referenced = {str(Path(str(row[0])).resolve()) for row in rows if row[0]}
+    if not exists:
+        # Nothing can be proven orphaned without the table.
+        return 0
     removed = 0
-    for path in sorted(answers_dir.glob("*.txt")):
-        if path.is_symlink() or not path.is_file():
-            continue
-        if str(path.resolve()) in referenced:
-            continue
+    try:
+        db.execute("PRAGMA busy_timeout = 0")
         try:
-            path.unlink()
-            removed += 1
-            logger.info("Swept orphaned answer file=%s", path)
-        except OSError:
-            logger.warning("Could not sweep orphaned answer file=%s", path)
+            db.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError:
+            logger.debug("Deferring home-GPU orphan sweep: database write lock busy")
+            return 0
+        try:
+            rows = db.execute(
+                "SELECT job_id, answer_path FROM home_gpu_jobs "
+                "WHERE status = 'answered' OR answer_path IS NOT NULL"
+            ).fetchall()
+            referenced = _referenced_names(rows, answers_dir)
+            for path in sorted(answers_dir.iterdir()):
+                if not _is_answer_artifact(path.name) or path.name in referenced:
+                    continue
+                if path.is_symlink() or not path.is_file():
+                    continue
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    logger.warning("Could not sweep orphaned answer file=%s", path.name)
+                    continue
+                removed += 1
+                logger.info("Swept orphaned answer file=%s", path.name)
+        finally:
+            # Read-only transaction: ending it only releases the write lock.
+            db.execute("ROLLBACK")
+    except (sqlite3.Error, OSError) as exc:
+        logger.warning("Home-GPU orphan sweep failed type=%s", type(exc).__name__)
+    finally:
+        try:
+            db.execute(f"PRAGMA busy_timeout = {previous_timeout}")
+        except sqlite3.Error:
+            pass
     return removed
 
 
@@ -342,6 +416,94 @@ def _metrics(meta: dict[str, str]) -> tuple[int, int, float]:
     return prompt, completion, seconds
 
 
+def _claim_and_publish(
+    db: sqlite3.Connection,
+    *,
+    job_id: str,
+    meta: dict[str, str],
+    metrics: tuple[int, int, float],
+    digest: str,
+    answers_dir: Path,
+    answer_path: Path,
+    answer: str,
+    seen: list[str],
+) -> None:
+    """Claim the queued row, publish its answer file and mark the reply seen.
+
+    Order matters for every concurrent reader of ``<state_dir>/home_gpu``:
+
+    1. ``SAVEPOINT`` + the guarded ``UPDATE`` claim the row. The UPDATE takes
+       the database write lock, so from here on no other connection can claim,
+       publish or sweep until this unit commits or rolls back.
+    2. The answer file is written atomically (temp file plus rename); a
+       leftover orphan at the same path is safely replaced.
+    3. The seen-mark is saved and ``RELEASE`` commits (or, inside a caller's
+       transaction, folds into it).
+
+    A failure after step 2 removes the file *before* the rollback, while the
+    lock is still held, so the cleanup can never delete an answer another
+    connection published. If the commit itself failed and SQLite already ended
+    the transaction, the outcome cannot be proven here: the file is kept and
+    :func:`sweep_orphan_answers` decides later against committed state. A hard
+    crash between steps 2 and 3 leaves the row queued and the file orphaned;
+    the next collection's sweep (or a retry of the same reply) handles it.
+    Raises :class:`_NotClaimed` when the row was answered concurrently; no
+    file is written in that case.
+    """
+    prompt, completion, seconds = metrics
+    point = f"home_gpu_{next(_SAVEPOINT_SEQ)}"
+    db.execute(f"SAVEPOINT {point}")
+    written = False
+    try:
+        updated = db.execute(
+            """
+            UPDATE home_gpu_jobs
+            SET status = 'answered',
+                answered_at = ?,
+                model = ?,
+                prompt_tokens = ?,
+                completion_tokens = ?,
+                seconds = ?,
+                answer_sha256 = ?,
+                answer_path = ?
+            WHERE job_id = ? AND status = 'queued'
+            """,
+            (
+                mailbox_core._now_iso(),
+                meta["model"],
+                prompt,
+                completion,
+                seconds,
+                digest,
+                str(answer_path),
+                job_id,
+            ),
+        )
+        if updated.rowcount != 1:
+            raise _NotClaimed(job_id)
+        answers_dir.mkdir(parents=True, exist_ok=True)
+        mailbox_core._atomic_write(answer_path, answer)
+        written = True
+        _save_seen(db, seen)
+        db.execute(f"RELEASE {point}")
+    except BaseException:
+        # Still inside the savepoint (a failed RELEASE that SQLite did not
+        # roll back itself leaves the transaction open): the write lock is
+        # ours and nothing is committed, so our own file can go first.
+        still_open = db.in_transaction
+        if written and still_open:
+            _discard_own_answer(answer_path, digest, job_id)
+        if still_open:
+            try:
+                db.execute(f"ROLLBACK TO {point}")
+                db.execute(f"RELEASE {point}")
+            except sqlite3.Error:
+                # The savepoint is already gone (SQLite rolled back on its
+                # own); the original error below is what matters.
+                pass
+        raise
+
+
 def collect_replies(
     mailbox_dir: Path | str,
     db: sqlite3.Connection,
@@ -358,15 +520,17 @@ def collect_replies(
 
     ``db`` is never committed wholesale: each unit of work runs in a savepoint
     and schema setup never commits, so a transaction the caller already has
-    open on the shared connection is preserved. If the row update fails after
-    the answer file was written, the orphaned file is removed again before the
-    error propagates; the next run retries the file from scratch.
+    open on the shared connection is preserved. If a unit fails after its
+    answer file was written, the file is removed again before the rollback
+    (see :func:`_claim_and_publish`); the next run retries the reply from
+    scratch.
 
-    Every call first runs the periodic :func:`sweep_orphan_answers`, which
-    removes answer files no answered row references - including one left
-    behind when a caller's transaction that contained a successful
-    collection was later rolled back, and hard-crash orphans of jobs that
-    never get another reply.
+    Every call first runs :func:`sweep_orphan_answers`, which removes answer
+    files no committed answer references - including one left behind when a
+    caller's transaction that contained a successful collection was later
+    rolled back, and hard-crash orphans of jobs that never get another reply.
+    The sweep is deferred while *db* has a transaction open and while another
+    connection holds the write lock; a later collection catches up.
     """
     _ensure_schema(db)
     sweep_orphan_answers(db, state_dir)
@@ -376,7 +540,7 @@ def collect_replies(
 
     seen = _load_seen(db)
     seen_set = set(seen)
-    answers_dir = Path(state_dir) / "home_gpu"
+    answers_dir = _answers_dir(state_dir)
     collected = 0
 
     for path in sorted(outbox.iterdir()):
@@ -447,63 +611,23 @@ def collect_replies(
 
         digest = hashlib.sha256(answer_bytes).hexdigest()
         answer_path = answers_dir / f"{job_id}.txt"
-        written = False
         try:
-            # The answer file is written (atomically: temp file plus rename)
-            # before the row is updated; both the UPDATE and the seen-mark
-            # commit in this one savepoint, so a crash either leaves the row
-            # queued for the next tick or fully answered with its file present.
-            # The savepoint (not ``with db:``) keeps a caller's open
-            # transaction on the shared connection uncommitted.
-            with _tx(db):
-                answers_dir.mkdir(parents=True, exist_ok=True)
-                # A leftover orphan from an interrupted earlier attempt is
-                # safely replaced here by the rename.
-                mailbox_core._atomic_write(answer_path, answer)
-                written = True
-                updated = db.execute(
-                    """
-                    UPDATE home_gpu_jobs
-                    SET status = 'answered',
-                        answered_at = ?,
-                        model = ?,
-                        prompt_tokens = ?,
-                        completion_tokens = ?,
-                        seconds = ?,
-                        answer_sha256 = ?,
-                        answer_path = ?
-                    WHERE job_id = ? AND status = 'queued'
-                    """,
-                    (
-                        mailbox_core._now_iso(),
-                        meta["model"],
-                        prompt,
-                        completion,
-                        seconds,
-                        digest,
-                        str(answer_path),
-                        job_id,
-                    ),
-                )
-                if updated.rowcount != 1:
-                    raise _NotClaimed(job_id)
-                seen.append(path.name)
-                seen_set.add(path.name)
-                _save_seen(db, seen)
+            _claim_and_publish(
+                db,
+                job_id=job_id,
+                meta=meta,
+                metrics=(prompt, completion, seconds),
+                digest=digest,
+                answers_dir=answers_dir,
+                answer_path=answer_path,
+                answer=answer,
+                seen=[*seen, path.name],
+            )
         except _NotClaimed:
-            if written:
-                _reconcile_orphan(db, answer_path, digest, job_id)
             _ignore(db, seen, seen_set, path.name, "job already answered", job_id)
             continue
-        except BaseException:
-            # The transaction rolled back. If the answer file already landed
-            # on disk it is now orphaned (no row represents it): remove it so
-            # a later, differently failing retry can never leave a file whose
-            # contents are not represented by the row. The file is not marked
-            # seen, so the next tick retries it.
-            if written:
-                _reconcile_orphan(db, answer_path, digest, job_id)
-            raise
+        seen.append(path.name)
+        seen_set.add(path.name)
         collected += 1
         logger.info(
             "Collected home-GPU reply file=%s job_id=%s model=%s bytes=%d",

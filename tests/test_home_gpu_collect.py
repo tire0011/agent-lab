@@ -23,7 +23,7 @@ from modules.home_gpu.collect import (
     MAX_ANSWER_BYTES,
     SEEN_FILES_SETTING,
     _ensure_schema,
-    _reconcile_orphan,
+    _discard_own_answer,
     collect_replies,
     sweep_orphan_answers,
 )
@@ -318,34 +318,24 @@ def test_answer_write_leaves_no_tmp_files(mailbox, db, state_dir):
     ]
 
 
-def test_reconcile_orphan_removes_only_unrepresented_own_file(db, state_dir):
-    _queue_job(db)
+def test_discard_own_answer_removes_only_the_bytes_it_wrote(state_dir):
     answer_path = state_dir / "home_gpu" / f"{JOB_ID}.txt"
     answer_path.parent.mkdir(parents=True)
     digest = hashlib.sha256(b"mine").hexdigest()
 
-    # Row still queued and the file is ours -> orphan, removed.
     answer_path.write_bytes(b"mine")
-    _reconcile_orphan(db, answer_path, digest, JOB_ID)
+    _discard_own_answer(answer_path, digest, JOB_ID)
     assert not answer_path.exists()
 
-    # File content is not ours (a concurrent winner wrote something else) -> kept.
+    # Different content is never ours -> kept.
     answer_path.write_bytes(b"theirs")
-    _reconcile_orphan(db, answer_path, digest, JOB_ID)
+    _discard_own_answer(answer_path, digest, JOB_ID)
     assert answer_path.read_bytes() == b"theirs"
 
-    # Row answered with this exact path -> the file is represented, kept.
-    db.execute(
-        "UPDATE home_gpu_jobs SET status = 'answered', answer_path = ? WHERE job_id = ?",
-        (str(answer_path), JOB_ID),
-    )
-    db.commit()
-    _reconcile_orphan(db, answer_path, digest, JOB_ID)
-    assert answer_path.read_bytes() == b"theirs"
-
-    # A missing file is a no-op.
+    # A missing file is a no-op, and running it twice is harmless.
     answer_path.unlink()
-    _reconcile_orphan(db, answer_path, digest, JOB_ID)
+    _discard_own_answer(answer_path, digest, JOB_ID)
+    _discard_own_answer(answer_path, digest, JOB_ID)
     assert not answer_path.exists()
 
 
@@ -360,30 +350,44 @@ def test_row_answered_between_check_and_update_is_ignored_once(
         _queue_job(db)
         (mailbox / "outbox" / "reply-1.md").write_text(_reply(JOB_ID), encoding="utf-8")
         answer_path = state_dir / "home_gpu" / f"{JOB_ID}.txt"
+        import modules.home_gpu.collect as collect_module
+
+        real_parse_iso = collect_module._parse_iso
+        writes: list[Path] = []
         real_write = mailbox_core._atomic_write
 
-        def write_then_lose_the_race(path, content):
-            real_write(path, content)
-            # A concurrent collector answers the row after our status check
-            # but before our guarded UPDATE claims it.
+        def lose_the_race(value):
+            # A concurrent collector claims the row, publishes its file and
+            # commits after our status check but before our guarded UPDATE.
             other = sqlite3.connect(str(db_path))
             other.execute(
                 "UPDATE home_gpu_jobs SET status = 'answered', answer_sha256 = ?, "
                 "answer_path = ? WHERE job_id = ? AND status = 'queued'",
                 ("f" * 64, str(answer_path), JOB_ID),
             )
+            answer_path.parent.mkdir(parents=True, exist_ok=True)
+            answer_path.write_text("the winner's answer", encoding="utf-8")
             other.commit()
             other.close()
+            return real_parse_iso(value)
 
-        monkeypatch.setattr(mailbox_core, "_atomic_write", write_then_lose_the_race)
+        def recording_write(path, content):
+            writes.append(path)
+            real_write(path, content)
+
+        monkeypatch.setattr(collect_module, "_parse_iso", lose_the_race)
+        monkeypatch.setattr(mailbox_core, "_atomic_write", recording_write)
         caplog.set_level(logging.WARNING)
 
         assert collect_replies(mailbox, db, state_dir) == 0
+        monkeypatch.setattr(collect_module, "_parse_iso", real_parse_iso)
         assert caplog.text.count("job already answered") == 1
         row = _job_row(db)
         assert row[0] == "answered"
         assert row[6] == "f" * 64  # the winner's values, not ours
-        assert answer_path.exists()  # the winner's file is kept, not deleted
+        # The claim failed before any file write: the winner's file is untouched.
+        assert writes == []
+        assert answer_path.read_text(encoding="utf-8") == "the winner's answer"
         assert _seen(db) == ["reply-1.md"]
 
         caplog.clear()
@@ -885,4 +889,394 @@ def test_tick_collection_failure_warning_includes_the_error_details(
         and "reply parse exploded: weird outbox state" in message
         for message in warnings
     ), warnings
+    db.close()
+
+
+# --- review fixes for the orphan sweep (#854, second attempt) ------------------
+
+
+def _two_connections(tmp_path):
+    """The collector's connection and an independent second one (another
+    process in production) on the same WAL database."""
+    db_path = tmp_path / "shared.db"
+    writer = init_db(str(db_path))
+    other = sqlite3.connect(str(db_path))
+    return db_path, writer, other
+
+
+def test_sweep_on_another_connection_never_deletes_a_half_published_answer(
+    tmp_path, mailbox, state_dir, monkeypatch
+):
+    """Finding 1: the writer renamed the file but has not committed yet. A
+    sweep on a second connection must not read the row as queued and unlink
+    the file - it is deferred because the writer holds the write lock."""
+    import modules.mailbox.core as mailbox_core
+
+    db_path, writer, other = _two_connections(tmp_path)
+    try:
+        _queue_job(writer)
+        answer = "Published under the write lock."
+        (mailbox / "outbox" / "reply-1.md").write_text(_reply(JOB_ID, answer), encoding="utf-8")
+        answer_path = state_dir / "home_gpu" / f"{JOB_ID}.txt"
+        real_write = mailbox_core._atomic_write
+        observed: dict = {}
+
+        def write_then_sweep_elsewhere(path, content):
+            real_write(path, content)
+            # File renamed into place, claim not committed yet.
+            observed["committed_status"] = other.execute(
+                "SELECT status FROM home_gpu_jobs WHERE job_id = ?", (JOB_ID,)
+            ).fetchone()[0]
+            observed["swept"] = sweep_orphan_answers(other, state_dir)
+            observed["file_after_sweep"] = path.exists()
+
+        monkeypatch.setattr(mailbox_core, "_atomic_write", write_then_sweep_elsewhere)
+        assert collect_replies(mailbox, writer, state_dir) == 1
+
+        assert observed == {
+            "committed_status": "queued",  # what a naive sweep would have acted on
+            "swept": 0,
+            "file_after_sweep": True,
+        }
+        assert other.execute(
+            "SELECT status FROM home_gpu_jobs WHERE job_id = ?", (JOB_ID,)
+        ).fetchone()[0] == "answered"
+        assert answer_path.read_text(encoding="utf-8") == answer
+        # Once committed, a sweep from either connection keeps the file.
+        assert sweep_orphan_answers(other, state_dir) == 0
+        assert sweep_orphan_answers(writer, state_dir) == 0
+        assert answer_path.exists()
+        # The deferred sweep restored the connection's busy timeout.
+        assert other.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+    finally:
+        other.close()
+        writer.close()
+
+
+def test_publication_after_the_sweep_snapshot_waits_for_the_sweep(
+    tmp_path, mailbox, state_dir, monkeypatch
+):
+    """Finding 1, second interleaving: a writer that starts publishing after
+    the sweep read its reference snapshot cannot write its file until the
+    sweep has finished unlinking, so the sweep can never delete it."""
+    import modules.home_gpu.collect as collect_module
+
+    db_path, writer, other = _two_connections(tmp_path)
+    try:
+        _queue_job(writer)
+        (mailbox / "outbox" / "reply-1.md").write_text(_reply(JOB_ID), encoding="utf-8")
+        answer_path = state_dir / "home_gpu" / f"{JOB_ID}.txt"
+        stale = state_dir / "home_gpu" / "hg-20260101T000000Z-deadbeefcafe.txt"
+        stale.parent.mkdir(parents=True)
+        stale.write_text("hard-crash orphan", encoding="utf-8")
+        writer.execute("PRAGMA busy_timeout = 0")  # fail fast instead of waiting
+
+        real_referenced = collect_module._referenced_names
+        observed: dict = {}
+
+        def publish_during_the_sweep(rows, answers_dir):
+            referenced = real_referenced(rows, answers_dir)
+            # The sweep holds the write lock between its snapshot and its
+            # unlinks: the writer's claim cannot start, so no file appears.
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                collect_replies(mailbox, writer, state_dir)
+            observed["file_during_sweep"] = answer_path.exists()
+            return referenced
+
+        monkeypatch.setattr(collect_module, "_referenced_names", publish_during_the_sweep)
+        assert sweep_orphan_answers(other, state_dir) == 1
+        monkeypatch.setattr(collect_module, "_referenced_names", real_referenced)
+
+        assert observed == {"file_during_sweep": False}
+        assert not stale.exists()
+        assert _job_row(writer)[0] == "queued"
+        assert _seen(writer) == []
+        assert not writer.in_transaction  # the failed claim left nothing open
+
+        # The interrupted publication is simply retried on the next tick.
+        assert collect_replies(mailbox, writer, state_dir) == 1
+        assert _job_row(writer)[0] == "answered"
+        assert answer_path.exists()
+    finally:
+        other.close()
+        writer.close()
+
+
+def test_failed_publication_is_cleaned_up_under_the_lock(
+    tmp_path, mailbox, state_dir, monkeypatch
+):
+    """A failure after the file write removes the file before the rollback
+    releases the lock; a second connection sees no answered row and no file."""
+    import modules.home_gpu.collect as collect_module
+
+    db_path, writer, other = _two_connections(tmp_path)
+    try:
+        _queue_job(writer)
+        (mailbox / "outbox" / "reply-1.md").write_text(_reply(JOB_ID), encoding="utf-8")
+        answer_path = state_dir / "home_gpu" / f"{JOB_ID}.txt"
+        observed: dict = {}
+
+        def boom(*_args, **_kwargs):
+            observed["file_before_failure"] = answer_path.exists()
+            observed["other_sweep"] = sweep_orphan_answers(other, state_dir)
+            raise sqlite3.OperationalError("disk I/O error")
+
+        monkeypatch.setattr(collect_module, "_save_seen", boom)
+        with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
+            collect_replies(mailbox, writer, state_dir)
+
+        assert observed == {"file_before_failure": True, "other_sweep": 0}
+        assert not answer_path.exists()
+        assert not writer.in_transaction
+        assert other.execute(
+            "SELECT status, answer_path FROM home_gpu_jobs WHERE job_id = ?", (JOB_ID,)
+        ).fetchone() == ("queued", None)
+    finally:
+        other.close()
+        writer.close()
+
+
+def test_sweep_is_deferred_while_the_caller_transaction_is_open(tmp_path, mailbox, state_dir):
+    """Finding 2: an uncommitted delete or path change in the caller's
+    transaction must never justify a deletion that a rollback would undo."""
+    db_path = tmp_path / "tx.db"
+    db = init_db(str(db_path))
+    try:
+        _queue_job(db)
+        (mailbox / "outbox" / "reply-1.md").write_text(_reply(JOB_ID), encoding="utf-8")
+        assert collect_replies(mailbox, db, state_dir) == 1
+        answer_path = state_dir / "home_gpu" / f"{JOB_ID}.txt"
+        orphan = state_dir / "home_gpu" / "hg-20260101T000000Z-deadbeefcafe.txt"
+        orphan.write_text("orphan", encoding="utf-8")
+
+        # The caller temporarily deletes the answered row ...
+        db.execute("DELETE FROM home_gpu_jobs WHERE job_id = ?", (JOB_ID,))
+        assert db.in_transaction
+        assert sweep_orphan_answers(db, state_dir) == 0
+        assert collect_replies(mailbox, db, state_dir) == 0  # runs the sweep too
+        assert answer_path.exists()
+        assert orphan.exists()  # even real orphans wait for a committed view
+        assert db.in_transaction  # the sweep never touched the caller's work
+        db.rollback()
+        assert _job_row(db)[0] == "answered"
+        assert answer_path.exists()
+
+        # ... or changes the row's path / status inside the open transaction.
+        db.execute(
+            "UPDATE home_gpu_jobs SET status = 'queued', answer_path = NULL WHERE job_id = ?",
+            (JOB_ID,),
+        )
+        assert sweep_orphan_answers(db, state_dir) == 0
+        db.rollback()
+        assert answer_path.exists()
+
+        # With no transaction open the sweep runs and keeps the referenced file.
+        assert sweep_orphan_answers(db, state_dir) == 1
+        assert answer_path.exists()
+        assert not orphan.exists()
+    finally:
+        db.close()
+
+
+def test_new_answer_paths_are_stored_absolute(tmp_path, mailbox, monkeypatch):
+    """Finding 3: a relative state_dir still yields a cwd-independent path."""
+    db = init_db(str(tmp_path / "agent.db"))
+    try:
+        monkeypatch.chdir(tmp_path)
+        _queue_job(db)
+        (mailbox / "outbox" / "reply-1.md").write_text(_reply(JOB_ID), encoding="utf-8")
+        assert collect_replies(mailbox, db, Path("state")) == 1
+        stored = Path(_job_row(db)[7])
+        assert stored.is_absolute()
+        assert stored == tmp_path / "state" / "home_gpu" / f"{JOB_ID}.txt"
+
+        # A sweep from another working directory, given the same state dir
+        # by absolute path, keeps the answer.
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        monkeypatch.chdir(elsewhere)
+        assert sweep_orphan_answers(db, tmp_path / "state") == 0
+        assert stored.exists()
+    finally:
+        db.close()
+
+
+def test_legacy_relative_reference_survives_a_sweep_from_another_cwd(
+    tmp_path, db, state_dir, monkeypatch
+):
+    """Finding 3: a relative answer_path stored before the fix is matched by
+    its job id and canonical file name, never resolved against the cwd."""
+    second = "hg-20260102T000000Z-abcdefabcdef"
+    _queue_job(db)
+    _queue_job(db, second)
+    answers = state_dir / "home_gpu"
+    answers.mkdir()
+    for job_id, stored in (
+        (JOB_ID, f"state/home_gpu/{JOB_ID}.txt"),  # relative to the old cwd
+        (second, f"{second}.txt"),  # bare relative name
+    ):
+        (answers / f"{job_id}.txt").write_text("legacy answer", encoding="utf-8")
+        db.execute(
+            "UPDATE home_gpu_jobs SET status = 'answered', answer_path = ? WHERE job_id = ?",
+            (stored, job_id),
+        )
+    db.commit()
+    orphan = answers / "hg-20260101T000000Z-deadbeefcafe.txt"
+    orphan.write_text("orphan", encoding="utf-8")
+
+    # A cwd where the relative paths resolve to nothing at all.
+    unrelated = tmp_path / "unrelated"
+    unrelated.mkdir()
+    monkeypatch.chdir(unrelated)
+    assert sweep_orphan_answers(db, state_dir) == 1
+    assert (answers / f"{JOB_ID}.txt").exists()
+    assert (answers / f"{second}.txt").exists()
+    assert not orphan.exists()
+
+
+def test_interrupted_write_tmp_file_is_swept_and_the_reply_retried(
+    mailbox, db, state_dir, monkeypatch
+):
+    """Interrupted mid-write (KeyboardInterrupt after the temp file landed,
+    before its rename): row stays queued, the temp file is swept on the next
+    collection and the reply is collected normally."""
+    import modules.mailbox.core as mailbox_core
+
+    _queue_job(db)
+    answer = "Answer after the interruption."
+    (mailbox / "outbox" / "reply-1.md").write_text(_reply(JOB_ID, answer), encoding="utf-8")
+    answer_path = state_dir / "home_gpu" / f"{JOB_ID}.txt"
+
+    def interrupted(path, content):
+        path.with_name(f"{path.name}.tmp-abc123").write_text(content[:5], encoding="utf-8")
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mailbox_core, "_atomic_write", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            collect_replies(mailbox, db, state_dir)
+    assert _job_row(db)[0] == "queued"
+    assert not db.in_transaction
+    assert not answer_path.exists()
+    assert list(answer_path.parent.glob("*.tmp-*"))
+
+    assert collect_replies(mailbox, db, state_dir) == 1
+    assert answer_path.read_text(encoding="utf-8") == answer
+    assert sorted(p.name for p in answer_path.parent.iterdir()) == [f"{JOB_ID}.txt"]
+
+
+class _FailingReleaseConnection(sqlite3.Connection):
+    """A connection whose next claim commit (``RELEASE home_gpu_*``) fails."""
+
+    mode: str | None = None
+
+    def execute(self, sql, *args):  # type: ignore[override]
+        if self.mode and sql.startswith("RELEASE home_gpu_") and self.in_transaction:
+            mode, self.mode = self.mode, None
+            if mode == "auto_rollback":
+                # SQLite already ended the transaction on its own.
+                super().execute("ROLLBACK")
+            raise sqlite3.OperationalError("simulated commit failure")
+        return super().execute(sql, *args)
+
+
+@pytest.mark.parametrize("mode", ["still_open", "auto_rollback"])
+def test_failed_commit_never_leaves_an_answered_row_without_its_file(
+    tmp_path, mailbox, state_dir, mode
+):
+    """The commit itself fails. While the transaction is still open, the file
+    is removed under the lock before the rollback; when SQLite already ended
+    the transaction the outcome is unknown, so the file is kept and the next
+    collection's lock-protected sweep decides against committed state."""
+    db_path = tmp_path / "commit.db"
+    init_db(str(db_path)).close()
+    db = sqlite3.connect(str(db_path), factory=_FailingReleaseConnection)
+    try:
+        _queue_job(db)
+        (mailbox / "outbox" / "reply-1.md").write_text(_reply(JOB_ID), encoding="utf-8")
+        answer_path = state_dir / "home_gpu" / f"{JOB_ID}.txt"
+        db.mode = mode
+        with pytest.raises(sqlite3.OperationalError, match="simulated commit failure"):
+            collect_replies(mailbox, db, state_dir)
+        assert not db.in_transaction
+        assert _job_row(db)[0] == "queued"
+        assert answer_path.exists() is (mode == "auto_rollback")
+
+        # Next tick: the sweep clears any orphan, the reply is collected once.
+        (mailbox / "outbox" / "reply-1.md").unlink()
+        assert collect_replies(mailbox, db, state_dir) == 0
+        assert not answer_path.exists()
+        (mailbox / "outbox" / "reply-1.md").write_text(_reply(JOB_ID), encoding="utf-8")
+        assert collect_replies(mailbox, db, state_dir) == 1
+        assert collect_replies(mailbox, db, state_dir) == 0  # rerun is idempotent
+        assert _job_row(db)[0] == "answered"
+        assert answer_path.exists()
+    finally:
+        db.close()
+
+
+def test_sweep_twice_is_idempotent_and_restores_busy_timeout(db, state_dir):
+    _queue_job(db)
+    answers = state_dir / "home_gpu"
+    answers.mkdir()
+    (answers / "hg-20260101T000000Z-deadbeefcafe.txt").write_text("x", encoding="utf-8")
+    db.execute("PRAGMA busy_timeout = 1234")
+    assert sweep_orphan_answers(db, state_dir) == 1
+    assert sweep_orphan_answers(db, state_dir) == 0
+    assert db.execute("PRAGMA busy_timeout").fetchone()[0] == 1234
+    assert not db.in_transaction
+
+
+def test_tick_collection_failure_warning_redacts_and_bounds_the_error(
+    tmp_path, monkeypatch, caplog
+):
+    """Finding 4: configured filesystem paths and credentials never reach the
+    log; the message stays bounded and single-line but keeps its diagnosis."""
+    monkeypatch.setenv("NEXUS_HOME_GPU", "1")
+    code_repo, mailbox_repo, db_path = _tick_setup(tmp_path)
+    db = init_db(str(db_path))
+    _patch_tick(monkeypatch, _FakeProcessor(db))
+
+    import modules.home_gpu.collect as collect_module
+    import modules.home_gpu.fallback as fallback_module
+
+    secret_dir = "/srv/private-mailbox/state/home_gpu"
+
+    def collect_boom(*args, **kwargs):
+        raise PermissionError(13, "Permission denied", secret_dir)
+
+    def expire_boom(*args, **kwargs):
+        raise RuntimeError("expiry\nfailed token=supersecretvalue123 " + "y" * 2000)
+
+    monkeypatch.setattr(collect_module, "collect_replies", collect_boom)
+    monkeypatch.setattr(fallback_module, "expire_jobs", expire_boom)
+    caplog.set_level(logging.WARNING)
+
+    cfg = MailboxConfig.from_paths(code_repo, mailbox_repo)
+    result = run_mailbox_poll_once(
+        db_path=str(db_path),
+        mailbox_config=cfg,
+        lock_path=tmp_path / "mailbox.lock",
+        dry_run=False,
+    )
+    assert result.status == "processed"
+    warnings = [
+        rec.getMessage()
+        for rec in caplog.records
+        if rec.name == "modules.mailbox.poll_runner" and rec.levelno == logging.WARNING
+    ]
+    collect_msg = next(m for m in warnings if "Home-GPU reply collection failed" in m)
+    assert "PermissionError" in collect_msg
+    assert "Permission denied" in collect_msg
+    assert "[PATH]" in collect_msg
+    assert "private-mailbox" not in collect_msg
+
+    expiry_msg = next(m for m in warnings if "Home-GPU job expiry failed" in m)
+    assert "RuntimeError" in expiry_msg
+    assert "expiry failed" in expiry_msg  # newline collapsed, diagnosis kept
+    assert "supersecretvalue123" not in expiry_msg
+    assert "\n" not in expiry_msg
+    detail = expiry_msg.split("error=", 1)[1]
+    assert len(detail) <= poll_runner_module._MAX_ERROR_DETAIL_CHARS
+    assert detail.endswith("...")
     db.close()

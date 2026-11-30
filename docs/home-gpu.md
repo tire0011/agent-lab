@@ -124,23 +124,35 @@ seconds: <float>
 
 **Collection** - `collect_replies` runs in the mailbox poll when
 `NEXUS_HOME_GPU=1`. It matches each outbox reply's `reply_to` to a `queued`
-`home_gpu_jobs` row, writes the answer atomically (temp file plus rename) to
-`<state_dir>/home_gpu/<job_id>.txt` *before* flipping the row to `answered`
-with the answer hash, path and the reply's numbers in one transaction.
+`home_gpu_jobs` row and, in one transaction, claims the row (`answered` with
+the answer hash, the reply's numbers and the *absolute* answer path), writes
+the answer atomically (temp file plus rename) to
+`<state_dir>/home_gpu/<job_id>.txt` and marks the reply seen. The claiming
+UPDATE runs before the file write, so an answer file is only ever published
+while its connection holds the database write lock.
 
-**Interrupted, crashed, half-done or repeated runs** - the write order makes
-each of these safe: a crash between the answer-file write and the row update
-leaves an orphan file that the next run safely *replaces* (the atomic
-tmp-plus-rename write); a row update that fails after the file landed has the
-orphan removed again before the error propagates, and the file is not marked
-seen, so the next tick retries it from scratch; a repeated reply for an
-already answered row never overwrites the winner. Running collection twice
-over the same outbox is idempotent. Every collection also runs
-`sweep_orphan_answers`, which removes any `<state_dir>/home_gpu/*.txt` file
-that no `answered` row points to - covering a hard-crash orphan whose job
-never gets another reply and a file left behind when a caller's transaction
-that contained the collection was rolled back; files referenced by answered
-rows are always preserved.
+**Interrupted, crashed, half-done or repeated runs** - a failure after the file
+write removes the file again *before* the rollback (still under the lock), and
+the reply is not marked seen, so the next tick retries it from scratch; if the
+commit itself failed and SQLite already ended the transaction, the file is kept
+for the sweep to decide. A repeated reply for an already answered row never
+overwrites the winner, and running collection twice over the same outbox is
+idempotent. Every collection first runs `sweep_orphan_answers`, which removes
+`<state_dir>/home_gpu/*.txt` files (and `*.txt.tmp-*` leftovers of an
+interrupted write) that no committed answer references - a hard-crash orphan
+whose job never gets another reply, or a file left behind when a caller rolled
+back a transaction that contained the collection. The sweep holds the write
+lock (`BEGIN IMMEDIATE`) across its reference read and its unlinks, so it never
+deletes an answer another connection is about to commit; it is deferred (and
+retried by a later collection) while another connection holds the lock or
+while the caller's own connection has a transaction open. A file is referenced
+by the canonical `<job_id>.txt` name of its answered row, so a legacy relative
+`answer_path` is never resolved against the current working directory.
+
+**Collection failures in the tick** - a failed collection or expiry is logged
+as a warning with the exception type and a redacted, single-line message
+bounded to 300 characters (paths and credentials masked); the tick goes on and
+the next poll retries.
 
 **Rejection behavior** - ignored (each file logged once, then kept in the
 seen set under the `service_settings` key `home_gpu.collect.seen_reply_files`,

@@ -48,6 +48,31 @@ def _safe_result_summary(results: list[dict[str, Any]], limit: int = 20) -> str:
     return ",".join(items) or "none"
 
 
+#: Upper bound for the exception detail in a per-poll warning (#854).
+_MAX_ERROR_DETAIL_CHARS = 300
+#: Raw text considered before redaction; far above the bound, so a secret cut
+#: at this boundary can never survive into the bounded output.
+_MAX_ERROR_SCAN_CHARS = 4000
+
+
+def _safe_error_detail(exc: BaseException, mailbox_module: Any) -> str:
+    """Bounded, redacted, single-line exception text for a poll warning.
+
+    Follows the mailbox logging pattern (``mailbox_module.redact`` then a
+    length bound) and additionally masks every absolute filesystem path and
+    credential shape (``modules.redaction.redact``): a filesystem error names
+    paths from the configuration, which a log line must not disclose. Redaction
+    runs before truncation, so a secret is never half-cut into the output.
+    """
+    from modules.redaction import redact as redact_paths_and_secrets
+
+    text = " ".join(str(exc)[:_MAX_ERROR_SCAN_CHARS].split())
+    text = redact_paths_and_secrets(mailbox_module.redact(text))
+    if len(text) > _MAX_ERROR_DETAIL_CHARS:
+        text = text[: _MAX_ERROR_DETAIL_CHARS - 3] + "..."
+    return text or "-"
+
+
 def _is_terminal_validation_error(error: str | None) -> bool:
     if not error:
         return False
@@ -484,9 +509,10 @@ def run_mailbox_poll_once(
                         expire_jobs(processor.conn)
                     except Exception as exc:  # noqa: BLE001 - retry at the next poll
                         logger.warning(
-                            "Home-GPU job expiry failed run=%s type=%s",
+                            "Home-GPU job expiry failed run=%s type=%s error=%s",
                             run_name,
                             type(exc).__name__,
+                            _safe_error_detail(exc, mailbox_module),
                         )
                     try:
                         collect_replies(
@@ -499,7 +525,7 @@ def run_mailbox_poll_once(
                             "Home-GPU reply collection failed run=%s type=%s error=%s",
                             run_name,
                             type(exc).__name__,
-                            exc,
+                            _safe_error_detail(exc, mailbox_module),
                         )
         else:
             # A dry run touches neither git nor the inbox, so there is nothing to
