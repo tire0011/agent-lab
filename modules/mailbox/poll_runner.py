@@ -496,9 +496,10 @@ def run_mailbox_poll_once(
                         )
                     except Exception as exc:  # noqa: BLE001 - retry at the next poll
                         logger.warning(
-                            "Home-GPU reply collection failed run=%s type=%s",
+                            "Home-GPU reply collection failed run=%s type=%s error=%s",
                             run_name,
                             type(exc).__name__,
+                            exc,
                         )
         else:
             # A dry run touches neither git nor the inbox, so there is nothing to

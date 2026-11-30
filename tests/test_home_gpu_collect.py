@@ -25,6 +25,7 @@ from modules.home_gpu.collect import (
     _ensure_schema,
     _reconcile_orphan,
     collect_replies,
+    sweep_orphan_answers,
 )
 from modules.mailbox.config import MailboxConfig
 from modules.mailbox.poll_runner import run_mailbox_poll_once
@@ -506,6 +507,126 @@ def test_ensure_schema_never_commits_a_pending_transaction(tmp_path):
         db.close()
 
 
+# --- orphan sweep and caller-transaction rollback cleanup (#854) --------------
+
+
+def test_hard_crash_orphan_without_another_reply_is_swept(mailbox, db, state_dir):
+    _queue_job(db)
+    # Crash between the file rename and the commit: the file is on disk, the
+    # row is still queued, and no reply ever arrives for this job again.
+    orphan = state_dir / "home_gpu" / f"{JOB_ID}.txt"
+    orphan.parent.mkdir(parents=True)
+    orphan.write_text("bytes from the killed process", encoding="utf-8")
+
+    assert collect_replies(mailbox, db, state_dir) == 0
+    assert not orphan.exists()
+    assert _job_row(db)[0] == "queued"
+
+
+def test_sweep_keeps_answered_files_and_removes_unreferenced_ones(mailbox, db, state_dir):
+    _queue_job(db)
+    (mailbox / "outbox" / "reply-1.md").write_text(_reply(JOB_ID), encoding="utf-8")
+    assert collect_replies(mailbox, db, state_dir) == 1
+    kept = state_dir / "home_gpu" / f"{JOB_ID}.txt"
+    assert kept.exists()
+
+    orphan = state_dir / "home_gpu" / "hg-20260101T000000Z-deadbeefcafe.txt"
+    orphan.write_text("orphan from a hard crash", encoding="utf-8")
+    # Not an answer file: outside the *.txt glob, left alone.
+    (state_dir / "home_gpu" / "notes.md").write_text("not an answer", encoding="utf-8")
+
+    assert sweep_orphan_answers(db, state_dir) == 1
+    assert kept.exists()
+    assert not orphan.exists()
+    assert (state_dir / "home_gpu" / "notes.md").exists()
+
+    # collect_replies runs the sweep itself: a new orphan disappears on the
+    # next collection even though the outbox has nothing new (reply-1.md is
+    # already in the seen set).
+    orphan.write_text("orphan again", encoding="utf-8")
+    assert collect_replies(mailbox, db, state_dir) == 0
+    assert not orphan.exists()
+    assert kept.exists()
+
+
+def test_sweep_is_safe_with_missing_directory_or_missing_table(tmp_path, db, state_dir):
+    # No home_gpu directory at all: nothing to sweep, no error.
+    assert sweep_orphan_answers(db, tmp_path / "no-such-dir") == 0
+
+    # A fresh run-store database has no home_gpu_jobs table yet; the sweep
+    # must not fail and must not delete anything it cannot prove is orphaned.
+    answers = state_dir / "home_gpu"
+    answers.mkdir()
+    orphan = answers / "orphan.txt"
+    orphan.write_text("x", encoding="utf-8")
+    assert sweep_orphan_answers(db, state_dir) == 0
+    assert orphan.exists()
+
+
+def test_caller_rollback_orphan_is_swept_on_the_next_collection(tmp_path, mailbox, state_dir):
+    db_path = tmp_path / "tx.db"
+    db = init_db(str(db_path))
+    try:
+        _queue_job(db)
+        answer = "Answered inside the caller's transaction."
+        (mailbox / "outbox" / "reply-1.md").write_text(_reply(JOB_ID, answer), encoding="utf-8")
+        answer_path = state_dir / "home_gpu" / f"{JOB_ID}.txt"
+
+        db.execute(
+            "INSERT INTO service_settings (key, value, updated_at) VALUES "
+            "('caller.marker', 'x', '2026-01-01T00:00:00Z')"
+        )
+        assert db.in_transaction
+        assert collect_replies(mailbox, db, state_dir) == 1
+        assert _job_row(db)[0] == "answered"
+        assert answer_path.read_text(encoding="utf-8") == answer
+
+        # The caller rolls back: the row and the seen entry revert, but the
+        # answer file stayed on disk as an orphan.
+        db.rollback()
+        assert _job_row(db)[0] == "queued"
+        assert _seen(db) == []
+        assert answer_path.exists()
+
+        # The job never gets another reply (the outbox file is gone): the next
+        # collection sweeps the orphan instead of leaving it behind forever.
+        (mailbox / "outbox" / "reply-1.md").unlink()
+        assert collect_replies(mailbox, db, state_dir) == 0
+        assert not answer_path.exists()
+        assert _job_row(db)[0] == "queued"
+    finally:
+        db.close()
+
+
+def test_caller_rollback_then_retry_recollects_the_same_reply(tmp_path, mailbox, state_dir):
+    db_path = tmp_path / "tx.db"
+    db = init_db(str(db_path))
+    try:
+        _queue_job(db)
+        answer = "Recollected after the caller rolled back."
+        (mailbox / "outbox" / "reply-1.md").write_text(_reply(JOB_ID, answer), encoding="utf-8")
+        answer_path = state_dir / "home_gpu" / f"{JOB_ID}.txt"
+
+        db.execute(
+            "INSERT INTO service_settings (key, value, updated_at) VALUES "
+            "('caller.marker', 'x', '2026-01-01T00:00:00Z')"
+        )
+        assert collect_replies(mailbox, db, state_dir) == 1
+        db.rollback()
+        assert _job_row(db)[0] == "queued"
+        assert answer_path.exists()  # orphan until the next collection
+
+        # The seen entry was rolled back too, so the retry sees the reply file
+        # again: the sweep clears the orphan and the atomic write replaces it,
+        # and this time the row is answered for real.
+        assert collect_replies(mailbox, db, state_dir) == 1
+        assert _job_row(db)[0] == "answered"
+        assert answer_path.read_text(encoding="utf-8") == answer
+        assert _seen(db) == ["reply-1.md"]
+    finally:
+        db.close()
+
+
 # --- mailbox tick integration -------------------------------------------------
 
 
@@ -723,4 +844,45 @@ def test_tick_with_flag_on_collects_a_reply_inside_its_deadline(tmp_path, monkey
     )
     assert result.status == "processed"
     assert _job_row(db)[0] == "answered"
+    db.close()
+
+
+def test_tick_collection_failure_warning_includes_the_error_details(
+    tmp_path, monkeypatch, caplog
+):
+    """A failing collection must log the exception's message, not only its
+    type, so the repeating per-poll warning is diagnosable (#854)."""
+    monkeypatch.setenv("NEXUS_HOME_GPU", "1")
+    code_repo, mailbox_repo, db_path = _tick_setup(tmp_path)
+    db = init_db(str(db_path))
+    _patch_tick(monkeypatch, _FakeProcessor(db))
+
+    import modules.home_gpu.collect as collect_module
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("reply parse exploded: weird outbox state")
+
+    monkeypatch.setattr(collect_module, "collect_replies", boom)
+    caplog.set_level(logging.WARNING)
+
+    cfg = MailboxConfig.from_paths(code_repo, mailbox_repo)
+    result = run_mailbox_poll_once(
+        db_path=str(db_path),
+        mailbox_config=cfg,
+        lock_path=tmp_path / "mailbox.lock",
+        dry_run=False,
+    )
+    # The failure is logged with its details and does not fail the poll.
+    assert result.status == "processed"
+    warnings = [
+        rec.getMessage()
+        for rec in caplog.records
+        if rec.name == "modules.mailbox.poll_runner" and rec.levelno == logging.WARNING
+    ]
+    assert any(
+        "Home-GPU reply collection failed" in message
+        and "RuntimeError" in message
+        and "reply parse exploded: weird outbox state" in message
+        for message in warnings
+    ), warnings
     db.close()

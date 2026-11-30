@@ -135,7 +135,12 @@ tmp-plus-rename write); a row update that fails after the file landed has the
 orphan removed again before the error propagates, and the file is not marked
 seen, so the next tick retries it from scratch; a repeated reply for an
 already answered row never overwrites the winner. Running collection twice
-over the same outbox is idempotent.
+over the same outbox is idempotent. Every collection also runs
+`sweep_orphan_answers`, which removes any `<state_dir>/home_gpu/*.txt` file
+that no `answered` row points to - covering a hard-crash orphan whose job
+never gets another reply and a file left behind when a caller's transaction
+that contained the collection was rolled back; files referenced by answered
+rows are always preserved.
 
 **Rejection behavior** - ignored (each file logged once, then kept in the
 seen set under the `service_settings` key `home_gpu.collect.seen_reply_files`,

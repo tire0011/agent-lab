@@ -35,6 +35,15 @@ deleted. All database work runs inside savepoints (``_tx``), and schema
 initialization never commits, so a caller's open transaction on the shared
 connection is preserved end to end.
 
+A periodic sweep (:func:`sweep_orphan_answers`, run at the start of every
+:func:`collect_replies`) removes any ``<state_dir>/home_gpu/*.txt`` file that
+no ``answered`` row points to. The sweep reads through the same connection, so
+it is transaction-aware: a file referenced by a row answered inside a still
+open caller transaction is preserved, while a file whose row update was rolled
+back together with the caller's transaction - or never committed at all after
+a hard crash between the file rename and the commit - is removed on the next
+collection, even when that job never gets another reply.
+
 Everything here is off unless the tick calls it, and the tick only calls it
 when ``NEXUS_HOME_GPU=1`` (``modules.home_gpu.jobs.home_gpu_enabled``).
 """
@@ -230,7 +239,9 @@ def _reconcile_orphan(
     wrote. A concurrent winner's answer (row answered with this path, or a
     file with different content) is never deleted. A retry after a plain
     crash needs no cleanup here: the atomic tmp-plus-rename write safely
-    replaces the orphan on the next attempt.
+    replaces the orphan on the next attempt. A hard-crash orphan whose job
+    never gets another reply is covered by the periodic
+    :func:`sweep_orphan_answers`, which runs on every collection.
     """
     try:
         row = db.execute(
@@ -254,6 +265,52 @@ def _reconcile_orphan(
         logger.warning(
             "Could not remove orphaned answer file=%s job_id=%s", answer_path, job_id
         )
+
+
+def sweep_orphan_answers(db: sqlite3.Connection, state_dir: Path | str) -> int:
+    """Remove answer files that no ``answered`` ``home_gpu_jobs`` row references.
+
+    Every ``<state_dir>/home_gpu/*.txt`` file whose path is not the
+    ``answer_path`` of an ``answered`` row is an orphan: either the row update
+    was rolled back with a caller's transaction after the file landed, or the
+    process died between the file rename and the commit (a hard crash), or the
+    row was expired/never answered. Such a file is unlinked; files referenced
+    by a currently valid answered row are always preserved. Returns the number
+    of files removed.
+
+    The referenced set is read through *db* itself, so the sweep is
+    transaction-aware: with a caller's transaction open, rows answered inside
+    it are visible and their files are kept, while rows that the caller later
+    rolls back lose their file on the next sweep. Paths are compared resolved,
+    so a differently spelled (relative vs absolute) ``state_dir`` still
+    matches. A missing directory, a missing ``home_gpu_jobs`` table or an
+    unreadable file entry is not an error - the sweep just has nothing (or
+    nothing more) to do.
+    """
+    answers_dir = Path(state_dir) / "home_gpu"
+    if not answers_dir.is_dir():
+        return 0
+    try:
+        rows = db.execute(
+            "SELECT answer_path FROM home_gpu_jobs "
+            "WHERE status = 'answered' AND answer_path IS NOT NULL"
+        ).fetchall()
+    except sqlite3.Error:
+        return 0
+    referenced = {str(Path(str(row[0])).resolve()) for row in rows if row[0]}
+    removed = 0
+    for path in sorted(answers_dir.glob("*.txt")):
+        if path.is_symlink() or not path.is_file():
+            continue
+        if str(path.resolve()) in referenced:
+            continue
+        try:
+            path.unlink()
+            removed += 1
+            logger.info("Swept orphaned answer file=%s", path)
+        except OSError:
+            logger.warning("Could not sweep orphaned answer file=%s", path)
+    return removed
 
 
 def _parse_iso(value: Any) -> datetime | None:
@@ -304,8 +361,15 @@ def collect_replies(
     open on the shared connection is preserved. If the row update fails after
     the answer file was written, the orphaned file is removed again before the
     error propagates; the next run retries the file from scratch.
+
+    Every call first runs the periodic :func:`sweep_orphan_answers`, which
+    removes answer files no answered row references - including one left
+    behind when a caller's transaction that contained a successful
+    collection was later rolled back, and hard-crash orphans of jobs that
+    never get another reply.
     """
     _ensure_schema(db)
+    sweep_orphan_answers(db, state_dir)
     outbox = Path(mailbox_dir) / "outbox"
     if not outbox.is_dir():
         return 0
@@ -515,4 +579,5 @@ __all__ = [
     "SEEN_FILES_SETTING",
     "collect_replies",
     "list_jobs",
+    "sweep_orphan_answers",
 ]
