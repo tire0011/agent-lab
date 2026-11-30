@@ -1,0 +1,337 @@
+{
+  "source": "localization_replay_850.db from experiment 5df5ea8cbdbe4bba9fea07cc4daace2a",
+  "rows": [
+    {
+      "id": 20,
+      "created_at": "2026-11-30T06:59:51.272865+00:00",
+      "commit_sha": "2fbabd0a73fa206028967972790719081b6ff0cf",
+      "issue_number": 813,
+      "predicted": [],
+      "actual": [
+        "modules/home_gpu/__init__.py",
+        "modules/home_gpu/collect.py",
+        "modules/mailbox/poll_runner.py"
+      ],
+      "recall_at_5": 0.0,
+      "precision_at_5": 0.0,
+      "seconds": 66.67190958093852
+    },
+    {
+      "id": 19,
+      "created_at": "2026-11-30T06:58:44.298945+00:00",
+      "commit_sha": "865c5f007306f508a9b2a815c0a603ff95357c66",
+      "issue_number": 761,
+      "predicted": [],
+      "actual": [
+        "chat.py",
+        "models.py",
+        "modules/home_gpu/__init__.py",
+        "modules/home_gpu/collect.py",
+        "modules/home_gpu/fallback.py",
+        "modules/home_gpu/jobs.py",
+        "modules/local_llm_jobs.py",
+        "modules/local_model_rates.py",
+        "modules/local_shadow_replay.py",
+        "modules/mailbox/poll_runner.py"
+      ],
+      "recall_at_5": 0.0,
+      "precision_at_5": 0.0,
+      "seconds": 79.63492018100806
+    },
+    {
+      "id": 18,
+      "created_at": "2026-11-30T06:57:24.355857+00:00",
+      "commit_sha": "822bf5ec49c4d7d586c891d60e337334ee5e97fd",
+      "issue_number": 814,
+      "predicted": [],
+      "actual": [
+        "api.py",
+        "api_routers/home_gpu.py",
+        "models.py",
+        "modules/home_gpu/__init__.py",
+        "modules/home_gpu/collect.py",
+        "modules/nexus_mcp_tools.py",
+        "nexus_mcp.py"
+      ],
+      "recall_at_5": 0.0,
+      "precision_at_5": 0.0,
+      "seconds": 51.79101197887212
+    },
+    {
+      "id": 17,
+      "created_at": "2026-11-30T06:56:32.199575+00:00",
+      "commit_sha": "76f967a738c76534c34d4d6dffa2cd1061bd0fc7",
+      "issue_number": null,
+      "predicted": [],
+      "actual": [
+        "modules/claude_worker.py",
+        "modules/outlook.py",
+        "modules/verification_env.py",
+        "nexus_tick.py"
+      ],
+      "recall_at_5": 0.0,
+      "precision_at_5": 0.0,
+      "seconds": 51.543504510074854
+    },
+    {
+      "id": 16,
+      "created_at": "2026-11-30T06:55:40.638911+00:00",
+      "commit_sha": "7b16282ae6d44601f1a896faced87d5deb59f6d3",
+      "issue_number": null,
+      "predicted": [],
+      "actual": [
+        "modules/outlook.py"
+      ],
+      "recall_at_5": 0.0,
+      "precision_at_5": 0.0,
+      "seconds": 42.12919690296985
+    },
+    {
+      "id": 15,
+      "created_at": "2026-11-30T06:54:58.493753+00:00",
+      "commit_sha": "447af130fb7ad6b61f9835398474c63ce919eafc",
+      "issue_number": null,
+      "predicted": [],
+      "actual": [
+        "modules/outlook.py",
+        "nexus_tick.py"
+      ],
+      "recall_at_5": 0.0,
+      "precision_at_5": 0.0,
+      "seconds": 40.92254377901554
+    },
+    {
+      "id": 14,
+      "created_at": "2026-11-30T06:54:17.555609+00:00",
+      "commit_sha": "862d190553aff3afb48cc12dbf9f734e013e3aac",
+      "issue_number": 865,
+      "predicted": [],
+      "actual": [
+        "OPERATIONS.md",
+        "modules/operations_registry.py",
+        "scripts/nexus-llama-model.sh",
+        "scripts/nexus-llama-start.sh"
+      ],
+      "recall_at_5": 0.0,
+      "precision_at_5": 0.0,
+      "seconds": 62.76020550401881
+    },
+    {
+      "id": 13,
+      "created_at": "2026-11-30T06:53:14.483528+00:00",
+      "commit_sha": "4c88721b6316db48436d178e6de5759913dd0d30",
+      "issue_number": 859,
+      "predicted": [],
+      "actual": [
+        "README.md",
+        "docs/home-gpu.md"
+      ],
+      "recall_at_5": 0.0,
+      "precision_at_5": 0.0,
+      "seconds": 72.85176331992261
+    },
+    {
+      "id": 12,
+      "created_at": "2026-11-30T06:52:01.293815+00:00",
+      "commit_sha": "2e2c31cd7a17a2958c6d4ac95d97902bae83d9aa",
+      "issue_number": 851,
+      "predicted": [],
+      "actual": [
+        "modules/gate_self_repair.py"
+      ],
+      "recall_at_5": 0.0,
+      "precision_at_5": 0.0,
+      "seconds": 36.93123324285261
+    },
+    {
+      "id": 11,
+      "created_at": "2026-11-30T06:51:24.041429+00:00",
+      "commit_sha": "8923294a584f03202ee331a16258ad5a7b43c221",
+      "issue_number": 871,
+      "predicted": [],
+      "actual": [
+        "modules/failure_triage.py"
+      ],
+      "recall_at_5": 0.0,
+      "precision_at_5": 0.0,
+      "seconds": 62.034753578016534
+    },
+    {
+      "id": 10,
+      "created_at": "2026-11-30T06:50:21.614803+00:00",
+      "commit_sha": "1850145cff83d8f13bf35a8536d6e59d038e863c",
+      "issue_number": 872,
+      "predicted": [],
+      "actual": [
+        "modules/failure_triage.py"
+      ],
+      "recall_at_5": 0.0,
+      "precision_at_5": 0.0,
+      "seconds": 67.4536648648791
+    },
+    {
+      "id": 9,
+      "created_at": "2026-11-30T06:49:13.781199+00:00",
+      "commit_sha": "c321d1200c006dc02a3bce3608332ec37a0e357b",
+      "issue_number": 873,
+      "predicted": [],
+      "actual": [
+        "modules/experiment_service/service_parts/verification.py",
+        "modules/failure_triage.py",
+        "modules/nexus_mcp_tools.py",
+        "modules/operations_registry.py",
+        "modules/run_store/__init__.py",
+        "modules/run_store/records.py",
+        "modules/run_store/schema.py",
+        "nexus_mcp.py"
+      ],
+      "recall_at_5": 0.0,
+      "precision_at_5": 0.0,
+      "seconds": 69.17102996283211
+    },
+    {
+      "id": 8,
+      "created_at": "2026-11-30T06:48:04.279843+00:00",
+      "commit_sha": "821719073fef5db51632d10d833f13f81243d16f",
+      "issue_number": 878,
+      "predicted": [],
+      "actual": [
+        "modules/failure_triage.py",
+        "modules/run_store/__init__.py",
+        "modules/run_store/records.py"
+      ],
+      "recall_at_5": 0.0,
+      "precision_at_5": 0.0,
+      "seconds": 36.98014698899351
+    },
+    {
+      "id": 7,
+      "created_at": "2026-11-30T06:47:26.976646+00:00",
+      "commit_sha": "c39ea5474912ca8a673ac91b4499893cb70a8e4f",
+      "issue_number": 852,
+      "predicted": [],
+      "actual": [
+        "chat.py",
+        "models.py",
+        "modules/experiment_service/service_parts/verification.py",
+        "modules/gate_self_repair.py"
+      ],
+      "recall_at_5": 0.0,
+      "precision_at_5": 0.0,
+      "seconds": 34.37177670118399
+    },
+    {
+      "id": 6,
+      "created_at": "2026-11-30T06:46:52.238616+00:00",
+      "commit_sha": "ed4f2f7ad81876ce4d0ed68306b992e699d2f51b",
+      "issue_number": 731,
+      "predicted": [],
+      "actual": [
+        "models.py",
+        "modules/experiment_adoption_parts/gate_repair.py",
+        "modules/experiment_adoption_parts/lifecycle.py",
+        "modules/experiment_adoption_parts/pipeline.py",
+        "modules/experiment_adoption_service.py",
+        "modules/gate_repair_issue.py",
+        "modules/gate_self_repair.py",
+        "modules/github_work_tracking.py"
+      ],
+      "recall_at_5": 0.0,
+      "precision_at_5": 0.0,
+      "seconds": 71.1501211989671
+    },
+    {
+      "id": 5,
+      "created_at": "2026-11-30T06:45:40.776517+00:00",
+      "commit_sha": "c04ee5520235e7f61b7666b68ff562258cfded45",
+      "issue_number": 882,
+      "predicted": [],
+      "actual": [
+        "api.py",
+        "modules/experiment_adoption_parts/gate_repair.py",
+        "modules/gate_self_repair.py"
+      ],
+      "recall_at_5": 0.0,
+      "precision_at_5": 0.0,
+      "seconds": 47.95134441787377
+    },
+    {
+      "id": 4,
+      "created_at": "2026-11-30T06:44:52.495812+00:00",
+      "commit_sha": "676e189b8e3258514dec12380972734b8a45af99",
+      "issue_number": 885,
+      "predicted": [],
+      "actual": [
+        "OPERATIONS.md",
+        "api.py",
+        "modules/experiment_adoption_parts/gate_repair.py",
+        "modules/gate_self_repair.py"
+      ],
+      "recall_at_5": 0.0,
+      "precision_at_5": 0.0,
+      "seconds": 57.573506717104465
+    },
+    {
+      "id": 3,
+      "created_at": "2026-11-30T06:43:54.616902+00:00",
+      "commit_sha": "9d7dc2451c742cbdc9c4972c700eab4e4520115d",
+      "issue_number": 887,
+      "predicted": [
+        "api.py",
+        "OPERATIONS.md"
+      ],
+      "actual": [
+        "OPERATIONS.md",
+        "api.py",
+        "modules/experiment_adoption_parts/gate_repair.py"
+      ],
+      "recall_at_5": 0.6666666666666666,
+      "precision_at_5": 1.0,
+      "seconds": 31.02846658998169
+    },
+    {
+      "id": 2,
+      "created_at": "2026-11-30T06:43:23.207247+00:00",
+      "commit_sha": "f4fcb5244539cb8634410d2229434f7145fda1cc",
+      "issue_number": 854,
+      "predicted": [],
+      "actual": [
+        "docs/home-gpu.md",
+        "modules/home_gpu/__init__.py",
+        "modules/home_gpu/collect.py",
+        "modules/mailbox/poll_runner.py"
+      ],
+      "recall_at_5": 0.0,
+      "precision_at_5": 0.0,
+      "seconds": 55.4160995061975
+    },
+    {
+      "id": 1,
+      "created_at": "2026-11-30T06:42:27.442154+00:00",
+      "commit_sha": "5e1dc05516ef8b7cc1563df9d4621beae9fac963",
+      "issue_number": null,
+      "predicted": [],
+      "actual": [
+        "modules/cli_updates.py",
+        "modules/verification_env.py"
+      ],
+      "recall_at_5": 0.0,
+      "precision_at_5": 0.0,
+      "seconds": 43.716973094968125
+    }
+  ],
+  "summary": {
+    "rows": 20,
+    "mean_recall_at_5": 0.03333333333333333,
+    "mean_precision_at_5": 0.05,
+    "mean_seconds": 54.10420863103354,
+    "median_seconds": 53.60355574253481,
+    "p90_seconds": 71.32028541106266,
+    "recall_at_5_target": 0.6,
+    "median_seconds_limit": 60.0,
+    "misses": [
+      "recall_at_5"
+    ],
+    "enable_localize": false
+  }
+}

@@ -7,7 +7,9 @@ import argparse
 import asyncio
 import json
 import logging
+import math
 import re
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -32,6 +34,10 @@ from modules.run_store import (
 _LINKED_ISSUE_RE = re.compile(
     r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)", re.IGNORECASE,
 )
+# #721 part 3: NEXUS_LOCAL_LOCALIZE turns on by default only when the replay
+# beats both thresholds; a miss on either is reported as failure evidence.
+RECALL_AT_5_TARGET = 0.6
+MEDIAN_SECONDS_LIMIT = 60.0
 logger = logging.getLogger(__name__)
 
 
@@ -73,6 +79,57 @@ def list_localizations(limit: int = 20, *, db_path: str = DEFAULT_DB_PATH) -> li
         return list_local_localizations(conn, limit)
     finally:
         conn.close()
+
+
+def percentile(values: list[float], q: float) -> float | None:
+    """Linear-interpolated percentile (rank ``(n-1) * q / 100``); None when empty."""
+    ordered = sorted(float(value) for value in values)
+    if not ordered:
+        return None
+    if len(ordered) == 1:
+        return ordered[0]
+    rank = (len(ordered) - 1) * q / 100
+    low = math.floor(rank)
+    high = min(low + 1, len(ordered) - 1)
+    return ordered[low] + (ordered[high] - ordered[low]) * (rank - low)
+
+
+def summarize_rows(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """#721 part 3 report summary, computed from stored replay rows only.
+
+    The flag decision follows the issue text: ``NEXUS_LOCAL_LOCALIZE`` goes on
+    by default only if mean recall@5 >= 0.6 and median seconds < 60; every
+    missed threshold is named in ``misses`` so the failure evidence is explicit.
+    """
+    if not rows:
+        return None
+    recalls = [float(row["recall_at_5"]) for row in rows]
+    precisions = [float(row["precision_at_5"]) for row in rows]
+    seconds = [float(row["seconds"]) for row in rows]
+    mean_recall = statistics.fmean(recalls)
+    median_seconds = statistics.median(seconds)
+    misses = []
+    if mean_recall < RECALL_AT_5_TARGET:
+        misses.append("recall_at_5")
+    if not median_seconds < MEDIAN_SECONDS_LIMIT:
+        misses.append("median_seconds")
+    return {
+        "rows": len(rows),
+        "mean_recall_at_5": mean_recall,
+        "mean_precision_at_5": statistics.fmean(precisions),
+        "mean_seconds": statistics.fmean(seconds),
+        "median_seconds": median_seconds,
+        "p90_seconds": percentile(seconds, 90),
+        "recall_at_5_target": RECALL_AT_5_TARGET,
+        "median_seconds_limit": MEDIAN_SECONDS_LIMIT,
+        "misses": misses,
+        "enable_localize": not misses,
+    }
+
+
+def report_summary(limit: int = 20, *, db_path: str = DEFAULT_DB_PATH) -> dict[str, Any] | None:
+    """The #696/#637 report numbers: summary over the newest stored replay rows."""
+    return summarize_rows(list_localizations(limit, db_path=db_path))
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -171,9 +228,13 @@ def main() -> None:
     parser.add_argument("--repo", default=".")
     parser.add_argument("--limit", type=int, default=20)
     parser.add_argument("--db", default=DEFAULT_DB_PATH)
+    parser.add_argument("--report", action="store_true",
+                        help="do not replay; report on the stored rows only")
     args = parser.parse_args()
-    rows = asyncio.run(replay(args.repo, limit=args.limit, db_path=args.db))
-    print(json.dumps(rows, indent=2))
+    if not args.report:
+        asyncio.run(replay(args.repo, limit=args.limit, db_path=args.db))
+    stored = list_localizations(args.limit, db_path=args.db)
+    print(json.dumps({"rows": stored, "summary": summarize_rows(stored)}, indent=2))
 
 
 if __name__ == "__main__":
