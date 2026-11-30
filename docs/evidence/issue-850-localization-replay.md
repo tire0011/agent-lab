@@ -15,6 +15,29 @@ changed files, per-commit scores, and elapsed times.
 Recall failed the gate. Keep `NEXUS_LOCAL_LOCALIZE` off by default. The
 five-before/five-after prompt-token comparison was conditional on enabling it.
 
+## Provenance and verification
+
+That source database (`localization_replay_850.db`) lived in `/tmp` on the
+replay VM and was never committed; the temp directory was cleaned up, so the
+rows can no longer be re-read from the source. The `verification` block in the
+JSON records this and how the tracked rows were verified anyway:
+
+- each row's `recall_at_5`/`precision_at_5` equals `metrics(predicted, actual)`
+  recomputed from the stored predictions and changed files;
+- commit SHAs are distinct 40-hex strings and every `seconds` value is finite
+  and non-negative;
+- the stored `summary` (including its row count and `misses`) equals
+  `summarize_rows(rows)` recomputed from the rows;
+- `verification.rows_sha256` pins the exact row payload (SHA-256 over the
+  canonical JSON of `rows`), so any later edit to the file is detectable even
+  when the consistency checks alone would still pass.
+
+`scripts/localization_replay_followup.py` enforces all of these on every
+preview and `--apply`, and `tests/test_issue_850_localization_followup.py`
+covers them. The script derives the expected row count, thresholds and missed
+gates from the evidence itself, so a future replay evidence file can be
+followed up with `--evidence <file>` without editing the script.
+
 This command previews the two GitHub comments and the close action.
 
 ```sh
