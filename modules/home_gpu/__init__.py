@@ -13,7 +13,7 @@ wrapper from :mod:`modules.home_gpu.fallback`, which tracks the job in
 mailbox-only writer stays available as :func:`submit_mailbox_job`.
 """
 
-from .collect import collect_replies, list_jobs
+from .collect import collect_replies, list_jobs, sweep_orphan_answers
 from .fallback import (
     BATCH_KINDS,
     FALLBACK,
@@ -73,6 +73,7 @@ __all__ = [
     "savings_summary",
     "submit_job",
     "submit_mailbox_job",
+    "sweep_orphan_answers",
     "vm_window",
     "vm_window_end",
     "vm_window_info",
