@@ -56,6 +56,11 @@ _GOAL_ISSUE_RE = re.compile(r"\bGitHub\s+Issue\s+#(\d+)\b", re.IGNORECASE)
 
 _VALID_STATES = {"open", "closed"}
 
+# Mailbox task states in which the task worker still owns the experiment's
+# outcome: it will finalize the task (or Nexus is deciding what follows), so
+# the experiment is left alone until the task has ended (#897 review).
+_OPEN_MAILBOX_TASK_STATES = ("queued", "submitted", "running", "nexus_deciding")
+
 
 def issue_state_cache_ttl_seconds(raw: str | None = None) -> float:
     """Configured issue-state cache TTL in seconds; ``0`` disables caching."""
@@ -83,6 +88,8 @@ class RetirementResult:
     errors: dict[str, str] = field(default_factory=dict)
     # How many GitHub issue-state reads the pass actually performed (cache misses).
     issue_reads: int = 0
+    # Already-retired experiments whose leftover worktree this pass removed.
+    worktrees_removed_on_retry: list[str] = field(default_factory=list)
 
 
 class RetirementMixin:
@@ -151,7 +158,59 @@ class RetirementMixin:
                     "all linked issues closed: " + ", ".join(f"#{n}" for n in issues),
                     result, now,
                 )
+        self._retry_retired_worktree_removal(result)
         return result
+
+    def _retry_retired_worktree_removal(self, result: RetirementResult) -> None:
+        """Finish retirements whose worktree removal did not happen.
+
+        A crash between the ``retired`` transition and the removal, or a
+        removal that failed, leaves a retired experiment with its worktree on
+        disk; it is no longer a ``needs_review`` candidate, so this step picks
+        it up on the next pass. Already-missing directories cost nothing, and a
+        path outside ``worktrees_root`` (refused and recorded once) is skipped
+        so a pass does not record the same refusal every tick.
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, worktree_path FROM experiments WHERE status = ? "
+                "AND worktree_path IS NOT NULL AND worktree_path != '' ORDER BY id",
+                (STATUS_RETIRED,),
+            ).fetchall()
+        root = Path(self.worktrees_root).resolve()
+        for row in rows:
+            experiment_id = row["id"]
+            if experiment_id in result.retired:
+                continue  # handled (or recorded) by this pass already
+            path = Path(row["worktree_path"])
+            if not path.exists() and not path.is_symlink():
+                continue
+            if path.is_symlink() or root not in path.resolve().parents:
+                continue
+            if self._has_active_adoption(experiment_id):
+                continue
+            try:
+                self._remove_retired_worktree(experiment_id, path)
+            except Exception as exc:  # noqa: BLE001 - one bad worktree must not stop the pass
+                error = sanitized_reason(f"{type(exc).__name__}: {exc}")
+                result.errors[experiment_id] = error
+                self._record_worktree_cleanup_error(experiment_id, str(path), error)
+            else:
+                result.worktrees_removed_on_retry.append(experiment_id)
+
+    def _open_mailbox_task(self, experiment_id: str) -> str | None:
+        """Status of a mailbox task that still owns this experiment, else ``None``."""
+        states = ", ".join("?" * len(_OPEN_MAILBOX_TASK_STATES))
+        try:
+            with self._lock:
+                row = self._conn.execute(
+                    f"SELECT status FROM mailbox_task_approvals "
+                    f"WHERE experiment_id = ? AND status IN ({states}) LIMIT 1",
+                    (experiment_id, *_OPEN_MAILBOX_TASK_STATES),
+                ).fetchone()
+        except sqlite3.OperationalError:
+            return None  # no mailbox table in this database
+        return str(row[0]) if row is not None else None
 
     def _linked_issue_numbers(self, experiment: Experiment) -> list[int]:
         """Every GitHub issue linked to the experiment, deduplicated and sorted."""
@@ -242,6 +301,12 @@ class RetirementMixin:
         experiment_id = experiment.id
         if self._has_active_adoption(experiment_id):
             result.kept[experiment_id] = "adoption in progress"
+            return
+        task_status = self._open_mailbox_task(experiment_id)
+        if task_status is not None:
+            # The mailbox worker has not finalized the task yet; it does so on
+            # its next cycle, and the next pass retires the experiment.
+            result.kept[experiment_id] = f"mailbox task still {task_status}"
             return
         now_iso = now.isoformat()
         # Conditional transition: only a row still in needs_review moves, so a

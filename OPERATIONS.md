@@ -91,7 +91,14 @@ a goal mention) is closed, or when it has no linked issue and is older than 14
 days. Retirement sets the final `retired` status, removes the worktree
 immediately, and records an `experiment_retired` activity event. Running
 experiments are never touched, experiments with an unfinished adoption are
-skipped, and an unreadable issue state retires nothing. Issue states cost one
+skipped, and an unreadable issue state retires nothing. An experiment whose
+mailbox task is still open (`queued`, `submitted`, `running`,
+`nexus_deciding`) is kept until the mailbox worker has ended the task; should
+the tick still win that race, the mailbox worker treats `retired` like
+`needs_review` and ends the task as `needs_review`. A retirement interrupted
+after the status change (crash, failed removal) is finished by the next pass,
+which removes the leftover worktree of an already-retired experiment; a path
+outside the worktrees root is refused once and then left alone. Issue states cost one
 `gh issue view` per issue per cache window:
 
 - `NEXUS_ISSUE_STATE_CACHE_SECONDS` (default 21600, i.e. 6 h) - how long a

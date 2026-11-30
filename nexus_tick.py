@@ -466,6 +466,8 @@ def _retire_parked_experiments(service, issue_state_reader) -> None:
             "retired parked experiment %s (%d GitHub issue read(s) this pass)",
             experiment_id[:8], result.issue_reads,
         )
+    for experiment_id in getattr(result, "worktrees_removed_on_retry", ()):
+        logger.info("removed leftover worktree of retired experiment %s", experiment_id[:8])
     for experiment_id, reason in result.errors.items():
         logger.warning(
             "could not remove worktree of retired experiment %s: %s", experiment_id[:8], reason
