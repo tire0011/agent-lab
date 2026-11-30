@@ -934,15 +934,19 @@ class OperationsRegistry:
                                lines or ["(no local model bake-offs stored)"], 0)
 
     def _op_local_localizations_list(self, args: dict[str, Any]) -> OperationResult:
-        from scripts.localization_replay import list_localizations
+        from scripts.localization_replay import list_localizations, summarize_rows
 
         limit = self._limit(args, default=20, maximum=500)
+        rows = list_localizations(limit, db_path=self.db_path)
         lines = [
             f"localization {row['commit_sha'][:12]} issue #{row['issue_number'] or '-'}: "
             f"recall@5 {row['recall_at_5']:.0%}, precision@5 {row['precision_at_5']:.0%}, "
             f"{row['seconds']:.1f}s; {', '.join(row['predicted']) or '(none)'}"
-            for row in list_localizations(limit, db_path=self.db_path)
+            for row in rows
         ]
+        summary = summarize_rows(rows)
+        if summary is not None:
+            lines.append("summary " + json.dumps(summary, sort_keys=True))
         return OperationResult("local_localizations_list", True,
                                lines or ["(no local localizations stored)"], 0)
 
