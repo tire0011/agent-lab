@@ -91,8 +91,9 @@ class ExecutionMixin:
                     "error": "github_write_refused",
                     "reason": (
                         "Commands that write to GitHub (close, comment, create, edit, merge, "
-                        "or gh api writes) are not run from the controller. Use new_experiment "
-                        "so the change is made in a reviewable PR."
+                        "or gh api writes) are not run from the controller. For issue comments, "
+                        "labels and closing use call_tool github_mcp_call (e.g. add_issue_comment, "
+                        "issue_write); repository code changes go through new_experiment."
                     ),
                 }
             logger.info(
