@@ -552,8 +552,8 @@ async def lifespan(app: FastAPI):
         # "GateRepairReconciler tick" heartbeat per 60 s interval in the
         # deployed API process, e.g.
         #   journalctl -u agent-api --since "30 min ago" | grep -i "GateRepairReconciler tick"
-        # (one heartbeat per minute, each followed by a "tick done" line;
-        # see OPERATIONS.md step 6).
+        # Count only heartbeat lines ending in "GateRepairReconciler tick";
+        # see OPERATIONS.md step 6 for outcome logs and timing.
         gate_reconciler = GateRepairReconciler(_resolve_experiment_adoption_service())
         gate_reconciler.start()
         stall_sweep_stop = threading.Event()

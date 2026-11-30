@@ -1036,7 +1036,7 @@ class GateRepairReconciler(threading.Thread):
         try:
             pending_record = self._service.reconcile_pending_gate_repair()
         except Exception:  # noqa: BLE001 - a tick must never kill the worker
-            logger.exception("GateRepairReconciler: reconcile tick failed")
+            logger.exception("GateRepairReconciler tick failed")
         else:
             logger.info(
                 "GateRepairReconciler tick done (pending_record=%s)", pending_record

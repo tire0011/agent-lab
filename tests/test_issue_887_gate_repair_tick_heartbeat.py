@@ -48,21 +48,36 @@ class TickHeartbeatTests(unittest.TestCase):
             f"no completion line in {messages!r}",
         )
 
-    def test_tick_logs_heartbeat_even_when_reconcile_raises(self) -> None:
+    def test_failed_tick_logs_traceback_and_allows_next_tick(self) -> None:
         service = MagicMock()
-        service.reconcile_pending_gate_repair.side_effect = RuntimeError("boom")
+        service.reconcile_pending_gate_repair.side_effect = [RuntimeError("boom"), True]
         worker = GateRepairReconciler(service, interval=60)
         with self.assertLogs(LOGGER_NAME, level="INFO") as cm:
-            worker._tick_safely()  # a failed tick must not raise
-        self.assertEqual(len(_heartbeats(cm.records)), 1)
-        messages = [r.getMessage() for r in cm.records]
-        self.assertTrue(
-            any("reconcile tick failed" in m for m in messages),
-            f"no failure line in {messages!r}",
+            worker._tick_safely()
+            worker._tick_safely()
+        self.assertEqual(service.reconcile_pending_gate_repair.call_count, 2)
+        self.assertEqual(
+            [record.getMessage() for record in cm.records],
+            [
+                HEARTBEAT,
+                "GateRepairReconciler tick failed",
+                HEARTBEAT,
+                "GateRepairReconciler tick done (pending_record=True)",
+            ],
         )
-        self.assertFalse(
-            any(m.startswith("GateRepairReconciler tick done") for m in messages),
-            f"unexpected completion line in {messages!r}",
+        self.assertIs(cm.records[1].exc_info[0], RuntimeError)
+
+    def test_interrupted_tick_leaves_only_heartbeat(self) -> None:
+        service = MagicMock()
+        service.reconcile_pending_gate_repair.side_effect = [SystemExit(), False]
+        worker = GateRepairReconciler(service)
+        with self.assertLogs(LOGGER_NAME, level="INFO") as cm:
+            with self.assertRaises(SystemExit):
+                worker._tick_safely()
+            worker._tick_safely()
+        self.assertEqual(
+            [record.getMessage() for record in cm.records],
+            [HEARTBEAT, HEARTBEAT, "GateRepairReconciler tick done (pending_record=False)"],
         )
 
     def test_reconciler_loop_logs_one_heartbeat_per_tick(self) -> None:

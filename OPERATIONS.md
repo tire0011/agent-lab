@@ -359,15 +359,17 @@ locked database can never wedge the poll process again (#766).
    confirm in the agent-api journal that the `GateRepairReconciler` thread is
    ticking in the deployed API process every 60 s. It logs
    `GateRepairReconciler started (interval=60s)` once at startup and then a
-   `GateRepairReconciler tick` heartbeat on every tick (one per interval,
-   #887), each followed by `GateRepairReconciler tick done (pending_record=...)`.
+   `GateRepairReconciler tick` heartbeat at the start of each tick (#887).
    Verify with:
    `journalctl -u agent-api --since "30 min ago" | grep -i "GateRepairReconciler tick"`.
    In a 30-minute window expect about 30 heartbeats, spaced ~60 s apart
    (check the timestamps); count only the heartbeats with
-   `grep -c "GateRepairReconciler tick$"` - each is followed by a
-   `GateRepairReconciler tick done ...` line. A missing or irregular heartbeat
-   means the reconciler loop is not ticking in the deployed process.
+   `grep -c "GateRepairReconciler tick$"`. Use a window of steady uptime.
+   Successful calls log `GateRepairReconciler tick done (pending_record=...)`.
+   An exception logs `GateRepairReconciler tick failed` with a traceback in
+   the unfiltered journal. A tick still in progress or cut short by process
+   shutdown can have only a heartbeat. Ticks can overlap, so outcome lines
+   may appear out of order. Use heartbeat timestamps to verify cadence.
 
 ## Security operations
 
