@@ -547,9 +547,13 @@ async def lifespan(app: FastAPI):
         # The reconciler ticks every GATE_REPAIR_RECONCILE_INTERVAL_SECONDS
         # (60 s); each tick runs on its own daemon thread and every check
         # attempt is bounded, so a hung check cannot stall the loop (#885).
-        # Post-deploy check on the VM: the API journal must show
-        # "GateRepairReconciler started (interval=60s)" and repeated
-        # reconcile ticks in the deployed API process.
+        # Post-deploy check on the VM (#887): the API journal must show
+        # "GateRepairReconciler started (interval=60s)" at startup and one
+        # "GateRepairReconciler tick" heartbeat per 60 s interval in the
+        # deployed API process, e.g.
+        #   journalctl -u agent-api --since "30 min ago" | grep -i "GateRepairReconciler tick"
+        # Count only heartbeat lines ending in "GateRepairReconciler tick";
+        # see OPERATIONS.md step 6 for outcome logs and timing.
         gate_reconciler = GateRepairReconciler(_resolve_experiment_adoption_service())
         gate_reconciler.start()
         stall_sweep_stop = threading.Event()

@@ -997,7 +997,9 @@ class GateRepairReconciler(threading.Thread):
     :meth:`GateRepairMixin.recover_hung_gate_repair`, and a check that already
     has a verdict is never rerun. Each tick runs on its own daemon thread
     (#885 review: a hung tick must not stop the loop), and every check attempt
-    is bounded by ``GATE_REPAIR_CHECK_TIMEOUT_SECONDS``. Modeled on
+    is bounded by ``GATE_REPAIR_CHECK_TIMEOUT_SECONDS``. Every tick logs a
+    ``GateRepairReconciler tick`` heartbeat (#887), so the deployed 60 s
+    cadence is verifiable from the API journal. Modeled on
     ``MailboxTaskWorker``.
     """
 
@@ -1028,7 +1030,14 @@ class GateRepairReconciler(threading.Thread):
         logger.info("GateRepairReconciler stopped")
 
     def _tick_safely(self) -> None:
+        # #887: heartbeat on every tick, so the 60 s cadence of the deployed
+        # API process is measurable from the journal (OPERATIONS.md step 6).
+        logger.info("GateRepairReconciler tick")
         try:
-            self._service.reconcile_pending_gate_repair()
+            pending_record = self._service.reconcile_pending_gate_repair()
         except Exception:  # noqa: BLE001 - a tick must never kill the worker
-            logger.exception("GateRepairReconciler: reconcile tick failed")
+            logger.exception("GateRepairReconciler tick failed")
+        else:
+            logger.info(
+                "GateRepairReconciler tick done (pending_record=%s)", pending_record
+            )
