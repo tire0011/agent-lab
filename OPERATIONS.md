@@ -377,7 +377,7 @@ locked database can never wedge the poll process again (#766).
 3. Validate agent run writes new artifact in `state/runs/`.
 4. Review run logs for token/runtime anomalies.
 5. Check `GET /mailbox/tasks` for tasks in `needs_review`.
-6. After deploying a change that touches the gate self-repair (#731/#882/#885/#887):
+6. After deploying a change that touches the gate self-repair (#731/#882/#885/#887/#889):
    confirm in the agent-api journal that the `GateRepairReconciler` thread is
    ticking in the deployed API process every 60 s. It logs
    `GateRepairReconciler started (interval=60s)` once at startup and then a
@@ -385,8 +385,15 @@ locked database can never wedge the poll process again (#766).
    Verify with:
    `journalctl -u agent-api --since "30 min ago" | grep -i "GateRepairReconciler tick"`.
    In a 30-minute window expect about 30 heartbeats, spaced ~60 s apart
-   (check the timestamps); count only the heartbeats with
-   `grep -c "GateRepairReconciler tick$"`. Use a window of steady uptime.
+   (check the timestamps). Count only heartbeat lines - not the
+   `tick done (...)` / `tick failed` outcome lines - with a pattern that does
+   not anchor at end of line, so trailing formatter fields after the message
+   cannot zero the count (#889):
+   `grep -cP "GateRepairReconciler tick(?! (?:done|failed)\b)"`.
+   Or pipe the journal through the verification helper, which counts
+   heartbeats regardless of trailing content and reports the cadence:
+   `journalctl -u agent-api --since "30 min ago" | python scripts/verify_gate_repair_ticks.py`.
+   Use a window of steady uptime.
    Successful calls log `GateRepairReconciler tick done (pending_record=...)`.
    An exception logs `GateRepairReconciler tick failed` with a traceback in
    the unfiltered journal. A tick still in progress or cut short by process

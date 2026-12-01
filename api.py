@@ -552,8 +552,12 @@ async def lifespan(app: FastAPI):
         # "GateRepairReconciler tick" heartbeat per 60 s interval in the
         # deployed API process, e.g.
         #   journalctl -u agent-api --since "30 min ago" | grep -i "GateRepairReconciler tick"
-        # Count only heartbeat lines ending in "GateRepairReconciler tick";
-        # see OPERATIONS.md step 6 for outcome logs and timing.
+        # Count only heartbeat lines (not the "tick done"/"tick failed"
+        # outcome lines) with a pattern that tolerates trailing fields after
+        # the message, e.g.
+        #   grep -cP "GateRepairReconciler tick(?! (?:done|failed)\b)"
+        # or pipe the journal through scripts/verify_gate_repair_ticks.py;
+        # see OPERATIONS.md step 6 for outcome logs and timing (#889).
         gate_reconciler = GateRepairReconciler(_resolve_experiment_adoption_service())
         gate_reconciler.start()
         stall_sweep_stop = threading.Event()
