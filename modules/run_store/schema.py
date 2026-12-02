@@ -490,6 +490,7 @@ def _backfill_run_costs_once(conn: sqlite3.Connection) -> None:
 # adds columns, so they are added with ``ALTER TABLE`` (#810: cost_currency and
 # run_kind).
 _RUNS_ADDITIVE_COLUMNS = [
+    ("implementation_dispatch_id", "INTEGER"),
     ("cost_currency", "TEXT"),
     ("run_kind", "TEXT"),
     ("billing_evidence_json", "TEXT"),

@@ -6,6 +6,7 @@ import logging
 import sqlite3
 import time
 
+from modules.implementation_dispatch import audit_dispatch_id
 from modules.run_store import _connect, init_db, insert_run, resolve_run_cost
 
 
@@ -77,6 +78,7 @@ def audit_run(db_path, provider, phase, task):
                     total_tokens=0, runtime_ms=0, estimated_cost=None, actual_cost=None,
                     cost_status="unknown", run_kind=phase, success=False,
                     error="Provider attempt did not finalize",
+                    implementation_dispatch_id=audit_dispatch_id(db_path),
                 )
         except Exception:
             logging.getLogger(__name__).warning("Unable to start %s run audit", provider)

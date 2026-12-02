@@ -751,7 +751,8 @@ def record_lesson(
 
 
 def _failure_events(
-    conn: sqlite3.Connection, experiment: dict[str, Any], adoption: dict[str, Any] | None
+    conn: sqlite3.Connection, experiment: dict[str, Any], adoption: dict[str, Any] | None,
+    *, strict: bool = False,
 ) -> list[tuple[str, str]]:
     """The actual review/gate/test events of one experiment, as (kind, text).
 
@@ -768,6 +769,8 @@ def _failure_events(
             (experiment_id,),
         ).fetchall()
     except sqlite3.OperationalError:
+        if strict:
+            raise
         runs = []
     for run in runs:
         status = run["status"] if not isinstance(run, dict) else run.get("status")
@@ -944,16 +947,20 @@ def demote_stale_lessons(
 # ---- reconciliation ----------------------------------------------------------
 
 
-def _adoption_map(conn: sqlite3.Connection, experiment_ids: list[str]) -> dict[str, dict[str, Any]]:
+def _adoption_map(
+    conn: sqlite3.Connection, experiment_ids: list[str], *, strict: bool = False
+) -> dict[str, dict[str, Any]]:
     if not experiment_ids:
         return {}
     placeholders = ",".join("?" for _ in experiment_ids)
     try:
         rows = conn.execute(
-            f"SELECT * FROM experiment_adoptions WHERE experiment_id IN ({placeholders})",
+            f"SELECT experiment_id, status, reason FROM experiment_adoptions WHERE experiment_id IN ({placeholders})",
             experiment_ids,
         ).fetchall()
     except sqlite3.OperationalError:
+        if strict:
+            raise
         return {}
     return {row["experiment_id"]: dict(row) for row in rows}
 
@@ -1445,32 +1452,38 @@ def failure_recurrence_stats(db_path: str, *, window: int = 20) -> dict[str, Any
             """SELECT * FROM experiments ORDER BY created_at DESC, id DESC LIMIT ?""",
             (window,),
         ).fetchall()
-        adoptions = _adoption_map(conn, [row["id"] for row in rows])
-        seen: dict[tuple[str, str], set[str]] = {}
-        repeated = 0
-        total = 0
-        for row in reversed(rows):  # oldest first, so "earlier" means earlier
-            experiment = dict(row)
-            events = _failure_events(conn, experiment, adoptions.get(experiment["id"]))
-            source_key = (str(experiment.get("source_type") or ""), str(experiment.get("source_id") or ""))
-            for _kind, text in events:
-                sig = _signature(text)
-                if not sig:
-                    continue
-                total += 1
-                bucket = seen.setdefault(source_key, set())
-                if sig in bucket:
-                    repeated += 1
-                else:
-                    bucket.add(sig)
-        stats.update(
-            window=len(rows),
-            failure_events=total,
-            repeated=repeated,
-            repeat_rate=round(repeated / total, 3) if total else 0.0,
-        )
-        return stats
+        return failure_recurrence_for_cohort(conn, list(reversed(rows)), strict=False)
     except sqlite3.OperationalError:
         return stats
     finally:
         conn.close()
+
+
+def failure_recurrence_for_cohort(
+    conn: sqlite3.Connection, rows: list[sqlite3.Row], *, strict: bool = True
+) -> dict[str, Any]:
+    """Compute recurrence for explicitly selected experiments, oldest first."""
+    adoptions = _adoption_map(conn, [row["id"] for row in rows], strict=strict)
+    seen: dict[tuple[str, str], set[str]] = {}
+    repeated = 0
+    total = 0
+    for row in rows:
+        experiment = dict(row)
+        events = _failure_events(conn, experiment, adoptions.get(experiment["id"]), strict=strict)
+        source_key = (str(experiment.get("source_type") or ""), str(experiment.get("source_id") or ""))
+        for _kind, text in events:
+            sig = _signature(text)
+            if not sig:
+                continue
+            total += 1
+            bucket = seen.setdefault(source_key, set())
+            if sig in bucket:
+                repeated += 1
+            else:
+                bucket.add(sig)
+    return dict(
+        window=len(rows),
+        failure_events=total,
+        repeated=repeated,
+        repeat_rate=round(repeated / total, 3) if total else 0.0,
+    )

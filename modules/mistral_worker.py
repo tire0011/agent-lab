@@ -192,7 +192,12 @@ class MistralWorker:
             # and any budget accounting see the whole run, not just the last call.
             total_usage: dict[str, int] = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
 
+            input_usage_complete = True
+
             def note_usage(raw: dict[str, Any] | None) -> None:
+                nonlocal input_usage_complete
+                count = (raw or {}).get("prompt_tokens")
+                input_usage_complete &= type(count) is int and count > 0
                 mapped = _usage_dict(raw)
                 if mapped is None:
                     return
@@ -237,6 +242,7 @@ class MistralWorker:
                     error=error,
                     provider=PROVIDER,
                     billing_model=spec.model if spec is not None else None,
+                    input_usage_complete=input_usage_complete,
                 )
                 audit.worker_result(result)
                 return result

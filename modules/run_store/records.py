@@ -317,6 +317,7 @@ def insert_run(
     error: str | None,
     cost_currency: str | None = None,
     run_kind: str | None = None,
+    implementation_dispatch_id: int | None = None,
 ) -> int:
     cursor = conn.execute(
         """
@@ -335,8 +336,9 @@ def insert_run(
             cost_currency,
             run_kind,
             success,
-            error
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            error,
+            implementation_dispatch_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             timestamp,
@@ -354,6 +356,7 @@ def insert_run(
             run_kind,
             1 if success else 0,
             error,
+            implementation_dispatch_id,
         ),
     )
     conn.commit()

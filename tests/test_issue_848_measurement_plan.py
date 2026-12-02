@@ -1,308 +1,327 @@
-"""#848 (review follow-up for #715 / PR #847): the measurement plan document.
+"""Offline lookback, budget coverage and recovery for the #715 measurement."""
 
-The mistral review of PR #847 deferred the issue's own measure - repeat rate
-of the same failure reason per 20 experiments before vs after, and
-prompt-size-within-budget on live runs - because it needs production data
-post-merge. The deliverable is docs/measurements/715_followup.md: metric
-definitions, data sources, collection workflow, data quality checks, required
-telemetry fields, retention, scheduling, acceptance criteria, owners, and a
-placeholder verification script.
-
-These tests pin the document: every required section is present, the embedded
-placeholder script is syntactically valid Python and actually works end-to-end
-against a synthetic snapshot database (before/after recurrence windows split at
-the PR #847 merge boundary, M2 budget check, live-DB refusal, insufficient
-data), and the constants the doc cites match the code they describe.
-
-In-memory/tmp only; no production database, no network, no paid calls.
-"""
-
-from __future__ import annotations
-
-import inspect
-import io
 import json
-import re
-import shutil
+import os
 import sqlite3
 import subprocess
-import tempfile
-import unittest
-from contextlib import redirect_stderr, redirect_stdout
+import sys
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
-from modules import experiment_lessons
-from modules.experiment_lessons import failure_recurrence_stats
+import pytest
+
+from modules.implementation_dispatch import TABLE, run_dispatch
 from modules.run_store import init_db
+from scripts import verify_715_followup as verifier
 
 ROOT = Path(__file__).resolve().parents[1]
-DOC = ROOT / "docs" / "measurements" / "715_followup.md"
-MERGE_COMMIT = "178a1c23b45aba8b291d57bee6641264866e08b0"
-
-REQUIRED_SECTIONS = [
-    "metric definitions",
-    "data sources",
-    "data collection workflow",
-    "data quality checks",
-    "required telemetry fields",
-    "data retention",
-    "scheduling",
-    "acceptance criteria",
-    "owners",
-    "verification script placeholder",
-    "results log",
-]
-
-# 20 distinct non-stopword reasons (NATO alphabet) for the after-window.
-AFTER_REASONS = [
-    "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel",
-    "india", "juliet", "kilo", "lima", "mike", "november", "oscar", "papa",
-    "quebec", "romeo", "sierra", "tango",
-]
-BEFORE_ERROR = "recurring failure: monotonic budget delta in the timing check"
+EDGE = datetime(2020, 11, 28, tzinfo=timezone.utc)
 
 
-def _load_placeholder() -> dict:
-    """Extract and exec the single python block embedded in the plan doc."""
-    text = DOC.read_text(encoding="utf-8")
-    blocks = re.findall(r"```python\n(.*?)```", text, re.S)
-    assert len(blocks) == 1, f"expected exactly one python block in {DOC}, found {len(blocks)}"
-    code = blocks[0]
-    compiled = compile(code, "715_followup_placeholder.py", "exec")
-    namespace: dict = {"__name__": "issue848_placeholder"}
-    exec(compiled, namespace)
-    return namespace
+def stamp(minutes):
+    return (EDGE + timedelta(minutes=minutes)).isoformat()
 
 
-def _add_experiment(conn: sqlite3.Connection, exp_id: str, created_at: str, error: str) -> None:
-    conn.execute(
-        """INSERT INTO experiments
-           (id, goal, status, created_at, source_type, source_id, error)
-           VALUES (?, ?, 'failed', ?, 'issue', '900', ?)""",
-        (exp_id, "GitHub Issue #900: synthetic measurement fixture", created_at, error),
+@pytest.fixture
+def snapshot(tmp_path):
+    path = tmp_path / "source #1?.db"
+    with closing(init_db(str(path))) as db, db:
+        for index in range(-20, 40):
+            start = index * 10
+            db.execute("""
+                INSERT INTO experiments
+                    (id, goal, status, created_at, ended_at, source_type, source_id, error)
+                VALUES (?, 'fixture', 'failed', ?, ?, 'issue', ?, 'unresolved fixture collision')
+            """, (str(index), stamp(start), stamp(start + 1), str(index) if index >= 0 else "baseline"))
+        db.execute("""
+            INSERT INTO experiments (id, goal, status, created_at, ended_at)
+            VALUES ('straddler', 'fixture', 'failed', ?, ?)
+        """, (stamp(-2), stamp(1)))
+        for run_kind, provider, minute in [
+            ("implementation", "codex", -1), ("implementation", "irrelevant", 0),
+            ("review", "codex", 0), ("implementation_repair", "claude", 1),
+        ]:
+            db.execute("""
+                INSERT INTO runs (timestamp, model, input_tokens, output_tokens, total_tokens,
+                                  runtime_ms, input_description, provider, run_kind, cost_status, success)
+                VALUES (?, 'fixture', 0, 0, 0, 0, '', ?, ?, 'unknown', 0)
+            """, (stamp(minute), provider, run_kind))
+    return path
+
+
+def arguments(tmp_path, snapshot):
+    limits = tmp_path / "limits.json"
+    limits.write_text(json.dumps([
+        dict(worker="codex", model="fixture-model", max_input_tokens=90, source="fixture record"),
+    ]))
+    return [
+        "--db", str(snapshot), "--boundary", EDGE.isoformat(), "--deployment-evidence", "rollout fixture",
+        "--ledger", str(tmp_path / "cohorts.db"), "--limits", str(limits),
+    ]
+
+
+def invoke(args, expected):
+    env = dict(os.environ)
+    env.pop("PYTHONPATH", None)
+    completed = subprocess.run(
+        [sys.executable, "-m", "scripts.verify_715_followup", *args],
+        cwd=ROOT, env=env, text=True, capture_output=True, timeout=15,
     )
+    assert completed.returncode == expected, completed.stdout + completed.stderr
+    return json.loads(completed.stdout)
 
 
-def _build_snapshot_db(path: Path, *, before_n: int = 20, after_n: int = 20) -> str:
-    """Synthetic snapshot: *before_n* repeating failures before the PR #847
-    merge boundary plus one older distinct one, *after_n* distinct failures
-    after it."""
-    conn = init_db(str(path))
-    try:
-        # One extra, older experiment with a distinct reason: the before window
-        # must be the *newest* 20, so this row must not enter the window.
-        _add_experiment(conn, "old-0", "2026-11-01T00:00:00+00:00",
-                        "ancient unique failure: quasar drift")
-        before_base = datetime(2026, 11, 20, tzinfo=timezone.utc)
-        after_base = datetime(2026, 11, 28, tzinfo=timezone.utc)
-        for i in range(before_n):
-            created = (before_base + timedelta(hours=i)).isoformat()
-            _add_experiment(conn, f"before-{i:02d}", created, BEFORE_ERROR)
-        for i in range(after_n):
-            created = (after_base + timedelta(hours=i)).isoformat()
-            _add_experiment(conn, f"after-{i:02d}", created,
-                            f"distinct failure reason {AFTER_REASONS[i % len(AFTER_REASONS)]}")
-        # M2 telemetry that exists today: injections and worker-audit runs.
-        for i in range(3):
-            conn.execute(
-                "INSERT INTO experiment_lesson_injections (lesson_id, experiment_id, injected_at)"
-                " VALUES (?, ?, ?)",
-                (f"lesson-{i}", f"after-{i:02d}", "2026-11-28T01:00:00+00:00"),
-            )
-        for kind, tokens in (("implementation", 42000), ("implementation_repair", 51000)):
-            conn.execute(
-                """INSERT INTO runs
-                   (timestamp, provider, model, input_description, input_tokens,
-                    output_tokens, total_tokens, runtime_ms, estimated_cost,
-                    actual_cost, cost_status, success, error, run_kind)
-                   VALUES (?, 'codex', 'codex', 'task[:500]', ?, 100, ?, 1000,
-                           NULL, NULL, 'estimated', 1, NULL, ?)""",
-                ("2026-11-28T00:30:00+00:00", tokens, tokens + 100, kind),
-            )
-        conn.commit()
-    finally:
-        conn.close()
-    return str(path)
+def make_dispatch(snapshot, *, stage="initial", section=50, tokens=65, model="fixture-model", success=True):
+    worker = SimpleNamespace(provider="codex", run=lambda **kwargs: SimpleNamespace(
+        usage={"input_tokens": tokens}, billing_model=model, success=success,
+        timed_out=False, model_usage=None,
+    ))
+    run_dispatch(snapshot, "straddler", worker, stage=stage, section_chars=section, task="private task")
 
 
-class MeasurementPlanDocTests(unittest.TestCase):
-    def test_doc_exists_and_covers_every_required_section(self):
-        self.assertTrue(DOC.is_file(), f"missing plan document {DOC}")
-        text = DOC.read_text(encoding="utf-8")
-        for section in REQUIRED_SECTIONS:
-            pattern = rf"^#{{1,4}}\s.*{re.escape(section)}"
-            self.assertRegex(
-                text, re.compile(pattern, re.M | re.I),
-                f"{DOC.name} is missing a section on '{section}'",
-            )
+def test_entry_point_and_catch_up_after_pending_block(tmp_path, snapshot):
+    args = arguments(tmp_path, snapshot)
+    with closing(sqlite3.connect(snapshot)) as db, db:
+        db.execute("UPDATE experiments SET status='verifying', ended_at=NULL WHERE id='0'")
+    report = invoke(args, 1)
+    assert report["prompt_size"]["historical_audit_attempts"] == 1
+    assert report["prompt_size"]["historical_audit_attempts_with_usage"] == 0
+    assert report["recurrence"]["after_blocks"] == []
+    assert report["recurrence"]["excluded_pre_boundary"] == 1
+    assert report["verdict"]["ac2_prompt_size_within_budget"] is None
 
-    def test_doc_names_the_measure_boundary_and_sources(self):
-        text = DOC.read_text(encoding="utf-8")
-        for needle in (
-            "failure_recurrence_stats",
-            "178a1c2",                      # merge commit of PR #847 / #715
-            "2026-11-27T20:31:58+00:00",    # its UTC timestamp
-            "NEXUS_PROD_DB_SNAPSHOT",
-            "LESSONS_SECTION_MAX_CHARS",
-            "experiment_lesson_injections",
-            "runs.input_tokens",
-            "docs/evidence/issue-848",
-            "issue #848",
-        ):
-            self.assertIn(needle, text, f"{DOC.name} should mention {needle!r}")
+    with closing(sqlite3.connect(snapshot)) as db, db:
+        db.execute("UPDATE experiments SET status='failed', ended_at=? WHERE id='0'", (stamp(1),))
+    for stage in ("initial", "repair", "local_fallback", "provider_retry"):
+        make_dispatch(snapshot, stage=stage)
+    # A pre-boundary dispatch is out of scope even though its experiment is present.
+    make_dispatch(snapshot, section=2000)
+    with closing(sqlite3.connect(snapshot)) as db, db:
+        db.execute(f"UPDATE {TABLE} SET started_at=? WHERE section_chars=2000", (stamp(-1),))
+        # Historical audit can coexist with instrumented records during catch-up.
+        db.execute("DELETE FROM runs WHERE run_kind='implementation_repair'")
 
-    def test_doc_constants_match_the_code(self):
-        ns = _load_placeholder()
-        self.assertEqual(ns["LESSONS_SECTION_MAX_CHARS"],
-                         experiment_lessons.LESSONS_SECTION_MAX_CHARS)
-        self.assertEqual(ns["WINDOW"], 20)
-        self.assertEqual(
-            inspect.signature(failure_recurrence_stats).parameters["window"].default, 20
+    args.extend(["--telemetry-since", EDGE.isoformat()])
+    result = invoke(args, 0)
+    assert result["recurrence"]["before"]["repeated"] == 19
+    assert [row["experiment_ids"] for row in result["recurrence"]["after_blocks"]] == [
+        [str(i) for i in range(20)], [str(i) for i in range(20, 40)],
+    ]
+    assert result["prompt_size"]["covered_dispatches"] == 4
+    assert invoke(args, 0) == result
+    with closing(sqlite3.connect(tmp_path / "cohorts.db")) as ledger:
+        assert ledger.execute("SELECT COUNT(*) FROM issue_848_cohorts").fetchone() == (3,)
+
+
+def test_ac2_independent_and_requires_complete_evidence(tmp_path, snapshot):
+    args = arguments(tmp_path, snapshot) + ["--telemetry-since", EDGE.isoformat()]
+    with closing(sqlite3.connect(snapshot)) as db, db:
+        db.execute("UPDATE experiments SET status='verifying', ended_at=NULL WHERE id='0'")
+        db.execute("DELETE FROM runs WHERE run_kind='implementation_repair'")
+    assert invoke(args, 1)["verdict"]["ac2_prompt_size_within_budget"] is None
+    make_dispatch(snapshot, section=0, tokens=90)
+    result = invoke(args, 1)
+    assert result["verdict"]["ac1_repeat_rate_after_lower_than_before"] is None
+    assert result["verdict"]["ac2_prompt_size_within_budget"] is True
+
+    make_dispatch(snapshot, stage="repair", model="unapproved")
+    make_dispatch(snapshot, stage="provider_retry", tokens=None)
+    with closing(sqlite3.connect(snapshot)) as db, db:
+        # Simulate a partial telemetry record from an older writer.
+        db.execute(f"ALTER TABLE {TABLE} RENAME TO original_dispatches")
+        db.execute(f"""CREATE TABLE {TABLE} (
+            id INTEGER PRIMARY KEY, experiment_id TEXT, started_at TEXT, stage TEXT, worker TEXT,
+            section_chars INTEGER, model TEXT, input_tokens INTEGER, usage_complete INTEGER
+        )""")
+        db.execute(f"INSERT INTO {TABLE} SELECT * FROM original_dispatches")
+        db.execute(f"UPDATE {TABLE} SET section_chars=NULL WHERE stage='repair'")
+    prompt = invoke(args, 1)["prompt_size"]
+    assert prompt["within_budget"] is None
+    assert prompt["known_eligible_dispatches"] == 3
+    assert prompt["covered_dispatches"] == 1
+
+    make_dispatch(snapshot, section=1601, tokens=91)
+    prompt = invoke(args, 1)["prompt_size"]
+    assert prompt["within_budget"] is False
+    assert prompt["dispatches"][-1]["section_within_budget"] is False
+    assert prompt["dispatches"][-1]["tokens_within_budget"] is False
+
+
+def test_late_telemetry_never_passes_the_full_interval(tmp_path, snapshot):
+    make_dispatch(snapshot)
+    args = arguments(tmp_path, snapshot) + ["--telemetry-since", stamp(2)]
+    prompt = invoke(args, 1)["prompt_size"]
+    assert prompt["within_budget"] is None
+    assert prompt["known_eligible_dispatches"] == 2
+    prospective = invoke(args + ["--prompt-since", stamp(2)], 0)["prompt_size"]
+    assert prospective["observation_start"] == stamp(2)
+    assert prospective["known_eligible_dispatches"] == prospective["covered_dispatches"] == 1
+
+
+@pytest.mark.parametrize("alias", ["same", "hardlink", "symlink"])
+def test_refuses_configured_live_file_and_aliases(tmp_path, snapshot, monkeypatch, alias):
+    monkeypatch.setenv("AGENT_DB_PATH", str(snapshot))
+    path = tmp_path / "alias"
+    if alias == "hardlink":
+        os.link(snapshot, path)
+    elif alias == "symlink":
+        path.symlink_to(snapshot)
+    else:
+        path = snapshot
+    assert "refusing" in invoke(["--db", str(path)], 2)["error"]
+
+
+def test_unusable_snapshot_and_boundary(tmp_path, snapshot):
+    args = arguments(tmp_path, snapshot)
+    bad_boundary = args.copy()
+    bad_boundary[3] = "not a timestamp"
+    assert "--boundary" in invoke(bad_boundary, 2)["error"]
+    with closing(sqlite3.connect(snapshot)) as db, db:
+        db.execute("UPDATE experiments SET created_at='broken' WHERE id='0'")
+    assert "experiments.created_at" in invoke(args, 2)["error"]
+    with closing(sqlite3.connect(snapshot)) as db, db:
+        db.execute("DROP TABLE verification_runs")
+    assert "snapshot schema verification_runs" in invoke(args, 2)["error"]
+    snapshot.write_bytes(b"invalid sqlite file")
+    assert invoke(args, 2)["status"] == "unusable_input"
+    assert not (tmp_path / "cohorts.db").exists()
+
+
+def test_interrupted_ledger_batch_rolls_back(tmp_path, snapshot, monkeypatch, capsys):
+    args = arguments(tmp_path, snapshot)
+    original = verifier.cohort_record
+
+    def stop_after_first_block(conn, rows, boundary, block):
+        if block == 2:
+            raise KeyboardInterrupt
+        return original(conn, rows, boundary, block)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(verifier, "cohort_record", stop_after_first_block)
+        with pytest.raises(KeyboardInterrupt):
+            verifier.main(args)
+    assert not capsys.readouterr().out
+    with closing(sqlite3.connect(tmp_path / "cohorts.db")) as db:
+        assert db.execute("SELECT name FROM sqlite_schema WHERE name='issue_848_cohorts'").fetchone() is None
+    assert len(invoke(args, 1)["recurrence"]["after_blocks"]) == 2
+
+
+def test_dispatch_crash_and_retry_preserve_attempts(snapshot):
+    def interrupted(**kwargs):
+        raise SystemExit(99)
+
+    worker = SimpleNamespace(provider="codex", run=interrupted)
+    with pytest.raises(SystemExit):
+        run_dispatch(snapshot, "0", worker, stage="initial", section_chars=5, task="private")
+    make_dispatch(snapshot, stage="provider_retry")
+    with closing(sqlite3.connect(snapshot)) as db:
+        assert db.execute(f"""
+            SELECT stage, section_chars, input_tokens, usage_complete FROM {TABLE} ORDER BY id
+        """).fetchall() == [("initial", 5, None, None), ("provider_retry", 50, 65, 1)]
+
+
+def test_dispatch_does_not_run_if_telemetry_cannot_start(snapshot):
+    worker = SimpleNamespace(provider="codex", run=lambda **kwargs: pytest.fail("untracked dispatch"))
+    with closing(sqlite3.connect(snapshot)) as db, db:
+        db.execute(f"CREATE TABLE {TABLE} (id INTEGER PRIMARY KEY)")
+    with pytest.raises(sqlite3.OperationalError):
+        run_dispatch(snapshot, "0", worker, stage="initial", section_chars=5, task="private")
+
+
+def test_unmatched_audit_prevents_pass_and_linked_audit_counts_once(tmp_path, snapshot):
+    from modules.worker_audit import audit_run
+
+    args = arguments(tmp_path, snapshot) + ["--telemetry-since", EDGE.isoformat()]
+
+    def audited_worker(**kwargs):
+        with audit_run(str(snapshot), "codex", "implementation", "fixture") as audit:
+            audit.finish(model="fixture-model", success=True, error=None, runtime_ms=1,
+                         usage={"input_tokens": 25, "output_tokens": 1})
+        return SimpleNamespace(
+            usage={"input_tokens": 25}, billing_model="fixture-model", success=True,
+            timed_out=False, model_usage=None,
         )
-        # The boundary default must be the merge commit's UTC timestamp.
-        boundary = ns["_parse_ts"](ns["DEFAULT_BOUNDARY"])
-        self.assertEqual(boundary, datetime(2026, 11, 27, 20, 31, 58, tzinfo=timezone.utc))
-        git = shutil.which("git")
-        if git is None:
-            self.skipTest("git not available to cross-check the merge commit")
-        probe = subprocess.run(
-            [git, "-C", str(ROOT), "cat-file", "-e", MERGE_COMMIT],
-            capture_output=True,
-        )
-        if probe.returncode != 0:
-            self.skipTest(f"commit {MERGE_COMMIT} not present in this clone")
-        stamp = subprocess.run(
-            [git, "-C", str(ROOT), "show", "-s", "--format=%cI", MERGE_COMMIT],
-            capture_output=True, text=True, check=True,
-        ).stdout.strip()
-        commit_utc = datetime.fromisoformat(stamp).astimezone(timezone.utc)
-        self.assertEqual(boundary, commit_utc,
-                         "DEFAULT_BOUNDARY in the placeholder must equal the "
-                         "merge commit timestamp in UTC")
+
+    worker = SimpleNamespace(provider="codex", run=audited_worker)
+    run_dispatch(snapshot, "straddler", worker, stage="initial", section_chars=20)
+    prompt = invoke(args, 1)["prompt_size"]
+    assert prompt["historical_audit_attempts"] == 1
+    assert prompt["known_eligible_dispatches"] == 2
+    assert prompt["status"] == "insufficient_coverage"
+    with closing(sqlite3.connect(snapshot)) as db, db:
+        db.execute("DELETE FROM runs WHERE run_kind='implementation_repair'")
+    prompt = invoke(args, 0)["prompt_size"]
+    assert prompt["known_eligible_dispatches"] == 1
 
 
-class PlaceholderScriptTests(unittest.TestCase):
-    def setUp(self):
-        self.ns = _load_placeholder()
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.db = _build_snapshot_db(Path(self.tmp.name) / "snapshot.db")
-
-    def test_placeholder_block_compiles_and_exposes_the_api(self):
-        for name in ("recurrence_before_after", "prompt_size_within_budget",
-                     "evaluate", "main", "_window_ids", "_window_copy", "_parse_ts"):
-            self.assertIn(name, self.ns)
-
-    def test_end_to_end_before_after_recurrence_and_budget(self):
-        out = io.StringIO()
-        with redirect_stdout(out):
-            code = self.ns["main"](["--db", self.db])
-        self.assertEqual(code, 0, "happy-path measurement must pass AC1 and AC2")
-        payload = json.loads(out.getvalue())
-
-        rec = payload["recurrence"]
-        self.assertEqual(rec["before_window_size"], 20)
-        self.assertEqual(rec["after_window_size"], 20)
-        # Before: 20 identical failure reasons on one source -> 19 repeats.
-        self.assertEqual(rec["before"]["failure_events"], 20)
-        self.assertEqual(rec["before"]["repeated"], 19)
-        self.assertEqual(rec["before"]["repeat_rate"], 0.95)
-        # After: 20 distinct reasons -> no repeats.
-        self.assertEqual(rec["after"]["failure_events"], 20)
-        self.assertEqual(rec["after"]["repeated"], 0)
-        self.assertEqual(rec["after"]["repeat_rate"], 0.0)
-        self.assertEqual(rec["repeat_rate_delta"], -0.95)
-        self.assertTrue(rec["sufficient_data"])
-
-        prompt = payload["prompt_size"]
-        self.assertEqual(prompt["lesson_injections"], 3)
-        self.assertFalse(prompt["section_chars_telemetry_available"])  # gap G2
-        self.assertTrue(prompt["within_budget"])
-        self.assertEqual(
-            prompt["max_input_tokens_by_run_kind"]["implementation"]["max_input_tokens"],
-            42000,
-        )
-
-        verdict = payload["verdict"]
-        self.assertTrue(verdict["ac1_repeat_rate_after_lower_than_before"])
-        self.assertTrue(verdict["ac2_prompt_size_within_budget"])
-        self.assertTrue(verdict["passed"])
-
-    def test_window_split_uses_newest_20_per_side(self):
-        ns = self.ns
-        edge = ns["_parse_ts"](ns["DEFAULT_BOUNDARY"])
-        before_ids = ns["_window_ids"](self.db, edge, after=False, window=20)
-        after_ids = ns["_window_ids"](self.db, edge, after=True, window=20)
-        self.assertEqual(len(before_ids), 20)
-        self.assertEqual(len(after_ids), 20)
-        # The extra older experiment must be outside the before window.
-        self.assertNotIn("old-0", before_ids)
-        self.assertTrue(all(i.startswith("before-") for i in before_ids))
-        self.assertTrue(all(i.startswith("after-") for i in after_ids))
-
-    def test_over_budget_section_fails_ac2(self):
-        conn = sqlite3.connect(self.db)
-        try:
-            conn.execute("ALTER TABLE experiments ADD COLUMN lessons_section_chars INTEGER")
-            conn.execute("UPDATE experiments SET lessons_section_chars=800 WHERE id='after-00'")
-            conn.execute("UPDATE experiments SET lessons_section_chars=2000 WHERE id='after-01'")
-            conn.commit()
-        finally:
-            conn.close()
-        prompt = self.ns["prompt_size_within_budget"](self.db)
-        self.assertTrue(prompt["section_chars_telemetry_available"])
-        self.assertEqual(prompt["section_max_chars"], 2000)
-        self.assertEqual(prompt["over_budget_sections"], 1)
-        self.assertFalse(prompt["within_budget"])
-        rec = self.ns["recurrence_before_after"](self.db)
-        verdict = self.ns["evaluate"](rec, prompt)
-        self.assertTrue(verdict["ac1_repeat_rate_after_lower_than_before"])
-        self.assertFalse(verdict["ac2_prompt_size_within_budget"])
-        self.assertFalse(verdict["passed"])
-
-    def test_insufficient_data_yields_no_verdict(self):
-        db = _build_snapshot_db(Path(self.tmp.name) / "small.db", after_n=5)
-        out = io.StringIO()
-        with redirect_stdout(out):
-            code = self.ns["main"](["--db", db])
-        self.assertEqual(code, 1)
-        verdict = json.loads(out.getvalue())["verdict"]
-        self.assertIsNone(verdict["ac1_repeat_rate_after_lower_than_before"])
-        self.assertFalse(verdict["passed"])
-        self.assertIn("insufficient data", verdict["reason"])
-
-    def test_repeated_failure_after_merge_fails_ac1(self):
-        # Same failure reason repeating in the after window -> AC1 fails.
-        conn = sqlite3.connect(self.db)
-        try:
-            conn.execute("UPDATE experiments SET error=? WHERE id LIKE 'after-%'",
-                         (BEFORE_ERROR,))
-            conn.commit()
-        finally:
-            conn.close()
-        rec = self.ns["recurrence_before_after"](self.db)
-        self.assertEqual(rec["after"]["repeat_rate"], 0.95)
-        verdict = self.ns["evaluate"](rec, self.ns["prompt_size_within_budget"](self.db))
-        self.assertFalse(verdict["ac1_repeat_rate_after_lower_than_before"])
-        self.assertFalse(verdict["passed"])
-
-    def test_refuses_the_live_database(self):
-        err = io.StringIO()
-        with redirect_stderr(err):
-            code = self.ns["main"](["--db", "/var/lib/nexus/agent.db"])
-        self.assertEqual(code, 2)
-        self.assertIn("snapshot", err.getvalue())
-
-    def test_parse_ts_handles_z_naive_and_garbage(self):
-        parse = self.ns["_parse_ts"]
-        self.assertEqual(parse("2026-11-27T20:31:58Z"),
-                         datetime(2026, 11, 27, 20, 31, 58, tzinfo=timezone.utc))
-        self.assertEqual(parse("2026-11-27T20:31:58"),
-                         datetime(2026, 11, 27, 20, 31, 58, tzinfo=timezone.utc))
-        self.assertEqual(parse("not a timestamp"),
-                         datetime.fromtimestamp(0, tz=timezone.utc))
+def test_usage_write_failure_is_incomplete_and_preserves_worker_result(snapshot):
+    make_dispatch(snapshot)
+    with closing(sqlite3.connect(snapshot)) as db, db:
+        db.execute(f"""CREATE TRIGGER reject_usage BEFORE UPDATE ON {TABLE}
+                       BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END""")
+    make_dispatch(snapshot, stage="repair")
+    with closing(sqlite3.connect(snapshot)) as db, db:
+        assert db.execute(f"SELECT input_tokens FROM {TABLE} ORDER BY id").fetchall() == [(65,), (None,)]
+        db.execute("DROP TRIGGER reject_usage")
+    make_dispatch(snapshot, stage="repair")
+    with closing(sqlite3.connect(snapshot)) as db:
+        assert db.execute(f"SELECT input_tokens FROM {TABLE} ORDER BY id").fetchall() == [
+            (65,), (None,), (65,),
+        ]
 
 
-if __name__ == "__main__":
-    unittest.main()
+def test_process_death_mid_transaction_and_concurrent_replays(tmp_path, snapshot):
+    from concurrent.futures import ThreadPoolExecutor
+
+    args = arguments(tmp_path, snapshot)
+    completed = subprocess.run(
+        [sys.executable, "-c", """
+import os
+import sys
+from scripts import verify_715_followup as verifier
+cohort_record = verifier.cohort_record
+def crash_after_writes(conn, rows, boundary, block):
+    if block == 2:
+        os._exit(47)
+    return cohort_record(conn, rows, boundary, block)
+verifier.cohort_record = crash_after_writes
+verifier.main(sys.argv[1:])
+""", *args],
+        cwd=ROOT, timeout=15, check=False,
+    )
+    assert completed.returncode == 47
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(invoke, args, 1)
+        second = pool.submit(invoke, args, 1)
+        assert first.result() == second.result()
+    with closing(sqlite3.connect(tmp_path / "cohorts.db")) as db:
+        assert db.execute("SELECT block FROM issue_848_cohorts ORDER BY block").fetchall() == [
+            (0,), (1,), (2,),
+        ]
+
+
+def test_old_snapshot_cannot_change_saved_membership(tmp_path, snapshot):
+    args = arguments(tmp_path, snapshot)
+    cohorts = invoke(args, 1)["recurrence"]["after_blocks"]
+    with closing(sqlite3.connect(snapshot)) as db, db:
+        db.execute("DELETE FROM experiments WHERE id='0'")
+    assert "saved cohort membership" in invoke(args, 2)["error"]
+    with closing(sqlite3.connect(tmp_path / "cohorts.db")) as db:
+        payload = db.execute("SELECT result FROM issue_848_cohorts WHERE block=1").fetchone()[0]
+    assert json.loads(payload)["cohort_id"] == cohorts[0]["cohort_id"]
+
+
+def test_partial_worker_usage_cannot_pass(tmp_path, snapshot):
+    args = arguments(tmp_path, snapshot) + ["--telemetry-since", EDGE.isoformat()]
+    with closing(sqlite3.connect(snapshot)) as db, db:
+        db.execute("DELETE FROM runs WHERE run_kind='implementation_repair'")
+    worker = SimpleNamespace(provider="codex", run=lambda **kwargs: SimpleNamespace(
+        usage={"input_tokens": 25}, billing_model="fixture-model", success=True,
+        timed_out=False, model_usage=None, input_usage_complete=False,
+    ))
+    run_dispatch(snapshot, "straddler", worker, stage="initial", section_chars=20)
+    result = invoke(args, 1)["prompt_size"]
+    assert result["covered_dispatches"] == 0
+    assert result["status"] == "insufficient_coverage"
