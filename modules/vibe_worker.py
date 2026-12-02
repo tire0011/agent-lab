@@ -163,6 +163,7 @@ class VibeWorker:
     """Runs a coding task non-interactively via the ``vibe`` CLI."""
 
     provider = PROVIDER
+    audit_provider = AUDIT_PROVIDER
 
     #: Vibe home/config only; MISTRAL_API_KEY is excluded on purpose (see module doc).
     _EXTRA_ENV_KEYS = frozenset({"VIBE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME"})

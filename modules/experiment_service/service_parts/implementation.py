@@ -16,6 +16,7 @@ from modules.experiment_lessons import (
     note_experiment_finished,
 )
 from modules.central_logging import ExperimentLogger
+from modules.implementation_dispatch import run_dispatch
 from modules.codex_worker import CodexResult
 from modules.coding_provider import (
     build_worker,
@@ -379,9 +380,11 @@ class ImplementationMixin:
         )
         implementation_prompt = _build_direct_implementation_prompt(experiment.goal)
         # #715: matching lessons from earlier failed-then-fixed runs ride along.
+        base_prompt = implementation_prompt
         implementation_prompt, implementation_lesson_ids = self._with_lessons_section(
-            implementation_prompt, experiment
+            base_prompt, experiment
         )
+        section_chars = max(0, len(implementation_prompt) - len(base_prompt) - 2)
         if github_work_tracking is not None:
             implementation_prompt = self._merge_current_main(worktree_path, elog) + implementation_prompt
         implementation_task_id = uuid.uuid4().hex
@@ -414,7 +417,8 @@ class ImplementationMixin:
         # #715: the lessons in the prompt are only tracked once they are actually
         # sent to the worker (provider setup above can still fail).
         self._mark_lessons_sent(experiment_id, implementation_lesson_ids)
-        implementation_result: CodexResult = worker.run(
+        implementation_result: CodexResult = run_dispatch(
+            self.db_path, experiment_id, worker, stage="initial", section_chars=section_chars,
             task=implementation_prompt,
             working_dir=worktree_path,
             sandbox="workspace-write",
@@ -491,7 +495,8 @@ class ImplementationMixin:
                 implementation_provider=implementation_provider,
             )
             live_usage, live_state = self._live_worker_usage_callback(experiment_id, elog)
-            implementation_result = worker.run(
+            implementation_result = run_dispatch(
+                self.db_path, experiment_id, worker, stage="local_fallback", section_chars=section_chars,
                 task=implementation_prompt,
                 working_dir=worktree_path,
                 sandbox="workspace-write",
@@ -543,7 +548,8 @@ class ImplementationMixin:
                 implementation_provider=implementation_provider,
             )
             live_usage, live_state = self._live_worker_usage_callback(experiment_id, elog)
-            implementation_result = worker.run(
+            implementation_result = run_dispatch(
+                self.db_path, experiment_id, worker, stage="provider_retry", section_chars=section_chars,
                 task=implementation_prompt,
                 working_dir=worktree_path,
                 sandbox="workspace-write",
@@ -754,11 +760,12 @@ class ImplementationMixin:
             live_usage, live_state = self._live_worker_usage_callback(experiment_id, elog)
             # A repair coder is a paid coder too: it sees the same suggestion (#636)
             # and the same lessons section (#715) as the first attempt.
-            repair_prompt, repair_lesson_ids = self._with_lessons_section(
-                _build_repair_implementation_prompt(result.goal, feedback), result
-            )
+            base_repair_prompt = _build_repair_implementation_prompt(result.goal, feedback)
+            repair_prompt, repair_lesson_ids = self._with_lessons_section(base_repair_prompt, result)
             self._mark_lessons_sent(experiment_id, repair_lesson_ids)
-            repair_result = worker.run(
+            repair_result = run_dispatch(
+                self.db_path, experiment_id, worker, stage="repair",
+                section_chars=max(0, len(repair_prompt) - len(base_repair_prompt) - 2),
                 task=with_model_written_tests(
                     repair_prompt,
                     getattr(result, "model_written_tests", None),

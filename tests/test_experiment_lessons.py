@@ -759,13 +759,14 @@ def test_timing_repair_prompt_includes_lessons_section(tmp_path):
     try:
         lesson_id = _seed_lesson(db, 1, keyword="monotonic", files=["tests/test_timing.py"])
         experiment = service.create_experiment("GitHub Issue #730: drift-only test failure")
-        task, ids = service._timing_repair_prompt(
+        task, ids, section_chars = service._timing_repair_prompt(
             experiment, ["tests/test_timing.py::test_budget"], {"tests/test_timing.py::test_budget": "tail"},
             "250", ["tests/test_timing.py"], ("tests/test_timing.py",),
         )
         assert LESSONS_SECTION_TITLE in task
         assert "monotonic" in task
         assert ids == [lesson_id]
+        assert section_chars == len(task[task.index(LESSONS_SECTION_TITLE):])
     finally:
         service.close()
 

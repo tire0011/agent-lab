@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -155,6 +157,15 @@ class TimingCheckVerificationTests(unittest.TestCase):
             )
         self.assertEqual(len(self.worker_tasks), 1)
         self.assertIn(HINT, self.worker_tasks[0])
+        with closing(sqlite3.connect(self.service.db_path)) as db:
+            self.assertEqual(
+                db.execute(
+                    "SELECT stage, input_tokens, usage_complete FROM implementation_dispatches "
+                    "WHERE experiment_id = ?",
+                    (experiment_id,),
+                ).fetchall(),
+                [("repair", None, 0)],
+            )
 
     def test_check_error_gives_needs_review(self) -> None:
         with patch("modules.timing_check.run_timing_check", return_value="error") as check:

@@ -76,6 +76,8 @@ class WorkerResult:
     billing_model: str | None = None
     model_usage: dict[str, dict[str, int]] | None = None
     subscription: bool = False
+    # Workers issuing several requests can explicitly flag an incomplete total.
+    input_usage_complete: bool | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
