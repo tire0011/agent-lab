@@ -94,7 +94,10 @@ def test_entry_point_and_catch_up_after_pending_block(tmp_path, snapshot):
 
     with closing(sqlite3.connect(snapshot)) as db, db:
         db.execute("UPDATE experiments SET status='failed', ended_at=? WHERE id='0'", (stamp(1),))
-    for stage in ("initial", "repair", "local_fallback", "provider_retry"):
+    for stage in (
+        "initial", "repair", "local_fallback", "provider_retry",
+        "timing_local_repair", "local_review_fix",
+    ):
         make_dispatch(snapshot, stage=stage)
     # A pre-boundary dispatch is out of scope even though its experiment is present.
     make_dispatch(snapshot, section=2000)
@@ -109,7 +112,7 @@ def test_entry_point_and_catch_up_after_pending_block(tmp_path, snapshot):
     assert [row["experiment_ids"] for row in result["recurrence"]["after_blocks"]] == [
         [str(i) for i in range(20)], [str(i) for i in range(20, 40)],
     ]
-    assert result["prompt_size"]["covered_dispatches"] == 4
+    assert result["prompt_size"]["covered_dispatches"] == 6
     assert invoke(args, 0) == result
     with closing(sqlite3.connect(tmp_path / "cohorts.db")) as ledger:
         assert ledger.execute("SELECT COUNT(*) FROM issue_848_cohorts").fetchone() == (3,)

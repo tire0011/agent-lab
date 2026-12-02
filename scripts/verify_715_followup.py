@@ -257,7 +257,10 @@ def prompt_size_within_budget(boundary, telemetry_since, historical, dispatches,
     for stamp, row in dispatches:
         if stamp < boundary:
             continue
-        if row["stage"] not in {"initial", "local_fallback", "provider_retry", "repair"}:
+        if row["stage"] not in {
+            "initial", "local_fallback", "provider_retry", "repair",
+            "timing_local_repair", "local_review_fix",
+        }:
             raise ValueError(f"{TABLE}: unknown stage (row {row['id']})")
         section = row["section_chars"]
         tokens = row["input_tokens"]

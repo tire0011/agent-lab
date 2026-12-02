@@ -7,7 +7,8 @@
   `failure_recurrence_stats`. Compare each post-deployment block to the same
   baseline. The report includes event and repeat counts, rates, and the change
   in rate. It compares exact fractions before rounding displayed rates.
-- M2 checks every initial, repair, local fallback, and provider retry dispatch
+- M2 checks every initial, repair, local fallback, provider retry, local timing
+  repair, and local review fix dispatch
   started at or after the verified production boundary by default. Each must have a
   lesson section of at most `LESSONS_SECTION_MAX_CHARS` (1,600 characters,
   including its heading) and observed input tokens within the approved
@@ -151,7 +152,7 @@ provides the rollout record and approved worker/model limits.
 ## Results log
 
 The supplied snapshot contained 407 experiments. The first recorded #715
-lesson injection was `2026-11-28T00:13:11.417372+00:00`. There were 37 known
+lesson injection was `2026-11-28T00:13:11.417372+00:00`. There were 38 known
 implementation or repair audit attempts at or after that injection and zero
 instrumented dispatches. The injection establishes that #715 was active by
 that timestamp. The snapshot did not establish the production activation

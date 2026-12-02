@@ -130,6 +130,7 @@ def retry(tmp_path, monkeypatch):
     tracking.publish_final_tree.side_effect = publish
     elog = Mock()
     experiments = SimpleNamespace(
+        db_path=fx.db_path,
         get_experiment_logger=lambda _id: elog,
         get_experiment=lambda _id: SimpleNamespace(goal="Fix values", plan=None),
         test_command=["{python}", "-m", "unittest", "discover", "-s", "tests"],
@@ -148,6 +149,7 @@ def retry(tmp_path, monkeypatch):
     initiative = fx.service()
     candidate = Candidate(KIND_ISSUE, "748", "Fix values", REVIEW_RETRY_REASON, {"body": "Issue body"})
     yield SimpleNamespace(
+        db_path=fx.db_path,
         root=root, head=head, initiative=initiative, candidate=candidate, tracking=tracking,
         controller=fx.controller, llama=llama, paid_review=paid_review, other_reviewer=other_reviewer,
         adoption=adoption, elog=elog,
@@ -180,6 +182,10 @@ def test_green_local_fix_goes_straight_to_same_reviewer(retry):
     assert event(retry)["findings_covered"] == [1, 2]
     assert event(retry)["tests_passed"]
     assert event(retry)["rounds"] == 1
+    with sqlite3.connect(retry.db_path) as db:
+        assert db.execute(
+            "SELECT stage, worker, input_tokens, usage_complete FROM implementation_dispatches"
+        ).fetchall() == [("local_review_fix", "local", None, 0)]
 
 
 @pytest.mark.parametrize(("answer", "tail", "covered", "tests_passed"), [

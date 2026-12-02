@@ -55,7 +55,9 @@ def run_dispatch(db_path, experiment_id, worker, *, stage, section_chars, **kwar
         result = worker.run(**kwargs)
     finally:
         _active_dispatch.reset(context)
-    usage = result.usage or {}
+    usage = getattr(result, "usage", None)
+    if not isinstance(usage, dict):
+        usage = {}
     tokens = usage.get("input_tokens")
     if provider == "claude":
         counters = (tokens, usage.get("cache_read_input_tokens", 0),
@@ -67,7 +69,9 @@ def run_dispatch(db_path, experiment_id, worker, *, stage, section_chars, **kwar
     if not isinstance(model, str) or not model.strip() or (model_usage and set(model_usage) != {model}):
         model = None
     complete = (
-        result.success and not result.timed_out
+        tokens is not None and model is not None
+        and getattr(result, "success", None) is True
+        and getattr(result, "timed_out", None) is False
         and getattr(result, "input_usage_complete", None) is not False
     )
     try:

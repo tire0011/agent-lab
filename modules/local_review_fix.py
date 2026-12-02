@@ -18,6 +18,7 @@ from modules.experiment_evaluation import ChangedFiles, evaluate_implementation
 from modules.experiment_handover import HANDOVER_HEADING
 from modules.experiment_service import _DEFAULT_TEST_COMMAND_KEY, _TEST_COMMANDS, _utcnow_iso
 from modules.github_work_tracking import MergeForbiddenError
+from modules.implementation_dispatch import run_dispatch
 from modules.llama_cpp_client import LlamaCppClient
 from modules.local_coding_worker import LocalCodingWorker
 from modules.local_file_localizer import hint_line
@@ -129,6 +130,7 @@ def _repair(adoption, tree, head, base, summary, experiment_id, elog, remaining,
         f"({number}) {text}" for number, text, _ in findings
     )
     task = f"{goal}\n{hint_line(paths)}\n\n{HANDOVER_HEADING}\nBranch diff:\n{branch_diff}"
+    base_task_length = len(task)
     service = adoption.experiment_service
     # #715: the local review-fix coding call gets the same matching lessons
     # section as every other coding run; the ids are marked sent right before
@@ -166,7 +168,9 @@ def _repair(adoption, tree, head, base, summary, experiment_id, elog, remaining,
                 mark_sent(experiment_id, review_fix_lesson_ids)
             except Exception:  # noqa: BLE001 - bookkeeping only
                 logger.warning("local review fix: could not track lesson injection", exc_info=True)
-        result = worker.run(
+        result = run_dispatch(
+            service.db_path, experiment_id, worker, stage="local_review_fix",
+            section_chars=max(0, len(task) - base_task_length - 2),
             task=task + feedback, working_dir=str(tree), sandbox="workspace-write",
             timeout_seconds=budget, experiment_logger=elog, phase="local_review_fix",
         )

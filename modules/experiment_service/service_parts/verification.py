@@ -22,6 +22,7 @@ logger = logging.getLogger("modules.experiment_service")
 from modules.central_logging import ExperimentLogger, sanitize_command
 from modules.experiment_evaluation import parse_git_status_short
 from modules.github_work_tracking import failing_test_names
+from modules.implementation_dispatch import run_dispatch
 from modules.review_size_stats import DiffSize, parse_numstat
 from modules.redaction import redact_outbound
 from modules.run_store import get_setting, replace_failure_triage, set_setting
@@ -765,7 +766,7 @@ class VerificationMixin:
         # #715: the timing-repair coding call gets the same matching lessons
         # section as the implementation call (the flagged tests and the changed
         # files are its target files).
-        task, timing_lesson_ids = self._timing_repair_prompt(
+        task, timing_lesson_ids, section_chars = self._timing_repair_prompt(
             self.get_experiment(experiment_id), flagged, drift_tails, drift_ms, changed, likely
         )
         elog.info(
@@ -799,7 +800,9 @@ class VerificationMixin:
                 )
                 # #715: tracked only when the prompt is actually sent to the worker.
                 self._mark_lessons_sent(experiment_id, timing_lesson_ids)
-                result = worker.run(
+                result = run_dispatch(
+                    self.db_path, experiment_id, worker,
+                    stage="timing_local_repair", section_chars=section_chars,
                     task=task + feedback, working_dir=worktree_path, sandbox="workspace-write",
                     timeout_seconds=remaining, experiment_logger=elog,
                     phase=TIMING_LOCAL_REPAIR_PHASE,
@@ -923,16 +926,16 @@ class VerificationMixin:
     def _timing_repair_prompt(
         self, experiment: Any, flagged: list[str], tails: dict[str, str], drift_ms: str,
         changed: list[str], likely: tuple[str, ...],
-    ) -> tuple[str, list[str]]:
+    ) -> tuple[str, list[str], int]:
         """The timing-repair task plus the matching lessons section (#715).
 
-        Returns ``(task, sent_lesson_ids)``; the ids are tracked by the caller
-        right before the worker is dispatched.
+        Returns the task, lesson IDs and rendered section length.
         """
         task = self._timing_repair_task(flagged, tails, drift_ms, changed, likely)
-        return self._with_lessons_section(
+        prompt, lesson_ids = self._with_lessons_section(
             task, experiment, extra_files=likely, extra_text=" ".join(flagged)
         )
+        return prompt, lesson_ids, max(0, len(prompt) - len(task) - 2)
 
 
     @staticmethod
