@@ -26,6 +26,11 @@ DEFAULT_RETENTION_DAYS = 5
 # produces a reviewable commit; the rest is picked up by the next poll.
 MAX_DELETIONS_PER_POLL = 500
 
+# Prune at most once per interval: files age past the window one at a time, so
+# pruning on every poll made one commit per file. Once a day gives one commit.
+PRUNE_INTERVAL = timedelta(days=1)
+LAST_PRUNE_SETTING = "mailbox_last_prune_at"
+
 # Outbox names built by ``_outbox_filename`` start with a ``YYYYMMDDHHMMSS`` stamp.
 _TIMESTAMP_PREFIX_LENGTH = 14
 

@@ -390,6 +390,29 @@ class PruneCommitTests(_MailboxRepoFixture, unittest.TestCase):
 
         self.assertEqual(self._commit_count(), after_first)
 
+    def test_prunes_at_most_once_a_day(self):
+        first = self._outbox_file(days_ago=30)
+        _git(self.repo, "add", "-A")
+        _git(self.repo, "commit", "-m", "add outbox")
+
+        with patch.dict(os.environ, {retention.ENV_RETENTION_DAYS: "5"}):
+            processor = self._processor()
+            processor.prune_old_messages(now=NOW)
+            self.assertFalse(first.exists())
+            self.outbox.mkdir(exist_ok=True)
+            second = self._outbox_file(days_ago=6, suffix="command-def")
+            _git(self.repo, "add", "-A")
+            _git(self.repo, "commit", "-m", "another")
+            before = self._commit_count()
+
+            processor.prune_old_messages(now=NOW + timedelta(hours=23))
+            self.assertTrue(second.exists())
+            self.assertEqual(self._commit_count(), before)
+
+            processor.prune_old_messages(now=NOW + timedelta(hours=24))
+            self.assertFalse(second.exists())
+            self.assertEqual(self._commit_count(), before + 1)
+
     def test_dry_run_deletes_nothing(self):
         old = self._outbox_file(days_ago=30)
         _git(self.repo, "add", "-A")
