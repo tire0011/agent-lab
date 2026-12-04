@@ -659,14 +659,39 @@ class MailboxProcessor:
         normal poll after pending commits were retried (files still needed to finalize
         a commit are protected). Deletions are committed with explicit pathspecs and
         pushed by the poll's existing sync; a pass with nothing to prune commits
-        nothing."""
+        nothing. Runs at most once a day, so everything due goes in one commit."""
+        from datetime import datetime, timezone
+
+        from modules.run_store import get_setting, set_setting
+
         from . import retention
+
+        now = now or datetime.now(timezone.utc)
+        last = get_setting(self.conn, retention.LAST_PRUNE_SETTING)
+        if last:
+            try:
+                if now - datetime.fromisoformat(last) < retention.PRUNE_INTERVAL:
+                    return retention.PruneResult()
+            except ValueError:
+                pass  # unreadable stamp: prune now and overwrite it
 
         days = retention.retention_days()
         plan = retention.plan_prune(
             self.conn, inbox=self.inbox, outbox=self.outbox, days=days, now=now,
         )
-        if not plan or self.dry_run:
+        if self.dry_run:
+            return plan
+
+        def _mark_done() -> None:
+            # A truncated pass leaves a backlog: let the next poll continue it.
+            if not plan.truncated:
+                set_setting(
+                    self.conn, retention.LAST_PRUNE_SETTING, now.isoformat(),
+                    updated_at=now.isoformat(),
+                )
+
+        if not plan:
+            _mark_done()
             return plan
 
         notices: list[Path] = []
@@ -695,6 +720,7 @@ class MailboxProcessor:
         ):
             logger.warning("mailbox prune could not be committed")
         else:
+            _mark_done()
             logger.info(
                 "Mailbox pruned %s (protected=%d truncated=%s)",
                 plan.summary(), plan.protected, plan.truncated,
