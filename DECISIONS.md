@@ -675,6 +675,32 @@ Decision log for architecture and operating choices.
   built. It replaces `is_memory_eligible_event()`; the `memory_search` tool
   surface stays the same.
 
+### D-029: `NEXUS_LOCAL_SR_GRAMMAR` stays on by default (#707 probe numbers)
+
+- Status: Accepted
+- Decision: the shipped default of `NEXUS_LOCAL_SR_GRAMMAR` remains `1`
+  (`DEFAULT_SR_GRAMMAR` in `modules/sr_grammar.py`, pinned by
+  `tests/test_issue_707_sr_grammar_probe.py`). The #707 rule - flip to off
+  only when tok/s drops more than 20% without a higher pass rate - did not
+  trigger.
+- Why: the fixed hunk replay set (#649, first merged paid experiments with a
+  base commit) was replayed twice with the same seed (greedy, one sample)
+  against the production DB snapshot on the local qwen2.5-coder-7b server,
+  once with the grammar off and once on, via `scripts/sr_grammar_probe.py`
+  with incremental `--out` records. Measured over 16 finished units
+  (10 off / 6 on; run interrupted, resumable):
+  - `format_round_rate`: 0.6667 off vs 0.75 on - the "at least 50% lower"
+    target was NOT met on this sample;
+  - `unit_pass_rate`: 0.10 off vs 0.1667 on - higher with the grammar;
+  - `generation_tokens_per_second`: 2.516 off vs 2.596 on - no drop
+    (-3.2%, i.e. slightly faster), far inside the 20% budget.
+- Evidence: `docs/measurements/707_sr_grammar_probe.md`;
+  `scripts/sr_grammar_probe.py --compare` verdict; numbers to be posted on
+  #637 and #694.
+- Revisit if: a larger replay sample shows a >20% tok/s drop without a
+  higher pass rate; `grammar_default_verdict()` in `modules/sr_grammar.py`
+  implements the rule.
+
 ## Under evaluation
 
 ### D-007: Replace unnecessary custom orchestration with OpenAI Agents SDK patterns
