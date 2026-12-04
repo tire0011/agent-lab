@@ -47,6 +47,43 @@ from modules.task_orchestrator_parts.core import (
 )
 logger = logging.getLogger("modules.task_orchestrator")
 
+_GITHUB_READ_TOOLS = ("list_", "get_", "search_", "issue_read")
+
+
+def _github_write_done(observations: list[dict[str, Any]]) -> str | None:
+    """The GitHub MCP tool of the last successful write in *observations*."""
+    done = None
+    for observation in observations:
+        if not isinstance(observation, dict) or observation.get("operation") != "github_mcp_call":
+            continue
+        result = observation.get("result")
+        args = observation.get("args") if isinstance(observation.get("args"), dict) else {}
+        tool = str(args.get("tool") or "")
+        if isinstance(result, dict) and result.get("success") and tool and not tool.startswith(_GITHUB_READ_TOOLS):
+            done = tool
+    return done
+
+
+def _step_limit_issue_result(session_id: str, observations: list[dict[str, Any]]) -> TaskDecision:
+    tool = _github_write_done(observations)
+    if tool is not None:
+        return TaskDecision(
+            action=ACTION_ANSWER,
+            reason=f"step limit reached after the GitHub action {tool}; the issue work is done",
+            message=f"Done on GitHub ({tool}).",
+            observations=observations,
+            session_id=session_id,
+        )
+    return TaskDecision(
+        action=ACTION_NEW_EXPERIMENT,
+        reason="step limit reached on an issue; the coder continues from these findings",
+        message="",
+        observations=observations,
+        session_id=session_id,
+        experiment_handover=experiment_handover(None, observations) or None,
+        complexity="large",
+    )
+
 
 class ControllerLoopMixin:
     """Controller turn loop and answer parsing methods of :class:`NexusTaskOrchestrator`."""
@@ -731,6 +768,15 @@ class ControllerLoopMixin:
             return result
 
         self._log_result_reuse(session.id, observations, redundant_requests)
+        if getattr(session, "source_type", None) == "issue":
+            # 2026-12-04: on an issue the step limit used to end as a
+            # clarification nobody answers, and the issue was picked again
+            # (#707 15 times, #891 10 times, no work done). A GitHub action
+            # already taken finishes the run; otherwise the coder gets the
+            # findings and does the work in an experiment.
+            result = _step_limit_issue_result(session.id, observations)
+            self._persist_final(session.id, task, result)
+            return result
         result = TaskDecision(
             action=ACTION_CLARIFICATION,
             reason="local orchestrator reached its bounded decision-step limit",
