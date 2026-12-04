@@ -443,9 +443,10 @@ class LocalReplayVariantStats(BaseModel):
 
 
 class LocalReplayUnitVariantStats(BaseModel):
-    """Hunk-level replay aggregates for one prompt variant (#649)."""
+    """Hunk-level replay aggregates for one prompt variant and host (#649, #858)."""
 
     prompt_variant: str
+    host: str = "vm"
     experiments: int = 0
     units: int
     running: int = 0

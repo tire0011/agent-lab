@@ -1211,7 +1211,10 @@ def _migrate_local_replays(conn: sqlite3.Connection) -> None:
             prompt_tokens INTEGER NOT NULL DEFAULT 0,
             cached_tokens INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL,
-            UNIQUE(experiment_id, file, symbol, prompt_variant)
+            -- #858: 'vm' (the local model on this VM) or 'home-gpu' (the
+            -- owner's PC); one row per (experiment, file, symbol, variant, host).
+            host TEXT NOT NULL DEFAULT 'vm',
+            UNIQUE(experiment_id, file, symbol, prompt_variant, host)
         );
 
         CREATE INDEX IF NOT EXISTS idx_local_replay_units_variant
@@ -1257,6 +1260,8 @@ def _migrate_local_replays(conn: sqlite3.Connection) -> None:
         ("sr_grammar", "INTEGER NULL"),
         ("format_rounds", "INTEGER NOT NULL DEFAULT 0"),
         ("generation_tokens_per_second", "REAL NULL"),
+        # #858: which host produced the unit ('vm' or 'home-gpu').
+        ("host", "TEXT NOT NULL DEFAULT 'vm'"),
     ):
         if column not in unit_columns:
             conn.execute(f"ALTER TABLE local_replay_units ADD COLUMN {column} {ddl}")
@@ -1283,6 +1288,7 @@ def _migrate_local_replays(conn: sqlite3.Connection) -> None:
         if column not in existing:
             conn.execute(f"ALTER TABLE local_replays ADD COLUMN {column} {ddl}")
     _widen_local_replays_status_check(conn)
+    _widen_local_replay_units_unique(conn)
 
 
 _LOCAL_REPLAYS_OLD_CHECK = "CHECK (status IN ('pending', 'scored', 'no_tests', 'error'))"
@@ -1322,6 +1328,56 @@ def _widen_local_replays_status_check(conn: sqlite3.Connection) -> None:
             conn.execute("DROP TABLE local_replays_pre_667")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_local_replays_created_at ON local_replays(created_at)"
+            )
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+
+
+_LOCAL_REPLAY_UNITS_OLD_UNIQUE = "UNIQUE(experiment_id, file, symbol, prompt_variant)"
+_LOCAL_REPLAY_UNITS_NEW_UNIQUE = "UNIQUE(experiment_id, file, symbol, prompt_variant, host)"
+
+
+def _widen_local_replay_units_unique(conn: sqlite3.Connection) -> None:
+    """#858: one ``local_replay_units`` row per (experiment, file, symbol, variant, host).
+
+    A table created before #858 carries ``UNIQUE(experiment_id, file, symbol,
+    prompt_variant)`` without the ``host`` column, so a home-GPU row could
+    never coexist with the VM row of the same unit. SQLite cannot alter a
+    UNIQUE constraint, so - exactly like :func:`_widen_local_replays_status_check`
+    - the table is rebuilt from its own stored definition (which includes every
+    column added since, ``host`` among them) with only the constraint widened;
+    all rows are copied. Idempotent, and re-checked inside the write transaction
+    so concurrent openers rebuild at most once.
+    """
+    def table_sql() -> str:
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='local_replay_units'"
+        ).fetchone()
+        return str(row[0]) if row and row[0] else ""
+
+    if _LOCAL_REPLAY_UNITS_OLD_UNIQUE not in table_sql():
+        return
+    if conn.in_transaction:
+        conn.commit()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        sql = table_sql()
+        if _LOCAL_REPLAY_UNITS_OLD_UNIQUE in sql and _LOCAL_REPLAY_UNITS_NEW_UNIQUE not in sql:
+            columns = ", ".join(
+                f'"{row[1]}"' for row in conn.execute("PRAGMA table_info(local_replay_units)")
+            )
+            conn.execute("ALTER TABLE local_replay_units RENAME TO local_replay_units_pre_858")
+            conn.execute(sql.replace(_LOCAL_REPLAY_UNITS_OLD_UNIQUE, _LOCAL_REPLAY_UNITS_NEW_UNIQUE))
+            conn.execute(
+                f"INSERT INTO local_replay_units ({columns}) "
+                "SELECT {columns} FROM local_replay_units_pre_858".format(columns=columns)
+            )
+            conn.execute("DROP TABLE local_replay_units_pre_858")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_local_replay_units_variant "
+                "ON local_replay_units(prompt_variant, created_at)"
             )
         conn.execute("COMMIT")
     except BaseException:

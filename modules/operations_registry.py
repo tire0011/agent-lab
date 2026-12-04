@@ -851,9 +851,10 @@ class OperationsRegistry:
             )
         for stats in summary.get("unit_variants", []):
             # #649: hunk-level units; completion = finished inside the worker time limit.
+            # #858: the summary groups by host as well ('vm' or 'home-gpu').
             completion, rate = stats.get("completion_rate"), stats.get("unit_pass_rate")
             lines.append(
-                f"hunk variant {stats['prompt_variant']}: {stats['units']} units from "
+                f"hunk variant {stats['prompt_variant']} [{stats.get('host', 'vm')}]: {stats['units']} units from "
                 f"{stats.get('experiments', 0)} experiments, finished in time "
                 f"{stats.get('completed', 0)}/{stats['units']}"
                 + (f" ({completion:.0%})" if completion is not None else "")
