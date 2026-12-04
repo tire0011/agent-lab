@@ -122,6 +122,20 @@ seconds: <float>
   extra front-matter key in a reply (a `kind` echo included) is ignored by
   the collector.
 
+**`hunk_replay` jobs (#858)** - `scripts/hunk_replay.py --via home-gpu <experiment
+id>...` sends one `hunk_replay` job per hunk case (the merged diff's non-test
+Python hunks grouped by innermost symbol, at most 5 per experiment). The
+payload is the micro-task prompt plus the base commit id **only** - no file
+content or other repo data leaves the VM; the PC works from its own clone at
+that base commit. The answer body is the edit as SEARCH/REPLACE blocks
+(`modules/local_edit_format.py`). `scripts/hunk_replay.py --collect` applies
+each answered edit in a temporary worktree at the base commit, runs the case's
+merged tests and writes the normal `local_replay_units` row with
+`host='home-gpu'` (unanswered jobs write no row; a malformed reply writes a
+format-failure row). The `unit_variants` summary of `GET /local-replays` and
+`local_replays_list` groups by `host`, so `vm` and `home-gpu` rows of the same
+unit sit side by side.
+
 **Collection** - `collect_replies` runs in the mailbox poll when
 `NEXUS_HOME_GPU=1`. It matches each outbox reply's `reply_to` to a `queued`
 `home_gpu_jobs` row and, in one transaction, claims the row (`answered` with

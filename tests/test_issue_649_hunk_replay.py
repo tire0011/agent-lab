@@ -545,7 +545,7 @@ class ReadSideTests(unittest.TestCase):
         registry = OperationsRegistry(experiment_service=MagicMock(), db_path=fx.db_path)
         self.addCleanup(registry.close)
         text = "\n".join(registry.execute("local_replays_list", {"limit": 2}).output_lines)
-        self.assertIn("hunk variant good: 2 units from 1 experiments, finished in time 2/2 (100%)", text)
+        self.assertIn("hunk variant good [vm]: 2 units from 1 experiments, finished in time 2/2 (100%)", text)
         self.assertIn("tests passed 1/2 (50%)", text)
 
 

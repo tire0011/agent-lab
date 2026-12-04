@@ -682,7 +682,7 @@ class ReadToolTests(unittest.TestCase):
         text = "\n".join(result.output_lines)
         self.assertIn("variant baseline: 6 replays, 4 scored, tests 8/10 (80%)", text)
         self.assertIn("all tests passed in 1/4 (25%)", text)
-        self.assertIn("hunk variant baseline: 3 units from 1 experiments, finished in time 2/3 (67%), "
+        self.assertIn("hunk variant baseline [vm]: 3 units from 1 experiments, finished in time 2/3 (67%), "
                       "timeouts 1", text)
 
 

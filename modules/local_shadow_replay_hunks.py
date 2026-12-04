@@ -82,6 +82,10 @@ UNIT_TIMEOUT = "timeout"
 UNIT_ERROR = "error"
 UNIT_LOCAL_TOO_SLOW = lsr.STATUS_LOCAL_TOO_SLOW
 
+#: Which host produced a unit row: the VM's local model or the owner's home GPU (#858).
+HOST_VM = "vm"
+HOST_HOME_GPU = "home-gpu"
+
 RUN_RUNNING = "running"
 RUN_DONE = "done"
 RUN_NO_UNITS = "no_units"
@@ -572,7 +576,9 @@ def _read_text(root: str, rel: str) -> str:
 
 # ---- storage -----------------------------------------------------------------
 
-_UNIT_KEY = "experiment_id=? AND file=? AND symbol=? AND prompt_variant=?"
+# #858: the unit key includes the host, so a home-GPU row and the VM row of the
+# the same unit coexist and the summaries can group by host.
+_UNIT_KEY = "experiment_id=? AND file=? AND symbol=? AND prompt_variant=? AND host=?"
 
 
 def _run_row(conn: sqlite3.Connection, experiment_id: str, variant: str) -> sqlite3.Row | None:
@@ -601,13 +607,13 @@ def _finish_run(conn: sqlite3.Connection, experiment_id: str, variant: str, stat
 
 
 def _claim_unit(conn: sqlite3.Connection, experiment_id: str, variant: str, unit: HunkUnit,
-                model: str) -> bool:
+                model: str, *, host: str = HOST_VM) -> bool:
     """True when this unit should run now; finished units and spent retries say False.
 
     Only the holder of the global replay lease calls this, so a ``running``
     row always belongs to a process that stopped before finishing it.
     """
-    key = (experiment_id, unit.file, unit.symbol, variant)
+    key = (experiment_id, unit.file, unit.symbol, variant, host)
     conn.execute("BEGIN IMMEDIATE")
     try:
         row = conn.execute(f"SELECT status, attempts FROM local_replay_units WHERE {_UNIT_KEY}", key).fetchone()
@@ -617,8 +623,8 @@ def _claim_unit(conn: sqlite3.Connection, experiment_id: str, variant: str, unit
             return False
         if row is None:
             conn.execute(
-                "INSERT INTO local_replay_units (experiment_id, file, symbol, prompt_variant, model, "
-                "status, attempts, created_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?)",
+                "INSERT INTO local_replay_units (experiment_id, file, symbol, prompt_variant, host, "
+                "model, status, attempts, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)",
                 (*key, model, UNIT_RUNNING, now),
             )
         elif int(row["attempts"] or 0) >= MAX_UNIT_ATTEMPTS:
@@ -671,7 +677,7 @@ def _copy_log_fields(outcome: UnitOutcome, log: UnitLogger) -> None:
 
 
 def _store_unit(conn: sqlite3.Connection, experiment_id: str, variant: str, unit: HunkUnit,
-                outcome: UnitOutcome) -> None:
+                outcome: UnitOutcome, *, host: str = HOST_VM) -> None:
     conn.execute(
         "UPDATE local_replay_units SET status=?, applied=?, compiled=?, has_tests=?, tests_passed=?, "
         "tests_total=?, tests_ok=?, overlap=?, seconds=?, rounds=?, prompt_tokens=?, cached_tokens=?, "
@@ -685,7 +691,7 @@ def _store_unit(conn: sqlite3.Connection, experiment_id: str, variant: str, unit
          (None if outcome.generation_tokens_per_second is None
           else round(float(outcome.generation_tokens_per_second), 3)),
          outcome.error[:lsr._MAX_ERROR_CHARS] if outcome.error else None, lsr._iso(lsr._utcnow()),
-         experiment_id, unit.file, unit.symbol, variant, UNIT_RUNNING),
+         experiment_id, unit.file, unit.symbol, variant, host, UNIT_RUNNING),
     )
 
 
@@ -698,16 +704,19 @@ def _unit_dict(row: sqlite3.Row) -> dict[str, Any]:
     return data
 
 
-def stored_units(conn: sqlite3.Connection, experiment_id: str, variant: str) -> list[dict[str, Any]]:
+def stored_units(conn: sqlite3.Connection, experiment_id: str, variant: str, *,
+                 host: str = HOST_VM) -> list[dict[str, Any]]:
     return [_unit_dict(row) for row in conn.execute(
-        "SELECT * FROM local_replay_units WHERE experiment_id=? AND prompt_variant=? ORDER BY id",
-        (experiment_id, variant),
+        "SELECT * FROM local_replay_units WHERE experiment_id=? AND prompt_variant=? AND host=? "
+        "ORDER BY id",
+        (experiment_id, variant, host),
     ).fetchall()]
 
 
-def _summary(conn: sqlite3.Connection, experiment_id: str, variant: str, ran: int) -> dict[str, Any]:
+def _summary(conn: sqlite3.Connection, experiment_id: str, variant: str, ran: int, *,
+             host: str = HOST_VM) -> dict[str, Any]:
     run = _run_row(conn, experiment_id, variant)
-    units = stored_units(conn, experiment_id, variant)
+    units = stored_units(conn, experiment_id, variant, host=host)
     return {
         "experiment_id": experiment_id, "prompt_variant": variant,
         "status": run["status"] if run is not None else RUN_RUNNING,
@@ -934,17 +943,19 @@ def next_hunk_candidate(conn: sqlite3.Connection, variant: str) -> str | None:
 # ---- read side ---------------------------------------------------------------
 
 def unit_variant_summary(*, db_path: str = DEFAULT_DB_PATH) -> list[dict[str, Any]]:
-    """Per prompt variant: completion, timeouts, pass rate, overlap and token cost of the units.
+    """Per prompt variant **and host** (#858): completion, timeouts, pass rate,
+    overlap and token cost of the units.
 
     ``units`` counts finished units (not ``running``). ``completion_rate`` is
     the share that finished inside the worker time limit (status ``scored``).
     ``unit_pass_rate`` is tests_passed/units; ``tested_pass_rate`` only over
-    units whose merged tests pass on the merged tree.
+    units whose merged tests pass on the merged tree. ``host`` is ``vm`` for
+    the VM's local model and ``home-gpu`` for the owner's PC.
     """
     conn = lsr._read_conn(db_path)
     try:
         rows = conn.execute(
-            "SELECT prompt_variant, COUNT(DISTINCT experiment_id) experiments, "
+            "SELECT prompt_variant, host, COUNT(DISTINCT experiment_id) experiments, "
             "SUM(status != ?) units, SUM(status = ?) running, SUM(status = ?) completed, "
             "SUM(status = ?) timeouts, SUM(status = ?) errors, "
             "SUM(CASE WHEN status != ? THEN applied ELSE 0 END) applied, "
@@ -958,7 +969,8 @@ def unit_variant_summary(*, db_path: str = DEFAULT_DB_PATH) -> list[dict[str, An
             "SUM(CASE WHEN status != ? THEN format_rounds ELSE 0 END) format_rounds, "
             "SUM(CASE WHEN status != ? AND sr_grammar = 1 THEN 1 ELSE 0 END) sr_grammar_units, "
             "AVG(CASE WHEN status != ? THEN generation_tokens_per_second END) generation_tps "
-            "FROM local_replay_units GROUP BY prompt_variant ORDER BY prompt_variant",
+            "FROM local_replay_units GROUP BY prompt_variant, host "
+            "ORDER BY prompt_variant, host",
             (UNIT_RUNNING, UNIT_RUNNING, UNIT_SCORED, UNIT_TIMEOUT, UNIT_ERROR,
              *([UNIT_RUNNING] * 10)),
         ).fetchall()
@@ -976,6 +988,7 @@ def unit_variant_summary(*, db_path: str = DEFAULT_DB_PATH) -> list[dict[str, An
         passed = int(row["passed"] or 0)
         out.append({
             "prompt_variant": row["prompt_variant"],
+            "host": row["host"] or HOST_VM,
             "experiments": int(row["experiments"] or 0),
             "units": units,
             "running": int(row["running"] or 0),
