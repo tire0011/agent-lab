@@ -13,10 +13,13 @@ The env-var scan is AST-based and covers *every* Python file of the package
 (``modules/home_gpu/**/*.py``, ``__init__.py`` included), not a hard-coded
 module list. It recognizes every literal quote form (``os.environ.get("X")``,
 ``os.environ.get('X')``, ``os.getenv("X")``, ``os.environ["X"]`` ... - Python
-parses both quote styles to the same constant) and resolves constant
-references (``os.environ.get(ENV_FLAG)``, ``os.environ.get(jobs.ENV_FLAG)``)
-through the imported module's real namespace - never by evaluating source -
-so a non-string constant or an unresolvable name is safely skipped.
+parses both quote styles to the same constant), every read method of the
+environment mapping (``get``, ``setdefault`` and ``pop``) and every ``os``
+import alias (``import os as o``, ``from os import environ``,
+``from os import getenv``), and it resolves constant references
+(``os.environ.get(ENV_FLAG)``, ``os.environ.get(jobs.ENV_FLAG)``) through the
+imported module's real namespace - never by evaluating source - so a
+non-string constant or an unresolvable name is safely skipped.
 """
 
 from __future__ import annotations
@@ -50,16 +53,43 @@ def _module_for(path: Path):
     return importlib.import_module(name)
 
 
-def _is_environ_ref(node: ast.AST) -> bool:
-    """``os.environ`` (or a bare ``environ`` imported from ``os``)."""
-    if (
-        isinstance(node, ast.Attribute)
-        and node.attr == "environ"
-        and isinstance(node.value, ast.Name)
-        and node.value.id == "os"
-    ):
-        return True
-    return isinstance(node, ast.Name) and node.id == "environ"
+def _os_aliases(tree: ast.AST) -> dict[str, str]:
+    """Local names mapped to the ``os`` object they refer to.
+
+    ``import os`` / ``import os as o`` bind the (aliased) name to the ``os``
+    module itself; ``from os import environ`` / ``from os import getenv``
+    bind the bare name - optionally aliased - to ``os.environ`` /
+    ``os.getenv``. ``os`` itself is always mapped, so ``os.environ`` reads are
+    found even in a source fragment without its import statement.
+    """
+    aliases = {"os": "os"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for name in node.names:
+                if name.name == "os":
+                    aliases[name.asname or "os"] = "os"
+        elif isinstance(node, ast.ImportFrom) and node.module == "os":
+            for name in node.names:
+                if name.name in ("environ", "getenv"):
+                    aliases[name.asname or name.name] = f"os.{name.name}"
+    return aliases
+
+
+def _os_ref(node: ast.AST, aliases: dict[str, str]) -> str | None:
+    """What *node* refers to: ``"os"``, ``"os.environ"``, ``"os.getenv"`` or ``None``."""
+    if isinstance(node, ast.Name):
+        if node.id in aliases:
+            return aliases[node.id]
+        # A bare ``environ`` counts as ``os.environ`` even without a visible
+        # import: over-matching only means the name must appear in the doc.
+        if node.id == "environ":
+            return "os.environ"
+        return None
+    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+        base = aliases.get(node.value.id)
+        if base == "os" and node.attr in ("environ", "getenv"):
+            return f"os.{node.attr}"
+    return None
 
 
 def _resolve_string(node: ast.AST, namespace: dict) -> str | None:
@@ -84,37 +114,44 @@ def _resolve_string(node: ast.AST, namespace: dict) -> str | None:
     return None
 
 
+#: Methods of the environment mapping whose first argument is an env var
+#: name read (``setdefault`` returns the current value, ``pop`` reads and
+#: removes it).
+_ENVIRON_READ_METHODS = ("get", "setdefault", "pop")
+
+
 def _env_reads_in_source(source: str, namespace: dict) -> set[str]:
     """Every env var name read via ``os.environ``/``os.getenv`` in *source*.
 
     *namespace* is the module's ``vars()``, used to resolve constant
-    references. Handles ``os.environ.get(X)``, ``os.getenv(X)`` and
-    ``os.environ[X]`` with literal or constant *X*, in any quote form.
+    references. Handles ``os.environ.get(X)``, ``os.environ.setdefault(X, ...)``,
+    ``os.environ.pop(X)``, ``os.getenv(X)`` and ``os.environ[X]`` with literal
+    or constant *X*, in any quote form - and the same through any ``os``
+    import alias (``import os as o``, ``from os import environ``,
+    ``from os import getenv``; a bare ``environ`` name counts too).
     """
     found: set[str] = set()
     try:
         tree = ast.parse(source)
     except SyntaxError:
         return found
+    aliases = _os_aliases(tree)
     for node in ast.walk(tree):
         arg: ast.AST | None = None
         if isinstance(node, ast.Call) and node.args:
             func = node.func
-            if (
-                isinstance(func, ast.Attribute)
-                and func.attr == "get"
-                and _is_environ_ref(func.value)
-            ):
+            if isinstance(func, ast.Attribute):
+                owner = _os_ref(func.value, aliases)
+                if owner == "os.environ" and func.attr in _ENVIRON_READ_METHODS:
+                    arg = node.args[0]
+                elif owner == "os" and func.attr == "getenv":
+                    arg = node.args[0]
+            elif isinstance(func, ast.Name) and _os_ref(func, aliases) == "os.getenv":
+                # ``from os import getenv``: a bare ``getenv(X)`` call.
                 arg = node.args[0]
-            elif (
-                isinstance(func, ast.Attribute)
-                and func.attr == "getenv"
-                and isinstance(func.value, ast.Name)
-                and func.value.id == "os"
-            ):
-                arg = node.args[0]
-        elif isinstance(node, ast.Subscript) and _is_environ_ref(node.value):
-            arg = node.slice
+        elif isinstance(node, ast.Subscript):
+            if _os_ref(node.value, aliases) == "os.environ":
+                arg = node.slice
         if arg is None:
             continue
         value = _resolve_string(arg, namespace)
@@ -126,10 +163,11 @@ def _env_reads_in_source(source: str, namespace: dict) -> set[str]:
 def _env_vars_read_by_home_gpu() -> tuple[set[str], list[Path]]:
     """Every env var read under ``modules/home_gpu`` plus the scanned files.
 
-    Scans every ``*.py`` file of the package (AST, all quote forms, constant
-    references resolved through each module's namespace) and also collects
-    every ``ENV_*`` string constant of each module, so a documented switch
-    can never be missed even if its read form changes.
+    Scans every ``*.py`` file of the package (AST, all quote forms, all read
+    methods and import aliases, constant references resolved through each
+    module's namespace) and also collects every ``ENV_*`` string constant of
+    each module, so a documented switch can never be missed even if its read
+    form changes.
     """
     found: set[str] = set()
     scanned: list[Path] = []
@@ -193,23 +231,44 @@ class HomeGpuDocTests(unittest.TestCase):
     def test_scanner_recognizes_every_env_read_source_form(self):
         source = (
             "import os\n"
-            'a = os.environ.get("NEXUS_DOUBLE")\n'
-            "b = os.environ.get('NEXUS_SINGLE')\n"
-            'c = os.getenv("NEXUS_GETENV")\n'
-            "d = os.getenv('NEXUS_GETENV_SINGLE')\n"
-            'e = os.environ["NEXUS_SUBSCRIPT"]\n'
-            "f = os.environ['NEXUS_SUBSCRIPT_SINGLE']\n"
-            "g = os.environ.get(ENV_LOCAL)\n"
-            "h = os.environ.get(mod.ENV_IMPORTED)\n"
-            "i = os.environ.get(ENV_NOT_A_STRING)\n"
-            "j = os.environ.get(ENV_UNDEFINED)\n"
-            "k = os.environ.get(make_name())\n"
+            "import os as o\n"
+            "from os import getenv\n"
+            "from os import getenv as getenv_alias\n"
+            "from os import environ as env\n"
+            'v1 = os.environ.get("NEXUS_DOUBLE")\n'
+            "v2 = os.environ.get('NEXUS_SINGLE')\n"
+            'v3 = os.getenv("NEXUS_GETENV")\n'
+            "v4 = os.getenv('NEXUS_GETENV_SINGLE')\n"
+            'v5 = os.environ["NEXUS_SUBSCRIPT"]\n'
+            "v6 = os.environ['NEXUS_SUBSCRIPT_SINGLE']\n"
+            "v7 = os.environ.get(ENV_LOCAL)\n"
+            "v8 = os.environ.get(mod.ENV_IMPORTED)\n"
+            "v9 = os.environ.get(ENV_NOT_A_STRING)\n"
+            "v10 = os.environ.get(ENV_UNDEFINED)\n"
+            "v11 = os.environ.get(make_name())\n"
+            'v12 = o.environ.get("NEXUS_ALIAS_GET")\n'
+            'v13 = o.getenv("NEXUS_ALIAS_GETENV")\n'
+            'v14 = o.environ["NEXUS_ALIAS_SUBSCRIPT"]\n'
+            'v15 = o.environ.setdefault("NEXUS_ALIAS_SETDEFAULT", "1")\n'
+            'v16 = o.environ.pop("NEXUS_ALIAS_POP")\n'
+            'v17 = os.environ.setdefault("NEXUS_SETDEFAULT", "1")\n'
+            'v18 = os.environ.pop("NEXUS_POP")\n'
+            'v19 = getenv("NEXUS_FROM_GETENV")\n'
+            'v20 = getenv_alias("NEXUS_FROM_GETENV_ALIAS")\n'
+            'v21 = env.get("NEXUS_FROM_ENVIRON_GET")\n'
+            'v22 = env["NEXUS_FROM_ENVIRON_SUBSCRIPT"]\n'
+            'v23 = env.setdefault("NEXUS_FROM_ENVIRON_SETDEFAULT", "1")\n'
+            'v24 = env.pop("NEXUS_FROM_ENVIRON_POP")\n'
+            'v25 = config.getenv("NEXUS_NOT_AN_ENV_READ")\n'
+            'v26 = other.environ.get("NEXUS_NOT_AN_ENV_READ_EITHER")\n'
         )
         namespace = {
             "ENV_LOCAL": "NEXUS_CONSTANT",
             "ENV_NOT_A_STRING": 42,
             "mod": types.SimpleNamespace(ENV_IMPORTED="NEXUS_ATTR"),
             "make_name": lambda: "NEXUS_CALL",
+            "config": types.SimpleNamespace(getenv=lambda x: x),
+            "other": types.SimpleNamespace(environ={}),
         }
         found = _env_reads_in_source(source, namespace)
         self.assertEqual(
@@ -223,9 +282,23 @@ class HomeGpuDocTests(unittest.TestCase):
                 "NEXUS_SUBSCRIPT_SINGLE",
                 "NEXUS_CONSTANT",
                 "NEXUS_ATTR",
+                "NEXUS_ALIAS_GET",
+                "NEXUS_ALIAS_GETENV",
+                "NEXUS_ALIAS_SUBSCRIPT",
+                "NEXUS_ALIAS_SETDEFAULT",
+                "NEXUS_ALIAS_POP",
+                "NEXUS_SETDEFAULT",
+                "NEXUS_POP",
+                "NEXUS_FROM_GETENV",
+                "NEXUS_FROM_GETENV_ALIAS",
+                "NEXUS_FROM_ENVIRON_GET",
+                "NEXUS_FROM_ENVIRON_SUBSCRIPT",
+                "NEXUS_FROM_ENVIRON_SETDEFAULT",
+                "NEXUS_FROM_ENVIRON_POP",
             },
-            "every literal quote form and safely resolvable constant must be found; "
-            "non-string, undefined and call results must be skipped",
+            "every literal quote form, every read method (get/setdefault/pop), every "
+            "os import alias and every safely resolvable constant must be found; "
+            "non-string, undefined and call results and non-os lookalikes must be skipped",
         )
 
     def test_scanner_is_stable_across_repeated_runs(self):
@@ -255,6 +328,7 @@ class HomeGpuDocTests(unittest.TestCase):
             "reply_to",
             "in_reply_to",
             "kind",
+            "does not repeat",
             "ALLOWED_KINDS",
             "HomeGpuJobError",
             "answer body",

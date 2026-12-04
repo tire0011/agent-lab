@@ -224,6 +224,19 @@ def test_in_reply_to_is_not_used(mailbox, db, state_dir):
     assert not (state_dir / "home_gpu").exists()
 
 
+def test_echoed_kind_in_reply_is_ignored(mailbox, db, state_dir):
+    """The reply has no ``kind`` of its own (#870): matching is by ``reply_to``
+    alone, so an echoed - even invalid - ``kind`` front-matter key is ignored
+    and the reply is still collected."""
+    _queue_job(db)
+    text = _reply(JOB_ID).replace("status: done\n", "status: done\nkind: not_a_real_kind\n")
+    (mailbox / "outbox" / "echo.md").write_text(text, encoding="utf-8")
+
+    assert collect_replies(mailbox, db, state_dir) == 1
+    assert _job_row(db)[0] == "answered"
+    assert (state_dir / "home_gpu" / f"{JOB_ID}.txt").is_file()
+
+
 def test_missing_outbox_is_a_no_op(tmp_path, db, state_dir):
     assert collect_replies(tmp_path / "nowhere", db, state_dir) == 0
 
