@@ -127,6 +127,15 @@ def _split_depth(body: str) -> int:
 # The owner paused Nexus: no new work, no adoption, no retries. Experiments
 # already running finish.
 DECISION_PAUSED = "paused"
+
+# Owner 2026-12-04: a question about an issue goes onto the issue, and Nexus
+# leaves the issue alone until someone answers there. The same wait follows
+# when picking an issue twice in a row started no work (#707 was picked 15
+# times, #891 10 times, without a result).
+WAITING_MARKER = "<!-- nexus-waiting-for-answer -->"
+DECISION_NO_WORK = "dispatch_no_work"
+DECISION_WAITING_ON_ISSUE = "waiting_on_issue"
+_MAX_NO_WORK_PICKS = 2
 # Reasons only _check_goal_policy produces. A rejection with one of them is
 # known in advance from the goal text, so retrying the same text is pointless.
 _GOAL_POLICY_REASON_PREFIXES = tuple(
@@ -733,6 +742,10 @@ class NexusInitiativeService:
             if int(number) in looping:
                 self._note_loop_guard(issue, looping[int(number)], record=record_skips)
                 continue
+            waiting, answer = _waiting_and_answer(issue)
+            if waiting:
+                logger.info("initiative: issue #%s waits for an answer on the issue", number)
+                continue
             raw_title = str(issue.get("title") or f"Issue #{number}")
             raw_body = str(issue.get("body") or "")
             # A trusted author may edit an approved issue (typo fixes), so the
@@ -773,7 +786,7 @@ class NexusInitiativeService:
                 # The validated snapshot: the dispatch boundary re-checks it and
                 # the worker receives exactly this, so a later edit cannot change what runs.
                 payload={
-                    "body": raw_body[:16000],
+                    "body": raw_body[:16000] + answer,
                     "raw_title": raw_title,
                     "raw_body": raw_body,
                     "author_trusted": author_trusted,
@@ -2298,17 +2311,70 @@ class NexusInitiativeService:
             handled, diagnostics = self._try_local_review_retry(candidate)
             if handled:
                 return True
-            self.controller.handle_issue(
+            outcome = self.controller.handle_issue(
                 int(candidate.ref),
                 title=candidate.title,
                 body=str(candidate.payload.get("body") or "") + self._earlier_attempts(int(candidate.ref)),
                 **({"retry_handover": diagnostics} if diagnostics else {}),
             )
+            self._after_issue_dispatch(candidate, outcome)
             return False
         if candidate.kind == KIND_IDEA:
             self.controller.handle_idea(candidate.ref)
             return False
         raise RuntimeError(f"unknown candidate kind {candidate.kind!r}")
+
+    def _after_issue_dispatch(self, candidate: Candidate, outcome: Any) -> None:
+        """A question goes onto the issue; picks without work are counted and,
+        after ``_MAX_NO_WORK_PICKS``, the issue waits for an answer too.
+        Best effort: a failure here never fails the tick."""
+        action = getattr(outcome, "action", None)
+        if action is None or action in ("new_experiment", "resume_experiment"):
+            return  # work started (or an already active experiment)
+        number = int(candidate.ref)
+        try:
+            if action == "clarification":
+                lines = [str(getattr(outcome, "message", "") or "").strip()]
+                lines += [f"- {item}" for item in getattr(outcome, "required_inputs", None) or []]
+                question = "\n".join(line for line in lines if line) or "Nexus needs more information."
+                self._wait_on_issue(
+                    number, candidate,
+                    "Nexus has a question and does not work on this issue until it is "
+                    f"answered here:\n\n{question}",
+                )
+                return
+            reason = str(getattr(outcome, "reason", "") or action)[:300]
+            self._record(InitiativeDecision(
+                DECISION_NO_WORK, candidate=candidate, detail=f"{action}: {reason}",
+                tick_id=uuid.uuid4().hex,
+            ))
+            since = self._conn.execute(
+                "SELECT MAX(created_at) FROM nexus_initiative_log WHERE decision = ? AND source_ref = ?",
+                (DECISION_WAITING_ON_ISSUE, candidate.ref),
+            ).fetchone()[0] or ""
+            picks = self._conn.execute(
+                "SELECT COUNT(*) FROM nexus_initiative_log WHERE decision = ? AND source_ref = ? "
+                "AND created_at > ?",
+                (DECISION_NO_WORK, candidate.ref, since),
+            ).fetchone()[0]
+            if picks >= _MAX_NO_WORK_PICKS:
+                self._wait_on_issue(
+                    number, candidate,
+                    f"Nexus picked this issue {picks} times without starting work "
+                    f"(last result: {action}: {reason}). It does not pick it again "
+                    "until someone comments here; close the issue if it is done.",
+                )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("initiative: after-dispatch handling failed for #%s: %s", number, exc)
+
+    def _wait_on_issue(self, number: int, candidate: Candidate, text: str) -> None:
+        if self._issue_commenter is None:
+            return
+        self._issue_commenter(number, f"{WAITING_MARKER}\n{text}")
+        self._record(InitiativeDecision(
+            DECISION_WAITING_ON_ISSUE, candidate=candidate, detail=text[:500],
+            tick_id=uuid.uuid4().hex,
+        ))
 
     def _announce_plan(self, candidate: Candidate) -> None:
         """Say on GitHub why this issue is next, and open a suggested one (#354).
@@ -2369,3 +2435,28 @@ class NexusInitiativeService:
             (max(1, min(limit, 200)),),
         ).fetchall()
         return [dict(row) for row in rows]
+
+
+def _waiting_and_answer(issue: dict[str, Any]) -> tuple[bool, str]:
+    """``(waiting, answer)`` for an issue's comments (owner rule 2026-12-04).
+
+    Waiting: Nexus' newest waiting comment is the newest comment, so nobody has
+    answered yet. Answer: once someone commented after it, the question and
+    the replies, to append to the issue body for the next run."""
+    raw = issue.get("comments")
+    comments = [c for c in raw if isinstance(c, dict)] if isinstance(raw, list) else []
+    last_marker = None
+    for index, comment in enumerate(comments):
+        if WAITING_MARKER in str(comment.get("body") or ""):
+            last_marker = index
+    if last_marker is None:
+        return False, ""
+    replies = comments[last_marker + 1:]
+    if not replies:
+        return True, ""
+    question = str(comments[last_marker].get("body") or "").replace(WAITING_MARKER, "").strip()
+    answers = "\n\n".join(str(c.get("body") or "").strip() for c in replies)
+    return False, (
+        "\n\nNexus asked on the issue:\n" + question[:2000]
+        + "\n\nAnswer on the issue:\n" + answers[:4000]
+    )

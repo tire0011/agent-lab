@@ -1,0 +1,133 @@
+"""Owner rule 2026-12-04: a question about an issue goes onto the issue, and
+Nexus leaves the issue alone until someone answers there. Picking an issue
+twice without starting work leads to the same wait (#707 was picked 15 times,
+#891 10 times, without a result). On an issue the controller's step limit no
+longer ends as an unanswered clarification."""
+
+from __future__ import annotations
+
+import sqlite3
+import unittest
+from types import SimpleNamespace
+
+from modules.nexus_initiative import (
+    DECISION_NO_WORK,
+    DECISION_WAITING_ON_ISSUE,
+    WAITING_MARKER,
+    _waiting_and_answer,
+)
+from modules.task_orchestrator_parts.controller import _step_limit_issue_result
+from modules.task_orchestrator_parts.core import ACTION_ANSWER, ACTION_NEW_EXPERIMENT
+from tests.test_nexus_initiative import InitiativeFixture
+
+
+class ScriptedController:
+    def __init__(self, outcomes):
+        self.outcomes = list(outcomes)
+        self.calls: list[tuple[int, str]] = []
+
+    def handle_issue(self, number, *, title, body, **_):
+        self.calls.append((number, body))
+        return self.outcomes.pop(0)
+
+
+def _issue(comments=()):
+    return {"number": 707, "title": "Probe", "body": "Run the probe.",
+            "author": {"login": "tire0011"}, "comments": list(comments)}
+
+
+class WaitingOnAnswerTests(unittest.TestCase):
+    def setUp(self):
+        self.fx = InitiativeFixture()
+        self.comments: list[tuple[int, str]] = []
+        self.issue = _issue()
+
+    def _tick(self, outcomes):
+        self.fx.controller = ScriptedController(outcomes)
+        svc = self.fx.service(
+            issue_lister=lambda: [dict(self.issue)],
+            issue_commenter=lambda number, text: self.comments.append((number, text)),
+        )
+        self.addCleanup(svc.close)
+        return svc, svc.tick()
+
+    def _decisions(self, decision):
+        with sqlite3.connect(self.fx.db_path) as conn:
+            return conn.execute(
+                "SELECT COUNT(*) FROM nexus_initiative_log WHERE decision = ?", (decision,)
+            ).fetchone()[0]
+
+    def test_a_question_goes_onto_the_issue_and_the_issue_waits_for_an_answer(self):
+        question = SimpleNamespace(action="clarification", message="Which replay set?",
+                                   required_inputs=["the seed"], reason="")
+        self._tick([question])
+        self.assertEqual(len(self.comments), 1)
+        number, text = self.comments[0]
+        self.assertEqual(number, 707)
+        self.assertTrue(text.startswith(WAITING_MARKER))
+        self.assertIn("Which replay set?", text)
+        self.assertIn("- the seed", text)
+
+        self.issue = _issue([{"body": text}])
+        svc, decision = self._tick([])
+        self.assertEqual(self.fx.controller.calls, [])  # not picked while waiting
+
+        self.issue = _issue([{"body": text}, {"body": "Use set #649, seed 7."}])
+        svc, decision = self._tick([SimpleNamespace(action="new_experiment", reason="")])
+        self.assertEqual(len(self.fx.controller.calls), 1)
+        body = self.fx.controller.calls[0][1]
+        self.assertIn("Which replay set?", body)
+        self.assertIn("Use set #649, seed 7.", body)
+
+    def test_two_picks_without_work_make_the_issue_wait(self):
+        answer = SimpleNamespace(action="answer", reason="nothing to do", message="")
+        self._tick([answer])
+        self.assertEqual(self.comments, [])
+        self.assertEqual(self._decisions(DECISION_NO_WORK), 1)
+
+        self._tick([answer])
+        self.assertEqual(len(self.comments), 1)
+        self.assertIn("picked this issue 2 times without starting work", self.comments[0][1])
+        self.assertTrue(self.comments[0][1].startswith(WAITING_MARKER))
+        self.assertEqual(self._decisions(DECISION_WAITING_ON_ISSUE), 1)
+
+    def test_starting_work_is_not_counted(self):
+        for _ in range(3):
+            self._tick([SimpleNamespace(action="new_experiment", reason="")])
+        self.assertEqual(self.comments, [])
+        self.assertEqual(self._decisions(DECISION_NO_WORK), 0)
+
+
+class WaitingCommentParsingTests(unittest.TestCase):
+    def test_without_a_waiting_comment_nothing_waits(self):
+        self.assertEqual(_waiting_and_answer(_issue([{"body": "hi"}])), (False, ""))
+        self.assertEqual(_waiting_and_answer({"comments": 3}), (False, ""))
+
+    def test_only_the_newest_waiting_comment_counts(self):
+        issue = _issue([{"body": f"{WAITING_MARKER}\nold"}, {"body": "reply"},
+                        {"body": f"{WAITING_MARKER}\nnew"}])
+        self.assertEqual(_waiting_and_answer(issue), (True, ""))
+
+
+class StepLimitOnIssueTests(unittest.TestCase):
+    def test_a_github_write_already_done_finishes_the_run(self):
+        observations = [{"tool": "operation", "operation": "github_mcp_call",
+                         "args": {"tool": "add_issue_comment"}, "result": {"success": True}}]
+        result = _step_limit_issue_result("s1", observations)
+        self.assertEqual(result.action, ACTION_ANSWER)
+        self.assertIn("add_issue_comment", result.reason)
+
+    def test_reads_only_hand_the_findings_to_an_experiment(self):
+        observations = [
+            {"tool": "operation", "operation": "github_mcp_call",
+             "args": {"tool": "issue_read"}, "result": {"success": True}},
+            {"tool": "operation", "operation": "github_mcp_call",
+             "args": {"tool": "add_issue_comment"}, "result": {"success": False}},
+        ]
+        result = _step_limit_issue_result("s1", observations)
+        self.assertEqual(result.action, ACTION_NEW_EXPERIMENT)
+        self.assertEqual(result.session_id, "s1")
+
+
+if __name__ == "__main__":
+    unittest.main()
