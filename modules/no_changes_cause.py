@@ -2,6 +2,16 @@
 
 Fixed rules over the stored error text and the experiment's JSONL log events -
 no model call. Rules apply in the order of ``CAUSES``; the first match wins.
+
+#912: nothing in ``modules/`` emits a ``final_answer`` event, so in production
+the answer and the edit evidence can only come from the worker completion
+events' ``stdout`` transcripts (``codex_call_completed``,
+``claude_call_completed``, ``vibe_call_completed`` - see the ``*_worker.py``
+modules). ``_EDIT_TOOLS``/``_EDIT_EVENTS`` must stay in sync with the tool
+sets those workers configure (``claude_worker._WORKSPACE_WRITE_TOOLS``,
+``vibe_worker._READ_ONLY_TOOLS``, the codex ``file_change`` item type and the
+local worker's ``local_patch_round`` outcome); tests/test_no_changes_cause.py
+keeps them in sync.
 """
 
 from __future__ import annotations
@@ -33,8 +43,21 @@ _ALREADY_ON_MAIN_TOKENS = ("already", "nothing to change")
 _EDIT_TOOLS = {"edit", "multiedit", "write", "apply_patch", "edit_file", "write_file", "replace_in_file"}
 _EDIT_EVENTS = {"edit", "file_change", "edit_applied", "patch_applied"}
 _START_EVENTS = {"implementation_started", "agent_started", "codex_call_start", "claude_call_start"}
-_FAILED_EVENTS = {"worker_crashed", "codex_call_failed", "claude_call_failed"}
-_COMPLETED_EVENTS = {"codex_call_completed", "claude_call_completed"}
+# Every worker's failure/timeout event resets the pending answer (#912: the
+# workers emit these, e.g. vibe_worker's vibe_call_failed).
+_FAILED_EVENTS = {
+    "worker_crashed",
+    "codex_call_failed",
+    "codex_call_timeout",
+    "claude_call_failed",
+    "claude_call_timeout",
+    "vibe_call_failed",
+    "mistral_call_failed",
+}
+# Every worker's success event carries the stdout transcript with the answer
+# and the edit evidence (#912: vibe_call_completed was missing here, so
+# vibe-dispatched runs always fell through to ``other``).
+_COMPLETED_EVENTS = {"codex_call_completed", "claude_call_completed", "vibe_call_completed"}
 
 
 def _event_text(event: dict) -> str:
@@ -51,13 +74,29 @@ def _is_edit(event: dict) -> bool:
 
 
 def _worker_records(stdout: str) -> Iterator[dict]:
+    records = 0
     for line in stdout.splitlines():
         try:
             record = json.loads(line)
         except (ValueError, RecursionError):
             continue
         if isinstance(record, dict):
+            records += 1
             yield record
+    if records:
+        return
+    # Not a JSONL stream: claude's non-stream ``--output-format json`` prints
+    # one result object, possibly pretty-printed over several lines (#912).
+    try:
+        whole = json.loads(stdout)
+    except (ValueError, RecursionError):
+        return
+    if isinstance(whole, dict):
+        yield whole
+    elif isinstance(whole, list):
+        for item in whole:
+            if isinstance(item, dict):
+                yield item
 
 
 def _worker_completion(event: dict) -> tuple[str | None, bool]:
@@ -87,6 +126,23 @@ def _worker_completion(event: dict) -> tuple[str | None, bool]:
                 )
         elif kind == "result" and not record.get("is_error"):
             answer = str(record.get("result") or "")
+        elif kind == "message" and record.get("role") == "assistant":
+            # vibe 3.x streaming journal: the last assistant text is the answer.
+            content = record.get("content")
+            if isinstance(content, list):
+                text = "".join(
+                    part.get("text", "")
+                    for part in content
+                    if isinstance(part, dict) and part.get("type") == "text"
+                )
+                if text.strip():
+                    codex_message = text
+                    answer = text
+            elif isinstance(content, str) and content.strip():
+                answer = content
+        elif kind in ("effect", "tool_use", "tool_call"):
+            # vibe 3.x journal effect / generic tool records: edit evidence.
+            edited |= _is_edit(record)
     return answer, edited
 
 

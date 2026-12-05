@@ -11,7 +11,15 @@ import unittest
 from unittest.mock import patch
 from pathlib import Path
 
+import re
+
 from modules.no_changes_cause import (
+    _COMPLETED_EVENTS,
+    _EDIT_EVENTS,
+    _EDIT_TOOLS,
+    _FAILED_EVENTS,
+    _is_edit,
+    _worker_completion,
     ALREADY_ON_MAIN,
     ANSWERED_WITHOUT_EDIT,
     EDIT_FORMAT,
@@ -102,6 +110,46 @@ class ClassifyTests(unittest.TestCase):
             event = {"event": "claude_call_completed", "stdout": "\n".join(map(json.dumps, records))}
             self.assertEqual(expected, classify(NO_PUBLISHABLE, [event]))
 
+    def test_vibe_call_completed_journal(self) -> None:
+        # vibe 3.x --output streaming: one journal entry per line (#912).
+        entries = [
+            {"type": "message", "role": "user", "content": [{"type": "text", "text": "task"}]},
+            {"type": "reasoning", "text": "simple"},
+            {"type": "effect", "name": "write_file"},
+            {"type": "message", "role": "assistant", "content": [
+                {"type": "text", "text": "Already"}, {"type": "text", "text": " on main, nothing to change."}
+            ]},
+        ]
+        stdout = "\n".join(map(json.dumps, entries))
+        self.assertEqual(ALREADY_ON_MAIN, classify(NO_PUBLISHABLE, [{"event": "vibe_call_completed", "stdout": stdout}]))
+        # An edit effect turns a plain answer into other; without it the same
+        # answer means answered_without_edit.
+        entries[-1]["content"] = [{"type": "text", "text": "Finished inspecting."}]
+        stdout = "\n".join(map(json.dumps, entries))
+        self.assertEqual(OTHER, classify(NO_PUBLISHABLE, [{"event": "vibe_call_completed", "stdout": stdout}]))
+        entries[2] = {"type": "effect"}
+        stdout = "\n".join(map(json.dumps, entries))
+        self.assertEqual(ANSWERED_WITHOUT_EDIT, classify(NO_PUBLISHABLE, [{"event": "vibe_call_completed", "stdout": stdout}]))
+
+    def test_single_object_json_stdout(self) -> None:
+        # claude's non-stream --output-format json may print one pretty-printed
+        # result object over several lines; line parsing alone finds nothing.
+        stdout = json.dumps({"type": "result", "result": "Nothing to change.", "is_error": False}, indent=2)
+        event = {"event": "claude_call_completed", "stdout": stdout}
+        self.assertEqual(ALREADY_ON_MAIN, classify(NO_PUBLISHABLE, [event]))
+
+    def test_worker_timeout_and_failure_events_reset_answer(self) -> None:
+        records = [{"type": "result", "result": "Inspected the code."}]
+        completed = {"event": "codex_call_completed", "stdout": json.dumps(records[0])}
+        for failed in (
+            {"event": "codex_call_timeout"},
+            {"event": "claude_call_timeout"},
+            {"event": "vibe_call_failed"},
+            {"event": "mistral_call_failed"},
+        ):
+            with self.subTest(failed=failed):
+                self.assertEqual(OTHER, classify(NO_PUBLISHABLE, [completed, failed]))
+
 
 class CliTests(unittest.TestCase):
     def test_absent_or_unreadable_log(self) -> None:
@@ -158,6 +206,59 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(0, done.returncode, done.stderr)
                 self.assertEqual(expected, done.stdout)
                 self.assertEqual(db_before, db.read_bytes())
+
+
+class WorkerSyncTests(unittest.TestCase):
+    """#912: keep the classifier's hand-maintained lists in sync with the
+    worker modules, so a newly added worker edit tool/event cannot silently
+    turn a run into ``answered_without_edit``/``other``."""
+
+    def test_completed_and_failed_events_cover_every_worker(self) -> None:
+        # Derive the event names from the worker modules themselves instead of
+        # trusting the classifier's lists.
+        emitted: set[str] = set()
+        for path in (REPO_ROOT / "modules").glob("*_worker.py"):
+            emitted.update(re.findall(r'"(\w+_call_(?:completed|failed|timeout))"', path.read_text(encoding="utf-8")))
+        self.assertIn("vibe_call_completed", emitted)  # the guard must see the workers
+        self.assertIn("codex_call_completed", emitted)
+        for name in emitted:
+            if name.endswith("_call_completed"):
+                self.assertIn(name, _COMPLETED_EVENTS, f"{name} missing from _COMPLETED_EVENTS")
+            else:
+                self.assertIn(name, _FAILED_EVENTS, f"{name} missing from _FAILED_EVENTS")
+
+    def test_edit_tools_cover_claude_workspace_write_tools(self) -> None:
+        import modules.claude_worker as claude_worker
+
+        def names(csv: str) -> set[str]:
+            return {tool.strip().lower() for tool in csv.split(",") if tool.strip()}
+
+        write = names(claude_worker._WORKSPACE_WRITE_TOOLS)
+        not_file_tools = names(claude_worker._READ_ONLY_TOOLS) | names(claude_worker._WEB_TOOLS)
+        not_file_tools |= {"bash", "todowrite"}  # shell/todo are not file edits
+        expected = write - not_file_tools
+        self.assertEqual({"edit", "write"}, expected)
+        self.assertLessEqual(expected, _EDIT_TOOLS)
+
+    def test_edit_tools_exclude_vibe_read_only_tools(self) -> None:
+        import modules.vibe_worker as vibe_worker
+
+        read_only = {tool.lower() for tool in vibe_worker._READ_ONLY_TOOLS}
+        self.assertTrue(read_only)
+        self.assertEqual(set(), read_only & _EDIT_TOOLS)
+
+    def test_emitted_edit_signals_are_handled(self) -> None:
+        # codex transcripts mark edits as file_change items; the local worker
+        # logs local_patch_round with outcome "applied". Both must count.
+        answer, edited = _worker_completion({
+            "stdout": json.dumps({"type": "item.completed", "item": {"type": "file_change"}})
+        })
+        self.assertTrue(edited)
+        self.assertIsNone(answer)
+        self.assertTrue(_is_edit({"event": "local_patch_round", "outcome": "applied"}))
+        self.assertIn("file_change", _EDIT_EVENTS)
+        local_worker = (REPO_ROOT / "modules" / "local_coding_worker.py").read_text(encoding="utf-8")
+        self.assertIn('"local_patch_round"', local_worker)
 
 
 if __name__ == "__main__":
