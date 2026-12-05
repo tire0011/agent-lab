@@ -29,6 +29,7 @@ from modules.no_changes_cause import (
     OTHER,
     OUTSIDE_WORKTREE,
     classify,
+    has_worker_failure_tokens,
 )
 from scripts.no_changes_causes import cause_from_error_token, collect, read_events
 from modules.central_logging import read_log_entries
@@ -61,6 +62,41 @@ def _worker_result(**overrides) -> CodexResult:
     )
     defaults.update(overrides)
     return CodexResult(**defaults)
+
+
+class WorkerFailureTokenTests(unittest.TestCase):
+    """#920: has_worker_failure_tokens also recognizes the #753 usage limits."""
+
+    def test_existing_limit_and_format_tokens(self) -> None:
+        for text in ("http_402", "http_429", "timed out", "step limit", "budget",
+                     "EditFormatError", "patch rejected", "patch_rejected"):
+            self.assertTrue(has_worker_failure_tokens(text), text)
+
+    def test_usage_limit_texts_from_753(self) -> None:
+        for text in (
+            "You've hit your weekly limit · resets 12pm (UTC)",
+            "You've hit your limit · resets 3pm (UTC)",
+            "You've hit your session limit · resets 9:30am (UTC)",
+            "You've hit your 5-hour limit · resets 5am (UTC)",
+            "You've hit your daily limit · resets in 3h",
+            "You've hit your usage limit. Try again in 3 hours.",
+            "Claude AI usage limit reached|1762300800",
+            "Claude usage limit reached",
+            "quota exceeded",
+            "insufficient_quota",
+            "out of credits",
+        ):
+            self.assertTrue(has_worker_failure_tokens(text), text)
+
+    def test_usage_limit_with_no_publishable_suffix(self) -> None:
+        error = "You've hit your weekly limit · resets 12pm (UTC): " + NO_PUBLISHABLE
+        self.assertTrue(has_worker_failure_tokens(error))
+
+    def test_plain_empty_diff_text_is_not_a_worker_failure(self) -> None:
+        self.assertFalse(has_worker_failure_tokens(NO_PUBLISHABLE))
+        self.assertFalse(has_worker_failure_tokens("checkpoint stopped: " + NO_PUBLISHABLE))
+        self.assertFalse(has_worker_failure_tokens(None))
+        self.assertFalse(has_worker_failure_tokens(""))
 
 
 class ClassifyTests(unittest.TestCase):
