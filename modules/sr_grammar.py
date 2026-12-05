@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Iterable, Mapping
+from decimal import Decimal
 from pathlib import PurePosixPath
 from typing import Any
 
 ENV_SR_GRAMMAR = "NEXUS_LOCAL_SR_GRAMMAR"
-#: The shipped default of ``NEXUS_LOCAL_SR_GRAMMAR`` (#707 decision, pinned by
-#: tests/test_issue_707_sr_grammar_probe.py). Change only with probe numbers.
+#: The shipped default pending the complete #707 probe.
 DEFAULT_SR_GRAMMAR = "1"
 _FALSE_VALUES = {"0", "false", "no", "off"}
 SEARCH_MARKER = "<<<<<<< SEARCH"
@@ -83,7 +84,8 @@ def _rate(summary: Mapping[str, Any], key: str) -> float | None:
     value = summary.get(key)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return float(value)
+    rate = float(value)
+    return rate if math.isfinite(rate) else None
 
 
 def grammar_default_verdict(off: Mapping[str, Any], on: Mapping[str, Any]) -> dict[str, Any]:
@@ -117,8 +119,12 @@ def grammar_default_verdict(off: Mapping[str, Any], on: Mapping[str, Any]) -> di
         format_target_met = on_frr <= FORMAT_ROUND_RATE_TARGET * off_frr
 
     tps_drop = None
+    exceeds_budget = False
     if off_tps is not None and on_tps is not None and off_tps > 0:
-        tps_drop = (off_tps - on_tps) / off_tps
+        off_decimal, on_decimal = Decimal(str(off_tps)), Decimal(str(on_tps))
+        drop = (off_decimal - on_decimal) / off_decimal
+        tps_drop = float(drop)
+        exceeds_budget = drop > Decimal(str(MAX_TOKENS_PER_SECOND_DROP))
     pass_higher = (on_pass is not None and off_pass is not None
                    and on_pass > off_pass)
 
@@ -134,11 +140,11 @@ def grammar_default_verdict(off: Mapping[str, Any], on: Mapping[str, Any]) -> di
     if tps_drop is None:
         reasons.append("generation_tokens_per_second not measurable on both arms; "
                        "no tok/s drop can be shown")
-    elif tps_drop > MAX_TOKENS_PER_SECOND_DROP and not pass_higher:
+    elif exceeds_budget and not pass_higher:
         reasons.append(f"tok/s dropped {tps_drop:.1%} (> {MAX_TOKENS_PER_SECOND_DROP:.0%}) "
                        f"({on_tps:.3f} vs {off_tps:.3f}) without a higher unit_pass_rate "
                        f"({on_pass} vs {off_pass})")
-    elif tps_drop > MAX_TOKENS_PER_SECOND_DROP:
+    elif exceeds_budget:
         reasons.append(f"tok/s dropped {tps_drop:.1%} but unit_pass_rate is higher "
                        f"({on_pass} vs {off_pass})")
     else:
@@ -146,7 +152,7 @@ def grammar_default_verdict(off: Mapping[str, Any], on: Mapping[str, Any]) -> di
                        f"budget ({on_tps:.3f} vs {off_tps:.3f})")
 
     default = "on"
-    if tps_drop is not None and tps_drop > MAX_TOKENS_PER_SECOND_DROP and not pass_higher:
+    if exceeds_budget and not pass_higher:
         default = "off"
     return {
         "default": default,

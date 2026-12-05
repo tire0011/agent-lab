@@ -1,53 +1,53 @@
-# Issue #707 measurement: SR grammar on vs off on the fixed hunk replay set
+# Issue #707 SR grammar probe
 
-Probe: `scripts/sr_grammar_probe.py` (run twice over the same fixed set with
-the same seed, incremental `--out` JSONL records so an interrupted run keeps
-what it measured; re-running resumes because the replay skips finished
-experiments/units per variant).
+The earlier trial ended after 10 grammar-off units and 6 grammar-on units.
+It sent no explicit seed. A complete paired result and a default decision
+are pending.
 
-## Setup
+The supplied snapshot contains 74 eligible experiments and 313 hunks per
+arm. All historical commits resolved against a standalone GitHub clone.
+The paired replay uses Qwen2.5-Coder-7B-Instruct Q4_K_M on a local CPU
+llama-server with seed 42 and an 8192-token context.
 
-- Fixed set (#649): every merged paid experiment with a base commit in the
-  production DB snapshot (`NEXUS_PROD_DB_SNAPSHOT`), canonical adoption
-  order; the first experiments `01d03ab5...`, `efd11417...`, `fc3d0046...`,
-  `0dfc5065...` were scored within the session.
-- Same seed on both arms: `NEXUS_LOCAL_SAMPLES=1`, temperature 0 (greedy),
-  so the only difference is the grammar constraint.
-- Arms: `NEXUS_LOCAL_SR_GRAMMAR=0` (variant `probe707-off`) and `=1`
-  (variant `probe707-on`), `NEXUS_SHADOW_REPLAY_UNIT=hunk` semantics via
-  `unit="hunk"`, host `vm`.
-- Model server: local llama-server, qwen2.5-coder-7b-instruct Q4_K_M on CPU.
-- Rows land in a writable copy of the snapshot DB; comparison reads
-  `unit_variant_summary` for the two variants (`--compare`).
+## Live verification
 
-## Numbers (16 finished units; the run was interrupted and is resumable)
+The incremental journal contains one result per arm for the same hunk
+(`modules/prompt_budget.py`, module scope). Both requests used seed 42, and
+the unit telemetry confirms grammar was off and on respectively. Each
+request stopped after 16 generated tokens because its projected finish
+exceeded the 900-second call budget. The hunk took 187 seconds with grammar
+off and 200 seconds with it on, including prompt evaluation and replay
+overhead.
 
-| metric (from `unit_variant_summary`) | grammar off | grammar on |
-|---|---|---|
-| units (finished) | 10 | 6 |
-| rounds / format_rounds | 18 / 12 | 12 / 9 |
-| `format_round_rate` | 0.6667 | 0.75 |
-| `unit_pass_rate` | 0.10 | 0.1667 |
-| `generation_tokens_per_second` | 2.516 | 2.596 |
+The host trial was capped before the remaining 312 hunks per arm. The
+journal is diagnostic evidence. The comparison returned no verdict, so
+the default decision and the posts to #637 and #694 are pending.
+[Incremental journal](707_sr_grammar_probe.jsonl)
 
-## Verdict (`grammar_default_verdict`, rule from #707)
+## Run and resume
 
-- `format_round_rate` target (at least 50% lower with the grammar): NOT met
-  on this sample (0.75 vs 0.6667).
-- `generation_tokens_per_second` drop: -3.2% (2.596 vs 2.516) - no drop,
-  well inside the 20% budget.
-- `unit_pass_rate` higher with the grammar: yes (0.1667 vs 0.10).
-- Decision: tok/s did not drop more than 20%, so the default stays ON
-  (`DEFAULT_SR_GRAMMAR = "1"`), recorded as D-029 in `DECISIONS.md`. The
-  numbers are meant to be posted on #637 and #694.
-
-## Reproduce / resume
+In a checkout with the historical Git objects and a reachable llama-server,
+copy the production DB snapshot to a writable file. Use the same DB copy
+and journal for both arms and all retries. The worktree used for the live
+trial retains the writable copy at `.probe-tmp/replay.db` and the clone at
+`.probe-tmp/history`.
 
 ```bash
-python3 scripts/sr_grammar_probe.py --db-path <writable snapshot copy> \
-  --out probe707-out.jsonl --max-units <budget> --arms both
-python3 scripts/sr_grammar_probe.py --db-path <same db> --compare
+python scripts/sr_grammar_probe.py --db-path probe707.db \
+  --repo-root <standalone-checkout> --out probe707.jsonl --seed 42 --arms both
+python scripts/sr_grammar_probe.py --db-path probe707.db \
+  --out probe707.jsonl --seed 42 --compare
 ```
 
-Tests: `tests/test_issue_707_sr_grammar_probe.py` (decision rule, incremental
-`--out` records and resume, fixed-set ordering, pinned default).
+The probe sends the seed with every model request and uses one greedy
+sample per arm. The journal stores each committed unit. On resume the
+probe repairs a torn last record and backfills any committed units missing
+from the journal. A dead process's replay lease must expire before another
+process can take over. Use `--max-units` to cap each arm's new work per
+invocation.
+
+Comparison uses the VM rows from the replay's `unit_variants` summary
+after both arms finish the full fixed set and match on unit identity and
+merged commit. A valid report includes format round rate, unit pass rate,
+and generation tokens per second. Post the completed comparison on #637
+and #694, then record the default decision in D-029.

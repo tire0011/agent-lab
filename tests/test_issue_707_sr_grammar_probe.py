@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import os
-import tempfile
 import unittest
-from pathlib import Path
+from contextlib import closing
 from unittest.mock import patch
 
 from modules.sr_grammar import (
@@ -74,6 +73,12 @@ class VerdictRuleTests(unittest.TestCase):
         )
         self.assertEqual(verdict["default"], "on")
 
+    def test_exactly_twenty_percent_keeps_default_on(self):
+        verdict = grammar_default_verdict(_summary(generation_tokens_per_second=3.0),
+                                          _summary(generation_tokens_per_second=2.4))
+        self.assertEqual(verdict["default"], "on")
+        self.assertEqual(verdict["tok_s_drop"], 0.2)
+
     def test_missing_tok_s_cannot_flip_the_default(self):
         verdict = grammar_default_verdict(
             _summary(generation_tokens_per_second=None),
@@ -95,79 +100,176 @@ class VerdictRuleTests(unittest.TestCase):
 
 class ProbeScriptTests(unittest.TestCase):
     def setUp(self):
-        from tests.test_issue_649_hunk_replay import SHAPES, MERGED_SHAPES, FakeClient, FakeWorker, HunkFixture
+        from tests.test_issue_649_hunk_replay import (
+            SHAPES, MERGED_SHAPES, FakeClient, FakeWorker, HunkFixture,
+        )
 
         self.fx = HunkFixture(self)
-        self.shapes, self.merged = SHAPES, MERGED_SHAPES
-        self.fake_client = FakeClient
-        self.worker_cls = lambda: FakeWorker(files={self.shapes: self.merged})
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.out = str(Path(self.tmp.name) / "probe.jsonl")
+        self.out = str(self.fx.root / "probe.jsonl")
+        self.client = FakeClient()
+        self.worker = FakeWorker(files={SHAPES: MERGED_SHAPES})
+        self.manifest = probe.manifest_for(
+            self.fx.db_path, 42, probe.DEFAULT_VARIANT_OFF,
+            probe.DEFAULT_VARIANT_ON, self.client.model,
+        )
+        probe.register(self.fx.db_path, self.manifest)
+
+    def run_arm(self, arm="off", *, max_units=None, before_append=None):
+        with probe.journal(self.out) as (records, append):
+            if not records:
+                append(self.manifest)
+
+            def write(record):
+                if before_append:
+                    before_append(record)
+                append(record)
+
+            return probe.run_arm(
+                arm, self.manifest, db_path=self.fx.db_path, repo_root=self.fx.repo,
+                records=records, append=write, client=self.client, max_units=max_units,
+                worker_factory=lambda _client: self.worker,
+            )
+
+    def compare(self):
+        return probe.compare(self.fx.db_path, self.manifest)
 
     def test_fixed_set_is_the_merged_paid_experiments_in_canonical_order(self):
-        self.assertEqual(probe.fixed_hunk_replay_set(self.fx.db_path), ["exp-1"])
+        self.fx.add_experiment("earlier", merged=self.fx.merged, base=self.fx.base,
+                               ended_at="2026-10-01T00:00:00+00:00")
+        self.assertEqual(probe.fixed_hunk_replay_set(self.fx.db_path), ["earlier", "exp-1"])
 
-    def test_records_are_incremental_jsonl_and_survive_a_rerun(self):
-        env = patch.dict(os.environ, {probe.ENV_LOCAL_SAMPLES: "1"})
-        env.start()
-        self.addCleanup(env.stop)
-        first = probe.run_arm(
-            "off", ["exp-1"], db_path=self.fx.db_path, repo_root=self.fx.repo,
-            variant=probe.DEFAULT_VARIANT_OFF, out_path=self.out, grammar=False,
-            client=self.fake_client(), worker_factory=lambda _c: self.worker_cls(),
-        )
-        self.assertEqual(first["scored_now"], 2)  # area and perimeter
-        records = probe.read_records(self.out)
-        self.assertEqual(len(records), 1)
-        self.assertEqual(records[0]["kind"], "unit")
-        self.assertEqual(records[0]["arm"], "off")
-        self.assertEqual(len(records[0]["units"]), 2)
-        with open(self.out, encoding="utf-8") as handle:
-            self.assertEqual(len(handle.read().strip().splitlines()), 1)
+    def test_budgeted_run_resumes_without_duplicate_records(self):
+        self.assertEqual(self.run_arm(max_units=1), 1)
+        self.assertEqual(len(probe.read_records(self.out)), 2)
+        self.assertIsNone(self.compare()["verdict"])
+        self.assertEqual(self.run_arm(), 1)
+        self.assertEqual(self.run_arm(), 0)
+        self.assertEqual(len(probe.read_records(self.out)), 3)
 
-        # A re-run of the same arm scores nothing new but appends nothing broken.
-        again = probe.run_arm(
-            "off", ["exp-1"], db_path=self.fx.db_path, repo_root=self.fx.repo,
-            variant=probe.DEFAULT_VARIANT_OFF, out_path=self.out, grammar=False,
-            client=self.fake_client(), worker_factory=lambda _c: self.worker_cls(),
-        )
-        self.assertEqual(again["scored_now"], 0)
-        records = probe.read_records(self.out)
-        self.assertEqual(len(records), 2)
-        self.assertEqual(records[1]["scored_now"], 0)  # resume scored nothing new
-        self.assertEqual(records[1]["units"], records[0]["units"])
+    def test_interruption_mid_unit_retries_only_the_unfinished_unit(self):
+        self.worker.per_call = lambda call: KeyboardInterrupt() if call == 2 else None
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_arm()
+        self.assertEqual(len(probe.read_records(self.out)), 2)
+        self.assertEqual(self.run_arm(), 1)
+        self.assertEqual(len(self.worker.calls), 3)
+        self.assertEqual(len(probe.read_records(self.out)), 3)
 
-    def test_both_arms_compare_to_a_verdict(self):
-        env = patch.dict(os.environ, {probe.ENV_LOCAL_SAMPLES: "1"})
-        env.start()
-        self.addCleanup(env.stop)
-        for arm, grammar in (("off", False), ("on", True)):
-            variant = probe.DEFAULT_VARIANT_ON if arm == "on" else probe.DEFAULT_VARIANT_OFF
-            probe.run_arm(
-                arm, ["exp-1"], db_path=self.fx.db_path, repo_root=self.fx.repo,
-                variant=variant, out_path=self.out, grammar=grammar,
-                client=self.fake_client(), worker_factory=lambda _c: self.worker_cls(),
+    def test_process_crash_after_commit_repairs_torn_record_and_backfills(self):
+        def crash(_record):
+            with open(self.out, "ab") as handle:
+                handle.write(b'{"kind":"unit"')
+            os._exit(99)
+
+        pid = os.fork()
+        if pid == 0:
+            try:
+                self.run_arm(before_append=crash)
+            finally:
+                os._exit(98)
+        _, status = os.waitpid(pid, 0)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 99)
+        with closing(probe.lsr._connect(self.fx.db_path)) as conn:
+            conn.execute("UPDATE local_replay_lease SET lease_expires_at='2000-01-01'")
+        self.assertEqual(len(probe.read_records(self.out)), 1)
+        self.assertEqual(self.run_arm(), 1)
+        self.assertEqual(len(self.worker.calls), 1)
+        self.assertEqual(len(probe.read_records(self.out)), 3)
+        self.assertEqual(self.run_arm(), 0)
+
+    def test_io_failure_retries_without_rescoring_committed_unit(self):
+        def fail(_record):
+            raise OSError("disk full")
+
+        with self.assertRaisesRegex(OSError, "disk full"):
+            self.run_arm(before_append=fail)
+        self.assertEqual(self.run_arm(), 1)
+        self.assertEqual(len(self.worker.calls), 2)
+
+    def test_setup_failure_can_resume_after_repair(self):
+        with patch.object(probe.lsr, "_create_worktree", side_effect=OSError("worktree failed")):
+            with self.assertRaisesRegex(RuntimeError, "worktree failed"):
+                self.run_arm()
+        self.assertIsNone(self.compare()["verdict"])
+        self.assertEqual(self.run_arm(), 2)
+
+    def test_transient_unit_failure_retries_without_rescoring_other_units(self):
+        self.worker.per_call = lambda call: OSError("transient failure") if call == 2 else None
+        self.assertEqual(self.run_arm(), 2)
+        self.assertIsNone(self.compare()["verdict"])
+        self.assertEqual(self.run_arm(), 1)
+        self.assertEqual(self.run_arm(), 0)
+        self.assertEqual(len(self.worker.calls), 3)
+        records = probe.read_records(self.out)[1:]
+        self.assertEqual([record["status"] for record in records], ["scored", "error", "scored"])
+
+    def test_rerun_rejects_seed_change_for_used_variants(self):
+        with self.assertRaisesRegex(ValueError, "configuration changed"):
+            probe.register(self.fx.db_path, dict(self.manifest, seed=43))
+
+    def test_equal_counts_with_different_unit_identities_have_no_verdict(self):
+        self.run_arm("off")
+        self.run_arm("on")
+        with closing(probe.lsr._connect(self.fx.db_path)) as conn:
+            conn.execute("UPDATE local_replay_units SET generation_tokens_per_second=3.0")
+            self.assertIsNone(self.compare()["verdict"])
+            conn.execute(
+                "UPDATE local_replay_units SET sr_grammar=1 WHERE prompt_variant=?",
+                (probe.DEFAULT_VARIANT_ON,),
             )
-        report = probe.compare(self.fx.db_path, variant_off=probe.DEFAULT_VARIANT_OFF,
-                               variant_on=probe.DEFAULT_VARIANT_ON)
-        self.assertIn("off", report)
-        self.assertIn("on", report)
-        self.assertEqual(report["off"]["prompt_variant"], probe.DEFAULT_VARIANT_OFF)
-        self.assertEqual(report["on"]["prompt_variant"], probe.DEFAULT_VARIANT_ON)
-        self.assertEqual(report["off"]["units"], 2)
-        self.assertEqual(report["on"]["units"], 2)
-        self.assertIn(report["verdict"]["default"], ("on", "off"))
-        # The fake worker always writes the merged file: both arms pass.
-        self.assertEqual(report["off"]["unit_pass_rate"], 1.0)
-        self.assertEqual(report["on"]["unit_pass_rate"], 1.0)
+            self.assertEqual(self.compare()["verdict"]["default"], "on")
+            conn.execute(
+                "UPDATE local_replay_units SET symbol=symbol || '-changed' WHERE prompt_variant=?",
+                (probe.DEFAULT_VARIANT_ON,),
+            )
+        self.assertIsNone(self.compare()["verdict"])
 
-    def test_main_compare_mode_reads_the_db(self):
-        report = probe.main([
-            "--db-path", self.fx.db_path, "--compare",
-            "--variant-off", probe.DEFAULT_VARIANT_OFF, "--variant-on", probe.DEFAULT_VARIANT_ON,
-        ])
-        self.assertEqual(report, 0)
+    def test_arm_environment_is_pinned_and_rate_files_are_isolated(self):
+        settings = []
+
+        def observe(_call):
+            settings.append((os.environ[ENV_SR_GRAMMAR],
+                             os.environ["NEXUS_SHADOW_REPLAY_UNIT"],
+                             os.environ["LOCAL_EDIT_FORMAT"],
+                             os.environ[probe.ENV_RATES_PATH]))
+
+        self.worker.per_call = observe
+        with patch.dict(os.environ, {ENV_SR_GRAMMAR: "old", "LOCAL_EDIT_FORMAT": "unified"}):
+            self.run_arm("off", max_units=1)
+            self.run_arm("on", max_units=1)
+            self.assertEqual(os.environ[ENV_SR_GRAMMAR], "old")
+            self.assertEqual(os.environ["LOCAL_EDIT_FORMAT"], "unified")
+        self.assertEqual([row[:3] for row in settings],
+                         [("0", "hunk", "search_replace"), ("1", "hunk", "search_replace")])
+        self.assertNotEqual(settings[0][3], settings[1][3])
+        self.assertTrue(all(os.path.dirname(row[3]) == str(self.fx.root) for row in settings))
+
+    def test_equal_partial_runs_have_no_verdict(self):
+        self.run_arm("off", max_units=1)
+        self.run_arm("on", max_units=1)
+        self.assertIsNone(self.compare()["verdict"])
+
+    def test_seed_reaches_llama_server_payload_for_both_arms(self):
+        import asyncio
+        import json
+        import httpx
+
+        payloads = []
+
+        def respond(request):
+            payloads.append(json.loads(request.content))
+            return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+        for grammar in (None, 'root ::= "ok"'):
+            client = probe.SeededReplayClient(model="test", seed=self.manifest["seed"], timeout=1)
+            client.stream = False
+            with patch.object(client, "_http", side_effect=lambda timeout: httpx.AsyncClient(
+                timeout=timeout, transport=httpx.MockTransport(respond),
+            )):
+                asyncio.run(client.complete("task", grammar=grammar))
+        self.assertEqual([body["seed"] for body in payloads], [42, 42])
+        self.assertNotIn("grammar", payloads[0])
+        self.assertIn("grammar", payloads[1])
 
 
 if __name__ == "__main__":

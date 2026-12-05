@@ -1,38 +1,19 @@
 #!/usr/bin/env python3
-"""#707 probe: SR grammar on vs off on the fixed hunk replay set (#649).
-
-Runs the fixed hunk-level replay set twice with the same seed - once with
-``NEXUS_LOCAL_SR_GRAMMAR=0`` and once with ``=1`` - and decides the
-``NEXUS_LOCAL_SR_GRAMMAR`` default from the numbers
-(:func:`modules.sr_grammar.grammar_default_verdict`).
-
-The fixed set is every merged paid experiment with a base commit, in the same
-canonical order the sweep (:func:`modules.local_shadow_replay_hunks.
-next_hunk_candidate`) walks them. Both arms run greedy with one sample
-(``NEXUS_LOCAL_SAMPLES=1``, temperature 0), so the seed is identical and the
-only difference between the arms is the grammar constraint.
-
-Every scored unit is appended to ``--out`` as one JSON record (flushed and
-fsynced immediately), so an interrupted run keeps what it already measured;
-re-running the same command resumes, because the replay skips units and
-experiments that are already stored for the arm's variant label.
-
-``--compare`` only reads the ``--out`` records (or the database summaries of
-the two arm variants) and prints the ``format_round_rate`` /
-``unit_pass_rate`` / ``generation_tokens_per_second`` comparison plus the
-verdict. The numbers are meant to be posted on #637 and #694.
-"""
+"""Measure SR grammar on the full fixed #649 hunk replay set with a shared seed."""
 
 from __future__ import annotations
 
 import argparse
+import asyncio
+import fcntl
+import hashlib
 import json
 import logging
 import os
-import sqlite3
 import sys
+from contextlib import closing, contextmanager
 from pathlib import Path
-from typing import Any
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -40,32 +21,20 @@ if str(ROOT) not in sys.path:
 
 from modules import local_shadow_replay as lsr  # noqa: E402
 from modules import local_shadow_replay_hunks as lsh  # noqa: E402
-from modules.run_store import DEFAULT_DB_PATH  # noqa: E402
+from modules.local_model_rates import ENV_RATES_PATH  # noqa: E402
 from modules.sr_grammar import ENV_SR_GRAMMAR, grammar_default_verdict  # noqa: E402
+from scripts.local_model_bakeoff import SeededReplayClient  # noqa: E402
 
-logger = logging.getLogger(__name__)
-
-DEFAULT_VARIANT_OFF = "probe707-off"
-DEFAULT_VARIANT_ON = "probe707-on"
-ARM_OFF = "off"
-ARM_ON = "on"
-ARMS = (ARM_OFF, ARM_ON)
-
-# Same seed on both arms: one greedy sample (temperature 0, no server seed).
-ENV_LOCAL_SAMPLES = "NEXUS_LOCAL_SAMPLES"
+DEFAULT_SEED = 42
+DEFAULT_VARIANT_OFF = "probe707-seeded-off"
+DEFAULT_VARIANT_ON = "probe707-seeded-on"
+ARMS = ("off", "on")
+METRICS = ("format_round_rate", "unit_pass_rate", "generation_tokens_per_second")
 
 
 def fixed_hunk_replay_set(db_path: str) -> list[str]:
-    """The fixed #649 replay set: merged paid experiments with a base commit.
-
-    Canonical order (oldest adoption first), exactly what
-    :func:`modules.local_shadow_replay_hunks.next_hunk_candidate` walks, so
-    both arms replay the same experiments in the same order.
-    """
-    conn = sqlite3.connect(db_path, timeout=10)
-    conn.row_factory = sqlite3.Row
-    try:
-        rows = conn.execute(
+    with closing(lsr._read_conn(db_path)) as conn:
+        return [row["id"] for row in conn.execute(
             f"""SELECT e.id FROM experiments AS e
                 JOIN experiment_adoptions AS a ON a.experiment_id = e.id
                 WHERE a.status = ?
@@ -73,184 +42,221 @@ def fixed_hunk_replay_set(db_path: str) -> list[str]:
                   AND TRIM(COALESCE(e.base_commit_sha, '')) != ''
                 ORDER BY COALESCE(a.ended_at, a.updated_at, e.created_at), e.id""",
             (lsr.MERGED_ADOPTION_STATUS, *lsr.PAID_PROVIDERS),
-        ).fetchall()
-        return [str(row["id"]) for row in rows]
-    finally:
-        conn.close()
+        )]
 
 
-def append_record(out_path: str, record: dict[str, Any]) -> None:
-    """Append one JSON line to *out_path*, flushed and fsynced at once.
-
-    The record is the unit of durability: an interrupted probe keeps every
-    record written so far.
-    """
-    with open(out_path, "a", encoding="utf-8") as handle:
-        handle.write(json.dumps(record, default=str) + "\n")
-        handle.flush()
-        os.fsync(handle.fileno())
+def read_records(out_path: str) -> list[dict]:
+    with open(out_path, "rb") as handle:
+        return [json.loads(line) for line in handle if line.endswith(b"\n")]
 
 
-def read_records(out_path: str) -> list[dict[str, Any]]:
-    records: list[dict[str, Any]] = []
-    with open(out_path, encoding="utf-8") as handle:
-        for line in handle:
-            line = line.strip()
-            if line:
-                records.append(json.loads(line))
-    return records
+@contextmanager
+def journal(out_path: str):
+    """Lock the output and discard a torn last record before resuming."""
+    with open(out_path, "a+b") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        handle.seek(0)
+        records = []
+        while line := handle.readline():
+            if not line.endswith(b"\n"):
+                handle.truncate(handle.tell() - len(line))
+                break
+            records.append(json.loads(line))
+
+        def append(record):
+            handle.write(json.dumps(record, sort_keys=True).encode() + b"\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+
+        yield records, append
 
 
-def unit_record(arm: str, variant: str, summary: dict[str, Any]) -> dict[str, Any]:
-    """One incremental ``--out`` record per scored unit of a replay summary."""
-    experiment_id = str(summary.get("experiment_id") or "")
-    return {
-        "kind": "unit",
-        "arm": arm,
-        "prompt_variant": variant,
-        "experiment_id": experiment_id,
-        "run_status": summary.get("status"),
-        "units": [
-            {
-                "file": unit.get("file"),
-                "symbol": unit.get("symbol"),
-                "status": unit.get("status"),
-                "rounds": unit.get("rounds"),
-                "format_rounds": unit.get("format_rounds"),
-                "tests_passed": unit.get("tests_passed"),
-                "sr_grammar": unit.get("sr_grammar"),
-                "generation_tokens_per_second": unit.get("generation_tokens_per_second"),
-                "seconds": unit.get("seconds"),
-                "error": unit.get("error"),
-            }
-            for unit in summary.get("units") or []
-        ],
-    }
+def manifest_for(db_path, seed, variant_off, variant_on, model):
+    if not 0 <= seed < 2**32 - 1:
+        raise ValueError("seed must be an explicit llama-server seed (0 through 4294967294)")
+    if variant_off == variant_on:
+        raise ValueError("the arms need distinct variant labels")
+    experiments = fixed_hunk_replay_set(db_path)
+    if not experiments:
+        raise ValueError("empty fixed replay set")
+    return {"kind": "manifest", "seed": seed, "model": model,
+            "variants": {"off": variant_off, "on": variant_on}, "experiments": experiments}
 
 
-def arm_summaries(db_path: str, variant_off: str, variant_on: str) -> dict[str, dict[str, Any]]:
-    """The ``unit_variant_summary`` rows of the two probe variants (vm host)."""
-    wanted = {variant_off: ARM_OFF, variant_on: ARM_ON}
-    out: dict[str, dict[str, Any]] = {}
-    for row in lsh.unit_variant_summary(db_path=db_path):
-        arm = wanted.get(str(row.get("prompt_variant")))
-        if arm is not None and row.get("host") in (None, lsh.HOST_VM):
-            out[arm] = row
-    return out
+def register(db_path, manifest):
+    """Bind variant labels to one probe configuration for this database."""
+    encoded = json.dumps(manifest, sort_keys=True)
+    with closing(lsr._connect(db_path)) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("CREATE TABLE IF NOT EXISTS sr_grammar_probe_variants "
+                     "(variant TEXT PRIMARY KEY, manifest TEXT NOT NULL)")
+        for variant in manifest["variants"].values():
+            row = conn.execute("SELECT manifest FROM sr_grammar_probe_variants WHERE variant=?",
+                               (variant,)).fetchone()
+            if row:
+                if row["manifest"] != encoded:
+                    raise ValueError(f"probe configuration changed for {variant}")
+                continue
+            legacy = conn.execute(
+                "SELECT 1 FROM local_replay_unit_runs WHERE prompt_variant=? UNION ALL "
+                "SELECT 1 FROM local_replay_units WHERE prompt_variant=? LIMIT 1", (variant, variant),
+            ).fetchone()
+            if legacy:
+                raise ValueError(f"variant {variant} already has unregistered replay results")
+            conn.execute("INSERT INTO sr_grammar_probe_variants VALUES (?, ?)", (variant, encoded))
+        conn.execute("COMMIT")
 
 
-def compare(db_path: str, *, variant_off: str, variant_on: str) -> dict[str, Any]:
-    """Compare the two arms from the database summaries and decide the default."""
-    summaries = arm_summaries(db_path, variant_off, variant_on)
-    off = summaries.get(ARM_OFF) or {}
-    on = summaries.get(ARM_ON) or {}
-    verdict = grammar_default_verdict(off, on)
-    return {
-        "variant_off": variant_off,
-        "variant_on": variant_on,
-        "off": off,
-        "on": on,
-        "verdict": verdict,
-    }
-
-
-def run_arm(
-    arm: str,
-    experiments: list[str],
-    *,
-    db_path: str,
-    repo_root: str,
-    variant: str,
-    out_path: str,
-    max_units: int | None = None,
-    grammar: bool,
-    client: Any | None = None,
-    worker_factory: Any | None = None,
-    test_runner: Any | None = None,
-) -> dict[str, Any]:
-    """Replay the fixed set for one arm, appending one record per experiment.
-
-    Resumable: finished experiments and units are skipped by the replay
-    itself, so a re-run continues where an interrupted run stopped. *max_units*
-    bounds the units this invocation may score in total (across experiments).
-    """
-    if arm not in ARMS:
-        raise ValueError(f"arm must be one of {ARMS}")
-    os.environ[ENV_LOCAL_SAMPLES] = "1"  # greedy, same seed on both arms
-    os.environ[ENV_SR_GRAMMAR] = "1" if grammar else "0"
-    budget = max_units
+def run_arm(arm, manifest, *, db_path, repo_root, records, append, client,
+            max_units=None, worker_factory=None, test_runner=None):
+    variant = manifest["variants"][arm]
+    exported = {(r["experiment_id"], r["file"], r["symbol"]): r
+                for r in records if r.get("kind") == "unit" and r["arm"] == arm}
     scored = 0
-    for experiment_id in experiments:
-        if budget is not None and budget <= 0:
-            break
-        per_experiment = budget
-        summary = lsr.replay(
-            experiment_id, repo_root=repo_root, db_path=db_path, variant=variant,
-            client=client, worker_factory=worker_factory, test_runner=test_runner,
-            unit="hunk", max_units=per_experiment,
-        )
-        if summary is None:
-            continue
-        record = unit_record(arm, variant, summary)
-        record["scored_now"] = int(summary.get("ran_units") or 0)
-        append_record(out_path, record)
-        scored += record["scored_now"]
-        if budget is not None:
-            budget -= record["scored_now"]
-    return {"arm": arm, "variant": variant, "grammar": grammar,
-            "experiments": len(experiments), "scored_now": scored}
+
+    def export(unit):
+        if unit["status"] == lsh.UNIT_RUNNING:
+            return
+        key = (unit["experiment_id"], unit["file"], unit["symbol"])
+        record = {"kind": "unit", "arm": arm, **unit}
+        if exported.get(key) != record:
+            append(record)
+            exported[key] = record
+
+    # Each lane learns from its own calls and keeps those rates on resume.
+    # Never use the deployment's rate file in an offline probe.
+    variant_digest = hashlib.sha256(variant.encode()).hexdigest()[:16]
+    rates_path = Path(db_path).with_suffix(f".{variant_digest}.rates.json")
+    with patch.dict(os.environ, {"NEXUS_SHADOW_REPLAY_UNIT": "hunk",
+                                 "NEXUS_LOCAL_SAMPLES": "1",
+                                 "LOCAL_EDIT_FORMAT": "search_replace",
+                                 ENV_RATES_PATH: str(rates_path),
+                                 ENV_SR_GRAMMAR: str(int(arm == "on"))}):
+        for experiment in manifest["experiments"]:
+            # Replay commits before exporting. Backfill any committed records
+            # that did not reach the journal before the previous process died.
+            with closing(lsr._read_conn(db_path)) as conn:
+                for unit in lsh.stored_units(conn, experiment, variant):
+                    export(unit)
+            budget = None if max_units is None else max_units - scored
+            if budget == 0:
+                continue
+            summary = lsh.replay_hunks(
+                experiment, repo_root=repo_root, db_path=db_path, variant=variant,
+                client=client, worker_factory=worker_factory, test_runner=test_runner,
+                max_units=budget, on_unit_stored=export, retry_errors=True,
+            )
+            if summary is None:
+                raise RuntimeError("another replay holds the database lease")
+            for unit in summary["units"]:
+                export(unit)
+            if summary["status"] == lsh.RUN_ERROR:
+                raise RuntimeError(f"{experiment}: {summary['error']}")
+            scored += summary["ran_units"]
+    return scored
+
+
+def compare(db_path, manifest):
+    """Issue a verdict only for the same complete, successfully measured unit set."""
+    variants = manifest["variants"]
+    pending = {}
+    identities = {}
+    revisions = {}
+    with closing(lsr._read_conn(db_path)) as conn:
+        for arm, variant in variants.items():
+            runs = {r["experiment_id"]: r for r in conn.execute(
+                "SELECT * FROM local_replay_unit_runs WHERE prompt_variant=?", (variant,))}
+            units = list(conn.execute(
+                "SELECT * FROM local_replay_units WHERE prompt_variant=? AND host=?",
+                (variant, lsh.HOST_VM)))
+            identities[arm] = {(u["experiment_id"], u["file"], u["symbol"]) for u in units}
+            revisions[arm] = {experiment: run["merged_commit"] for experiment, run in runs.items()}
+            counts = {experiment: 0 for experiment in runs}
+            for unit in units:
+                if (unit["status"] not in (lsh.UNIT_RUNNING, lsh.UNIT_ERROR)
+                        and unit["experiment_id"] in counts):
+                    counts[unit["experiment_id"]] += 1
+            expected = set(manifest["experiments"])
+            unexpected = {unit["experiment_id"] for unit in units} - expected
+            unfinished = {experiment for experiment, run in runs.items()
+                          if run["status"] not in (lsh.RUN_DONE, lsh.RUN_NO_UNITS)
+                          or counts[experiment] != (run["units"] or 0)}
+            pending[arm] = sorted((expected ^ runs.keys()) | unexpected | unfinished)
+    if (any(pending.values()) or not identities["off"] or identities["off"] != identities["on"]
+            or revisions["off"] != revisions["on"]):
+        return {"pending": pending, "verdict": None}
+    summaries = {row["prompt_variant"]: row for row in lsh.unit_variant_summary(db_path=db_path)
+                 if row["host"] == lsh.HOST_VM}
+    off, on = (summaries.get(variants[arm], {}) for arm in ARMS)
+    report = {"seed": manifest["seed"], "off": off, "on": on, "verdict": None}
+    if off.get("sr_grammar_units") != 0 or not on.get("sr_grammar_units"):
+        report["reason"] = "unit telemetry did not confirm both grammar settings"
+    elif any(row.get(metric) is None for row in (off, on) for metric in METRICS):
+        report["reason"] = "the completed arms lack one or more requested metrics"
+    else:
+        report["verdict"] = grammar_default_verdict(off, on)
+    return report
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--db-path", default=DEFAULT_DB_PATH)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--db-path", required=True, help="writable copy of the snapshot")
     parser.add_argument("--repo-root", default=str(ROOT))
-    parser.add_argument("--out", help="incremental JSONL record file (run mode)")
-    parser.add_argument("--experiments", nargs="*", default=None,
-                        help="experiment ids (default: the whole fixed #649 set)")
-    parser.add_argument("--max-experiments", type=int, default=None,
-                        help="only the first N experiments of the fixed set, per arm")
-    parser.add_argument("--max-units", type=int, default=None,
-                        help="global unit budget per arm for this invocation")
-    parser.add_argument("--arms", default="both", choices=("off", "on", "both"),
-                        help="which arm(s) to run")
+    parser.add_argument("--out", required=True, help="incremental JSONL journal")
+    parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
+    parser.add_argument("--max-units", type=int, help="new unit budget per arm for this invocation")
+    parser.add_argument("--arms", default="both", choices=(*ARMS, "both"))
     parser.add_argument("--variant-off", default=DEFAULT_VARIANT_OFF)
     parser.add_argument("--variant-on", default=DEFAULT_VARIANT_ON)
-    parser.add_argument("--compare", action="store_true",
-                        help="only compare the two arms and print the #707 verdict")
+    parser.add_argument("--compare", action="store_true")
     args = parser.parse_args(argv)
+    if args.max_units is not None and args.max_units < 1:
+        parser.error("--max-units must be positive")
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
-
-    if args.compare:
-        report = compare(args.db_path, variant_off=args.variant_off, variant_on=args.variant_on)
-        print(json.dumps(report, indent=2, default=str))
-        return 0
-
-    if not args.out:
-        parser.error("run mode needs --out (incremental records)")
-
-    experiments = args.experiments
-    if experiments is None:
-        experiments = fixed_hunk_replay_set(args.db_path)
-        if args.max_experiments is not None:
-            experiments = experiments[:args.max_experiments]
-    if not experiments:
-        print(json.dumps({"error": "empty fixed replay set"}, indent=2))
-        return 1
-
-    arms = ARMS if args.arms == "both" else (args.arms,)
-    ran = []
-    for arm in arms:
-        variant = args.variant_on if arm == ARM_ON else args.variant_off
-        ran.append(run_arm(
-            arm, experiments, db_path=args.db_path, repo_root=args.repo_root,
-            variant=variant, out_path=args.out, max_units=args.max_units, grammar=(arm == ARM_ON),
-        ))
-    report = compare(args.db_path, variant_off=args.variant_off, variant_on=args.variant_on)
-    report["ran"] = ran
-    print(json.dumps(report, indent=2, default=str))
-    return 0
+    db_path, out_path = Path(args.db_path), Path(args.out)
+    if not db_path.is_file():
+        parser.error("--db-path must point to an existing writable database copy")
+    if out_path.exists() and db_path.samefile(out_path):
+        parser.error("--out must be a different file from --db-path")
+    if args.compare and not out_path.is_file():
+        parser.error("comparison requires an existing probe journal")
+    snapshot = os.getenv("NEXUS_PROD_DB_SNAPSHOT")
+    if snapshot and Path(snapshot).is_file():
+        snapshot_path = Path(snapshot)
+        if db_path.samefile(snapshot_path):
+            parser.error("--db-path must point to a writable copy of the snapshot")
+        if out_path.exists() and out_path.samefile(snapshot_path):
+            parser.error("--out must be a different file from the snapshot")
+    timeout = min(lsr.offline_local_call_timeout_seconds(), lsh.unit_timeout_seconds())
+    client = SeededReplayClient(model=None, seed=args.seed, timeout=timeout)
+    manifest = manifest_for(args.db_path, args.seed, args.variant_off, args.variant_on, client.model)
+    with journal(args.out) as (records, append):
+        if records and records[0] != manifest:
+            parser.error("output journal belongs to a different probe configuration")
+        if args.compare:
+            if not records:
+                parser.error("comparison requires an existing probe journal")
+            with closing(lsr._read_conn(args.db_path)) as conn:
+                registered = conn.execute(
+                    "SELECT COUNT(*) FROM sr_grammar_probe_variants WHERE manifest=?",
+                    (json.dumps(manifest, sort_keys=True),),
+                ).fetchone()[0]
+            if registered != 2:
+                parser.error("database lacks this probe configuration")
+        else:
+            if not asyncio.run(client.is_available()):
+                parser.error("the local llama-server is unavailable")
+            register(args.db_path, manifest)
+            if not records:
+                append(manifest)
+            for arm in ARMS if args.arms == "both" else (args.arms,):
+                run_arm(arm, manifest, db_path=args.db_path, repo_root=args.repo_root,
+                        records=records, append=append, client=client, max_units=args.max_units)
+        report = compare(args.db_path, manifest)
+    print(json.dumps(report, indent=2))
+    expects_verdict = args.compare or (args.arms == "both" and args.max_units is None)
+    return int(expects_verdict and report["verdict"] is None)
 
 
 if __name__ == "__main__":
