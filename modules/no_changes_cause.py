@@ -81,12 +81,21 @@ def has_worker_failure_tokens(error_text: Any) -> bool:
     For runs without a recorded ``no_changes_cause`` token: a failed or
     edit-format run whose interrupted checkpoint appended the no-publishable
     text still carries these tokens, so they must not count as empty-diff ends.
+    #920: a usage-limit refusal ("You've hit your weekly limit") is a worker
+    failure too, so the #753 usage-limit tokens from
+    ``coding_provider.is_provider_limit`` count here as well.
     """
     lowered = str(error_text or "").lower()
-    return any(
+    if any(
         token in lowered
         for token in _LIMIT_OR_TIMEOUT_TOKENS + _EDIT_FORMAT_TOKENS
-    )
+    ):
+        return True
+    # Lazy import: coding_provider pulls in every worker module, and
+    # nexus_initiative already imports this module at load time.
+    from modules.coding_provider import is_provider_limit
+
+    return is_provider_limit(lowered)
 
 
 def _csv_tool_names(csv: str) -> set[str]:
