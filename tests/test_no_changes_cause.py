@@ -31,7 +31,7 @@ from modules.no_changes_cause import (
     classify,
     has_worker_failure_tokens,
 )
-from scripts.no_changes_causes import cause_from_error_token, collect, read_events
+from scripts.no_changes_causes import cause_from_error_token, collect, no_changes_share, read_events
 from modules.central_logging import ExperimentLogger, read_log_entries
 from modules.codex_worker import CodexResult
 from modules.experiment_service import STATUS_NEEDS_REVIEW, ExperimentService
@@ -416,6 +416,104 @@ class CliTests(unittest.TestCase):
                 done = subprocess.run(command, cwd=REPO_ROOT, capture_output=True, text=True, timeout=60)
                 self.assertEqual(0, done.returncode, done.stderr)
                 self.assertEqual(expected, done.stdout)
+                self.assertEqual(db_before, db.read_bytes())
+
+
+class NoChangesShareTests(unittest.TestCase):
+    """#923: share of 'no publishable changes' among experiments finished
+    (ended_at) inside a window, counted by one conditional-aggregation SQL."""
+
+    def _db(self, root: Path, rows: list[tuple]) -> Path:
+        db = root / "agent.db"
+        with sqlite3.connect(db) as conn:
+            conn.execute(
+                "CREATE TABLE experiments (id TEXT PRIMARY KEY, goal TEXT, status TEXT, "
+                "created_at TEXT, error TEXT, ended_at TEXT)"
+            )
+            conn.executemany(
+                "INSERT INTO experiments (id, goal, status, created_at, error, ended_at) "
+                "VALUES (?, 'g', 'failed', ?, ?, ?)",
+                rows,
+            )
+        return db
+
+    def test_counts_by_ended_at_not_created_at(self) -> None:
+        with tempfile.TemporaryDirectory(dir=REPO_ROOT) as tmp:
+            db = self._db(Path(tmp), [
+                # created before the window, finished inside: counted
+                ("e1", "2026-07-31T23:00:00", NO_PUBLISHABLE, "2026-08-05T10:00:00"),
+                # created inside the window, finished after it: not counted
+                ("e2", "2026-08-02T10:00:00", NO_PUBLISHABLE, "2026-08-20T10:00:00"),
+                # finished inside but not a no-changes failure: denominator only
+                ("e3", "2026-08-03T10:00:00", "tests failed (exit code 1)", "2026-08-06T10:00:00"),
+                # never finished: excluded entirely
+                ("e4", "2026-08-04T10:00:00", NO_PUBLISHABLE, None),
+            ])
+            self.assertEqual(
+                (1, 2), no_changes_share(db, "2026-08-01T00:00:00", "2026-08-13T00:00:00"),
+            )
+
+    def test_window_is_start_inclusive_end_exclusive(self) -> None:
+        with tempfile.TemporaryDirectory(dir=REPO_ROOT) as tmp:
+            db = self._db(Path(tmp), [
+                ("at_start", "2026-07-01T00:00:00", NO_PUBLISHABLE, "2026-08-01T00:00:00"),
+                ("at_end", "2026-07-01T00:00:00", NO_PUBLISHABLE, "2026-08-13T00:00:00"),
+                ("inside", "2026-07-01T00:00:00", "ok", "2026-08-06T00:00:00"),
+            ])
+            self.assertEqual(
+                (1, 2), no_changes_share(db, "2026-08-01T00:00:00", "2026-08-13T00:00:00"),
+            )
+
+    def test_empty_window_is_none(self) -> None:
+        with tempfile.TemporaryDirectory(dir=REPO_ROOT) as tmp:
+            db = self._db(Path(tmp), [
+                ("e1", "2026-08-02T10:00:00", NO_PUBLISHABLE, "2026-08-20T10:00:00"),
+            ])
+            self.assertIsNone(
+                no_changes_share(db, "2026-08-01T00:00:00", "2026-08-13T00:00:00"),
+            )
+
+    def test_single_sql_statement(self) -> None:
+        import scripts.no_changes_causes as ncc
+
+        with tempfile.TemporaryDirectory(dir=REPO_ROOT) as tmp:
+            db = self._db(Path(tmp), [
+                ("e1", "2026-08-02T10:00:00", NO_PUBLISHABLE, "2026-08-05T10:00:00"),
+            ])
+            statements: list[str] = []
+            real_connect = sqlite3.connect
+
+            def tracing_connect(*args, **kwargs):
+                conn = real_connect(*args, **kwargs)
+                conn.set_trace_callback(statements.append)
+                return conn
+
+            with patch.object(ncc.sqlite3, "connect", side_effect=tracing_connect):
+                result = no_changes_share(db, "2026-08-01T00:00:00", "2026-08-13T00:00:00")
+            self.assertEqual((1, 1), result)
+            self.assertEqual(1, len(statements))
+
+    def test_cli_share_option(self) -> None:
+        with tempfile.TemporaryDirectory(dir=REPO_ROOT) as tmp:
+            root = Path(tmp)
+            db = self._db(root, [
+                ("e1", "2026-07-31T23:00:00", NO_PUBLISHABLE, "2026-08-05T10:00:00"),
+                ("e2", "2026-08-03T10:00:00", "tests failed (exit code 1)", "2026-08-06T10:00:00"),
+            ])
+            log_dir = root / "experiment-logs"
+            log_dir.mkdir()
+            command = [
+                sys.executable, "scripts/no_changes_causes.py",
+                "--db", str(db), "--log-dir", str(log_dir),
+                "--share", "2026-08-01T00:00:00:2026-08-13T00:00:00",
+                "--share", "2026-09-01:2026-09-13",
+            ]
+            db_before = db.read_bytes()
+            for _ in range(2):
+                done = subprocess.run(command, cwd=REPO_ROOT, capture_output=True, text=True, timeout=60)
+                self.assertEqual(0, done.returncode, done.stderr)
+                self.assertIn("share 2026-08-01T00:00:00..2026-08-13T00:00:00: 1/2 (50.0%)", done.stdout)
+                self.assertIn("share 2026-09-01..2026-09-13: n/a", done.stdout)
                 self.assertEqual(db_before, db.read_bytes())
 
 
