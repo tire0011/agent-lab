@@ -22,11 +22,13 @@ from modules.experiment_adoption_service import (
     STATUS_FAILED,
     STATUS_NEEDS_REVIEW,
 )
+from modules.experiment_adoption_parts.core import REVIEW_BLOCKER_GITHUB_LIFECYCLE
 from modules.github_work_tracking import GitHubCIVerification
+from modules.nexus_initiative import KIND_INTEGRATION, NexusInitiativeService
 from tests.test_experiment_adoption_service import AdoptionRepoFixture
 
 
-class ManualReviewLoggingTests(unittest.TestCase):
+class _ManualReviewFixture(unittest.TestCase):
     def setUp(self) -> None:
         self.fx = AdoptionRepoFixture()
         self.addCleanup(self.fx.close)
@@ -75,7 +77,9 @@ class ManualReviewLoggingTests(unittest.TestCase):
         finally:
             conn.close()
 
-    # ---- tests ---------------------------------------------------------
+
+
+class ManualReviewLoggingTests(_ManualReviewFixture):
 
     def test_two_candidate_polls_log_no_manual_review_assessment(self):
         """Two polls of the same terminal needs_review row stay silent.
@@ -109,6 +113,79 @@ class ManualReviewLoggingTests(unittest.TestCase):
 
         self.assertEqual(first.category, "no_ci_evidence")
         self.assertEqual(second.category, "no_ci_evidence")
+        self.assertEqual(len(self._events("stale_adoption_assessment")), 2)
+
+
+class InitiativeCandidatePollTests(_ManualReviewFixture):
+    """The real path: initiative candidate discovery with the real adoption service.
+
+    The earlier attempt only called ``assess_failure()`` directly; the review
+    asked for two actual candidate polls (#807).
+    """
+
+    def _initiative(self) -> NexusInitiativeService:
+        svc = NexusInitiativeService(
+            db_path=self.fx.db_path,
+            experiment_service=self.fx.experiment_service,
+            adoption_service=self.fx.adoption_service,
+            controller=None,
+            idea_lister=lambda: [],
+        )
+        self.addCleanup(svc.close)
+        return svc
+
+    def _integration_refs(self, svc: NexusInitiativeService) -> list[str]:
+        return [c.ref for c in svc.candidates() if c.kind == KIND_INTEGRATION]
+
+    def test_terminal_record_is_excluded_from_two_polls_without_log_events(self):
+        self._insert_adoption(STATUS_NEEDS_REVIEW, "needs a human decision")
+        svc = self._initiative()
+
+        first = self._integration_refs(svc)
+        second = self._integration_refs(svc)
+
+        self.assertNotIn(self.experiment_id, first)
+        self.assertNotIn(self.experiment_id, second)
+        self.assertEqual(self._events("stale_adoption_assessment"), [])
+
+    def test_a_fresh_service_instance_also_stays_silent(self):
+        """A restarted tick (new service, same DB) must not log it either."""
+        self._insert_adoption(STATUS_NEEDS_REVIEW, "needs a human decision")
+
+        self.assertNotIn(self.experiment_id, self._integration_refs(self._initiative()))
+        self.assertNotIn(self.experiment_id, self._integration_refs(self._initiative()))
+        self.assertEqual(self._events("stale_adoption_assessment"), [])
+
+    def test_a_crashing_assessment_still_skips_the_candidate(self):
+        """An exception halfway through the assessment is not a reason to retry."""
+        self._insert_adoption(STATUS_NEEDS_REVIEW, "needs a human decision")
+        svc = self._initiative()
+
+        with patch.object(
+            self.fx.adoption_service, "_assess_failure", side_effect=RuntimeError("db gone")
+        ):
+            self.assertNotIn(self.experiment_id, self._integration_refs(svc))
+        # The next poll works normally again and stays silent.
+        self.assertNotIn(self.experiment_id, self._integration_refs(svc))
+        self.assertEqual(self._events("stale_adoption_assessment"), [])
+
+    def test_a_cleared_review_blocker_is_still_picked_and_logged(self):
+        """Only the terminal verdict is silent; a resumable one keeps its log line."""
+        self._insert_adoption(
+            STATUS_NEEDS_REVIEW,
+            "GitHub lifecycle is not configured; needs review",
+        )
+        svc = self._initiative()
+        with patch.object(
+            self.fx.adoption_service, "_review_blocker_of", return_value=REVIEW_BLOCKER_GITHUB_LIFECYCLE
+        ), patch.object(
+            self.fx.github_work_tracking, "require_lifecycle_ready", return_value=None
+        ):
+            first = self._integration_refs(svc)
+            second = self._integration_refs(svc)
+
+        self.assertIn(self.experiment_id, first)
+        self.assertIn(self.experiment_id, second)
         self.assertEqual(len(self._events("stale_adoption_assessment")), 2)
 
 
