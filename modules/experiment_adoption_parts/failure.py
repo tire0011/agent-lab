@@ -54,10 +54,14 @@ class FailureMixin:
         such a failure is superseded only by green authoritative CI for the exact
         verified checkpoint now (#136, #134). A genuinely broken implementation is
         never retried - its CI is red or missing. The outcome is logged once here as
-        ``stale_adoption_assessment`` (#141).
+        ``stale_adoption_assessment`` (#141) - except a terminal ``manual_review``
+        verdict, which comes from stored state alone and consults no live evidence,
+        so re-logging it on every poll only filled the logs (#807).
         """
         elog = self._elog(experiment_id)
         assessment = self._assess_failure(experiment_id, elog)
+        if assessment.category == "manual_review":
+            return assessment
         level = "info" if assessment.retryable else "warning"
         getattr(elog, level)(
             "assessment",
