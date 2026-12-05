@@ -33,6 +33,7 @@ from modules.coding_provider import (
 from modules.redaction import sanitized_reason
 from modules.run_store import DEFAULT_DB_PATH, init_db, insert_activity, list_activity
 
+from ..git_utils import _run_git
 from ..models import (
     Experiment,
     ExperimentAlreadyActiveError,
@@ -75,6 +76,33 @@ from .core import (
 
 
 logger = logging.getLogger("modules.experiment_service")
+
+
+def _worktree_has_finished_work(worktree_path: str | None, base_commit_sha: str | None) -> bool:
+    """True when *worktree_path* exists and holds a commit ahead of
+    *base_commit_sha* or uncommitted changes (#926): implementation work that a
+    restart interrupted after it finished, and that a resume could pick up."""
+    if not worktree_path or not Path(worktree_path).is_dir():
+        return False
+    status = _run_git(["status", "--porcelain"], cwd=worktree_path, timeout=30)
+    if status.returncode != 0:
+        return False
+    if status.stdout.strip():
+        return True
+    head = _run_git(["rev-parse", "HEAD"], cwd=worktree_path, timeout=30)
+    if head.returncode != 0:
+        return False
+    if not base_commit_sha:
+        return bool(head.stdout.strip())
+    ahead = _run_git(
+        ["rev-list", "--count", f"{base_commit_sha}..HEAD"], cwd=worktree_path, timeout=30
+    )
+    return (
+        ahead.returncode == 0
+        and ahead.stdout.strip().isdigit()
+        and int(ahead.stdout.strip()) > 0
+    )
+
 
 class RecordsMixin:
     """Experiment records and state methods of :class:`ExperimentService`."""
@@ -1088,11 +1116,19 @@ class RecordsMixin:
         Implementation/verification become ``interrupted`` (legacy ``selecting`` becomes
         ``failed``); worktrees are deliberately retained for inspection or retry.
 
+        #926 (resume, part 1): an implementing/verifying row whose implementation
+        phase finished (``implementation_ended_at`` set) and whose worktree holds a
+        commit ahead of its base or uncommitted changes is parked as
+        ``resume_pending=1`` - the implementation work exists and only the resume is
+        missing, so the row must not count as a fresh attempt. Every other row gets
+        ``resume_pending=0`` and behaves exactly as before.
+
         Returns the list of reconciled experiment ids.
         """
         with self._lock:
             rows = self._conn.execute(
-                "SELECT id, status FROM experiments WHERE status IN (?, ?, ?)",
+                "SELECT id, status, implementation_ended_at, worktree_path, base_commit_sha "
+                "FROM experiments WHERE status IN (?, ?, ?)",
                 (STATUS_SELECTING, STATUS_IMPLEMENTING, STATUS_VERIFYING),
             ).fetchall()
         marked: list[str] = []
@@ -1101,10 +1137,18 @@ class RecordsMixin:
             terminal_status = (
                 STATUS_FAILED if row["status"] == STATUS_SELECTING else STATUS_INTERRUPTED
             )
+            resume_pending = int(
+                bool(
+                    terminal_status == STATUS_INTERRUPTED
+                    and row["implementation_ended_at"]
+                    and _worktree_has_finished_work(row["worktree_path"], row["base_commit_sha"])
+                )
+            )
             if self._transition(
                 row["id"], row["status"], terminal_status,
                 ended_at=_utcnow_iso(),
                 error=_INTERRUPTED_BY_RESTART_ERROR,
+                resume_pending=resume_pending,
             ):
                 # Clearing the registry also makes in-process startup reconciliation safe and prevents
                 # stale cancellation targets.

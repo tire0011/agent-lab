@@ -1146,7 +1146,8 @@ class NexusInitiativeService:
         blocked. Pipeline crashes are not attempts (#467): after
         ``_MAX_ISSUE_ATTEMPTS`` crashes the issue waits for a newer commit on
         main. The newest integration-conflict stop is not an attempt (#485),
-        older ones are.
+        older ones are. A run parked as resume_pending is not an attempt
+        either (#926): it finished its implementation and awaits a resume.
         """
         # issue -> experiment -> (when, why it failed)
         failed: dict[int, dict[str, tuple[str, str]]] = {}
@@ -1160,6 +1161,14 @@ class NexusInitiativeService:
         # issue -> experiment -> (when it ended, the crash)
         crashes: dict[int, dict[str, tuple[str, str]]] = {}
         blocked: set[int] = set()
+        # #926: resume_pending exists only after the run_store migration ran;
+        # hand-built schemas without the column select 0 for every row.
+        experiment_columns = {
+            column[1] for column in self._conn.execute("PRAGMA table_info(experiments)")
+        }
+        resume_pending_column = (
+            "e.resume_pending" if "resume_pending" in experiment_columns else "0"
+        )
         for table in ("github_experiment_links", "github_work_links"):
             try:
                 rows = self._conn.execute(
@@ -1167,6 +1176,7 @@ class NexusInitiativeService:
                     SELECT l.issue_number AS issue_number,
                            l.experiment_id AS experiment_id, e.status AS status,
                            e.error AS error, e.created_at AS created_at, e.ended_at AS ended_at,
+                           {resume_pending_column} AS resume_pending,
                            a.status AS adoption_status, a.reason AS adoption_reason
                     FROM {table} l LEFT JOIN experiments e ON e.id = l.experiment_id
                     LEFT JOIN experiment_adoptions a ON a.experiment_id = l.experiment_id
@@ -1182,6 +1192,10 @@ class NexusInitiativeService:
                 # ensure_for_source records the source before any experiment
                 # exists (#464): a link without an experiment is no work.
                 if row["experiment_id"] is None:
+                    continue
+                # A run parked for resume (#926) is not a fresh attempt: its
+                # implementation finished and only the resume is missing.
+                if row["resume_pending"]:
                     continue
                 # A goal-policy rejection is neither an attempt nor a block
                 # (#408): the preflight in _issue_candidates judges the text.

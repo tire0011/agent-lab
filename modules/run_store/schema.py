@@ -563,6 +563,10 @@ _EXPERIMENTS_ADDITIVE_COLUMNS = [
     ("diff_files", "INTEGER"),
     ("diff_added", "INTEGER"),
     ("diff_removed", "INTEGER"),
+    # #926 (resume, part 1): 1 when a restart-interrupted run had finished its
+    # implementation with unpushed work in its worktree, so it is parked for
+    # resume instead of counting as a fresh attempt; NULL/0 otherwise.
+    ("resume_pending", "INTEGER"),
 ]
 
 # Same additive treatment for ``codex_tasks``: the table predates the second

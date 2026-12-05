@@ -178,6 +178,9 @@ class Experiment:
     diff_files: int | None = None
     diff_added: int | None = None
     diff_removed: int | None = None
+    # 1 when a restart-interrupted run finished its implementation with work in
+    # its worktree and is parked for resume (#926); None/0 otherwise.
+    resume_pending: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -241,6 +244,7 @@ class Experiment:
             "diff_files": self.diff_files,
             "diff_added": self.diff_added,
             "diff_removed": self.diff_removed,
+            "resume_pending": self.resume_pending,
         }
 
 
@@ -320,6 +324,7 @@ def _row_to_experiment(row: sqlite3.Row) -> Experiment:
         diff_files=row["diff_files"] if "diff_files" in row.keys() else None,
         diff_added=row["diff_added"] if "diff_added" in row.keys() else None,
         diff_removed=row["diff_removed"] if "diff_removed" in row.keys() else None,
+        resume_pending=row["resume_pending"] if "resume_pending" in row.keys() else None,
     )
 
 
