@@ -55,6 +55,31 @@ CodexResult = WorkerResult
 # Historical private alias kept for callers/tests importing it from here.
 _truncate = truncate_output
 
+#: Item type in the codex JSONL transcript that marks a file change. Owned here
+#: so the no-changes classifier can derive its edit signals from the worker
+#: modules instead of repeating literals (#912).
+FILE_CHANGE_ITEM_TYPE = "file_change"
+
+
+def edit_item_types(stdout: str) -> list[str]:
+    """Sorted item types in a codex JSONL transcript that changed files.
+
+    Meant to be logged as a bounded comma-separated summary *before*
+    ``central_logging`` clips the stdout transcript (#912).
+    """
+    types: set[str] = set()
+    for line in (stdout or "").splitlines():
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(event, dict) or event.get("type") != "item.completed":
+            continue
+        item = event.get("item")
+        if isinstance(item, dict) and item.get("type") == FILE_CHANGE_ITEM_TYPE:
+            types.add(str(item["type"]))
+    return sorted(types)
+
 
 def _parse_jsonl(stdout: str, metadata: dict | None = None) -> tuple[str | None, str | None, dict[str, int] | None]:
     """Parse Codex's JSONL event stream into (thread_id, final_message, usage):
@@ -271,6 +296,8 @@ class CodexWorker:
                 command=cmd, cwd=working_dir, duration_ms=result.runtime_ms,
                 exit_code=result.exit_code, stdout=result.stdout, stderr=result.stderr,
                 timed_out=True, level="ERROR",
+                final_message=result.final_message,
+                edit_tools=",".join(edit_item_types(result.stdout)),
             )
         elif result.error:
             experiment_logger.log_process(
@@ -279,6 +306,8 @@ class CodexWorker:
                 command=cmd, cwd=working_dir, duration_ms=result.runtime_ms,
                 exit_code=result.exit_code, stdout=result.stdout, stderr=result.stderr,
                 level="ERROR",
+                final_message=result.final_message,
+                edit_tools=",".join(edit_item_types(result.stdout)),
             )
         else:
             experiment_logger.log_process(
@@ -287,6 +316,8 @@ class CodexWorker:
                 command=cmd, cwd=working_dir, duration_ms=result.runtime_ms,
                 exit_code=result.exit_code, stdout=result.stdout, stderr=result.stderr,
                 level="INFO" if result.success else "WARNING",
+                final_message=result.final_message,
+                edit_tools=",".join(edit_item_types(result.stdout)),
             )
             if result.success:
                 experiment_logger.debug(

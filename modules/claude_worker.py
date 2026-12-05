@@ -96,6 +96,65 @@ _WEB_TOOLS = "WebSearch,WebFetch"
 _WORKSPACE_WRITE_TOOLS = "Read,Glob,Grep,Edit,Write,Bash,TodoWrite"
 
 
+def _csv_tool_names(csv: str) -> set[str]:
+    return {tool.strip().lower() for tool in csv.split(",") if tool.strip()}
+
+
+#: Workspace-write tools that edit files (worker-owned, #912: the no-changes
+#: classifier derives its edit signals from this set).
+EDIT_TOOLS = frozenset(
+    _csv_tool_names(_WORKSPACE_WRITE_TOOLS)
+    - _csv_tool_names(_READ_ONLY_TOOLS)
+    - _csv_tool_names(_WEB_TOOLS)
+    - {"bash", "todowrite"}
+)
+
+
+def edit_tools(stdout: str) -> list[str]:
+    """Sorted names of file-editing tools used in a claude transcript.
+
+    Handles both the streaming JSONL journal (``assistant`` messages with
+    ``tool_use`` content blocks) and a single pretty-printed result object.
+    Meant to be logged as a bounded comma-separated summary *before*
+    ``central_logging`` clips the stdout transcript (#912).
+    """
+    names: set[str] = set()
+
+    def scan(record: Any) -> None:
+        if not isinstance(record, dict):
+            return
+        if record.get("type") == "assistant":
+            message = record.get("message")
+            content = message.get("content") if isinstance(message, dict) else None
+            if isinstance(content, list):
+                for block in content:
+                    if isinstance(block, dict) and block.get("type") == "tool_use":
+                        name = block.get("name")
+                        if isinstance(name, str) and name.strip().lower() in EDIT_TOOLS:
+                            names.add(name.strip().lower())
+
+    lines = 0
+    for line in (stdout or "").splitlines():
+        try:
+            record = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(record, dict):
+            lines += 1
+            scan(record)
+    if not lines:
+        try:
+            whole = json.loads(stdout or "")
+        except (ValueError, RecursionError):
+            return sorted(names)
+        if isinstance(whole, dict):
+            scan(whole)
+        elif isinstance(whole, list):
+            for item in whole:
+                scan(item)
+    return sorted(names)
+
+
 def _parse_result(stdout: str) -> dict[str, Any] | None:
     """Return the CLI's final ``result`` object, or ``None`` if absent.
 
@@ -455,6 +514,8 @@ class ClaudeWorker:
                 command=cmd, cwd=working_dir, duration_ms=result.runtime_ms,
                 exit_code=result.exit_code, stdout=result.stdout, stderr=result.stderr,
                 timed_out=True, level="ERROR",
+                final_message=result.final_message,
+                edit_tools=",".join(edit_tools(result.stdout)),
             )
         elif result.error:
             experiment_logger.log_process(
@@ -463,6 +524,8 @@ class ClaudeWorker:
                 command=cmd, cwd=working_dir, duration_ms=result.runtime_ms,
                 exit_code=result.exit_code, stdout=result.stdout, stderr=result.stderr,
                 level="ERROR",
+                final_message=result.final_message,
+                edit_tools=",".join(edit_tools(result.stdout)),
             )
         else:
             experiment_logger.log_process(
@@ -471,6 +534,8 @@ class ClaudeWorker:
                 command=cmd, cwd=working_dir, duration_ms=result.runtime_ms,
                 exit_code=result.exit_code, stdout=result.stdout, stderr=result.stderr,
                 level="INFO" if result.success else "WARNING",
+                final_message=result.final_message,
+                edit_tools=",".join(edit_tools(result.stdout)),
             )
             if result.success:
                 experiment_logger.debug(
