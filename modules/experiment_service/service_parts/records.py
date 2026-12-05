@@ -33,7 +33,6 @@ from modules.coding_provider import (
 from modules.redaction import sanitized_reason
 from modules.run_store import DEFAULT_DB_PATH, init_db, insert_activity, list_activity
 
-from ..git_utils import _run_git
 from ..models import (
     Experiment,
     ExperimentAlreadyActiveError,
@@ -76,41 +75,6 @@ from .core import (
 
 
 logger = logging.getLogger("modules.experiment_service")
-
-
-def _git_probe(args: list[str], cwd: str) -> subprocess.CompletedProcess | None:
-    """One git probe; ``None`` on timeout/OSError so one bad row never aborts the rest."""
-    try:
-        return _run_git(args, cwd=cwd, timeout=30)
-    except (subprocess.TimeoutExpired, OSError):
-        return None
-
-
-def _worktree_has_finished_work(worktree_path: str | None, base_commit_sha: str | None) -> bool:
-    """True when *worktree_path* is a git worktree with a commit ahead of
-    *base_commit_sha* or uncommitted changes (#926)."""
-    if not worktree_path or not Path(worktree_path).is_dir():
-        return False
-    # A plain directory must not be probed: git would find an enclosing repo.
-    toplevel = _git_probe(["rev-parse", "--show-toplevel"], worktree_path)
-    if toplevel is None or toplevel.returncode != 0:
-        return False
-    if Path(toplevel.stdout.strip()).resolve() != Path(worktree_path).resolve():
-        return False
-    status = _git_probe(["status", "--porcelain"], worktree_path)
-    if status is not None and status.returncode == 0 and status.stdout.strip():
-        return True  # uncommitted changes count with or without a usable base
-    if not base_commit_sha:
-        return False  # HEAD alone does not establish a commit ahead of the base
-    # The commit check runs even when the status probe failed (corrupt index).
-    ahead = _git_probe(["rev-list", "--count", f"{base_commit_sha}..HEAD"], worktree_path)
-    return (
-        ahead is not None
-        and ahead.returncode == 0
-        and ahead.stdout.strip().isdigit()
-        and int(ahead.stdout.strip()) > 0
-    )
-
 
 class RecordsMixin:
     """Experiment records and state methods of :class:`ExperimentService`."""
@@ -1124,15 +1088,11 @@ class RecordsMixin:
         Implementation/verification become ``interrupted`` (legacy ``selecting`` becomes
         ``failed``); worktrees are deliberately retained for inspection or retry.
 
-        #926: a row whose implementation finished with work in its worktree is
-        parked as ``resume_pending=1``; all other rows get ``resume_pending=0``.
-
         Returns the list of reconciled experiment ids.
         """
         with self._lock:
             rows = self._conn.execute(
-                "SELECT id, status, implementation_ended_at, worktree_path, base_commit_sha "
-                "FROM experiments WHERE status IN (?, ?, ?)",
+                "SELECT id, status FROM experiments WHERE status IN (?, ?, ?)",
                 (STATUS_SELECTING, STATUS_IMPLEMENTING, STATUS_VERIFYING),
             ).fetchall()
         marked: list[str] = []
@@ -1141,18 +1101,10 @@ class RecordsMixin:
             terminal_status = (
                 STATUS_FAILED if row["status"] == STATUS_SELECTING else STATUS_INTERRUPTED
             )
-            resume_pending = 0
-            if terminal_status == STATUS_INTERRUPTED and row["implementation_ended_at"]:
-                try:
-                    resume_pending = int(_worktree_has_finished_work(
-                        row["worktree_path"], row["base_commit_sha"]))
-                except Exception:  # noqa: BLE001 - one bad row must not abort the rest
-                    logger.warning("experiment %s: worktree probe failed", row["id"], exc_info=True)
             if self._transition(
                 row["id"], row["status"], terminal_status,
                 ended_at=_utcnow_iso(),
                 error=_INTERRUPTED_BY_RESTART_ERROR,
-                resume_pending=resume_pending,
             ):
                 # Clearing the registry also makes in-process startup reconciliation safe and prevents
                 # stale cancellation targets.

@@ -1146,7 +1146,7 @@ class NexusInitiativeService:
         blocked. Pipeline crashes are not attempts (#467): after
         ``_MAX_ISSUE_ATTEMPTS`` crashes the issue waits for a newer commit on
         main. The newest integration-conflict stop is not an attempt (#485),
-        older ones are; a resume_pending-parked run is not (#926).
+        older ones are.
         """
         # issue -> experiment -> (when, why it failed)
         failed: dict[int, dict[str, tuple[str, str]]] = {}
@@ -1160,9 +1160,6 @@ class NexusInitiativeService:
         # issue -> experiment -> (when it ended, the crash)
         crashes: dict[int, dict[str, tuple[str, str]]] = {}
         blocked: set[int] = set()
-        # #926: hand-built schemas may lack resume_pending; select 0 for them.
-        columns = {c[1] for c in self._conn.execute("PRAGMA table_info(experiments)")}
-        resume_pending_column = "e.resume_pending" if "resume_pending" in columns else "0"
         for table in ("github_experiment_links", "github_work_links"):
             try:
                 rows = self._conn.execute(
@@ -1170,7 +1167,6 @@ class NexusInitiativeService:
                     SELECT l.issue_number AS issue_number,
                            l.experiment_id AS experiment_id, e.status AS status,
                            e.error AS error, e.created_at AS created_at, e.ended_at AS ended_at,
-                           {resume_pending_column} AS resume_pending,
                            a.status AS adoption_status, a.reason AS adoption_reason
                     FROM {table} l LEFT JOIN experiments e ON e.id = l.experiment_id
                     LEFT JOIN experiment_adoptions a ON a.experiment_id = l.experiment_id
@@ -1186,9 +1182,6 @@ class NexusInitiativeService:
                 # ensure_for_source records the source before any experiment
                 # exists (#464): a link without an experiment is no work.
                 if row["experiment_id"] is None:
-                    continue
-                # #926: parked for resume = not a fresh attempt.
-                if row["resume_pending"]:
                     continue
                 # A goal-policy rejection is neither an attempt nor a block
                 # (#408): the preflight in _issue_candidates judges the text.

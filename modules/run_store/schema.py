@@ -563,8 +563,6 @@ _EXPERIMENTS_ADDITIVE_COLUMNS = [
     ("diff_files", "INTEGER"),
     ("diff_added", "INTEGER"),
     ("diff_removed", "INTEGER"),
-    # #926: 1 = restart-interrupted run finished implementing, parked for resume.
-    ("resume_pending", "INTEGER"),
 ]
 
 # Same additive treatment for ``codex_tasks``: the table predates the second
