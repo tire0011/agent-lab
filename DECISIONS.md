@@ -677,6 +677,16 @@ Decision log for architecture and operating choices.
 
 ## Under evaluation
 
+### D-029: SR grammar default probe (#707)
+
+- Status: Pending a complete paired replay.
+- The previous trial measured 10 grammar-off units and 6 grammar-on units
+  without an explicit request seed. It cannot support a default decision.
+- The shipped value remains `1` pending the paired result. The decision rule
+  switches to `0` only if grammar reduces generation throughput by more than
+  20% without improving the unit pass rate.
+- [Probe procedure and evidence status](docs/measurements/707_sr_grammar_probe.md)
+
 ### D-007: Replace unnecessary custom orchestration with OpenAI Agents SDK patterns
 
 - Status: In evaluation

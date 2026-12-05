@@ -87,7 +87,7 @@ def fixture_experiment_id(item: dict[str, Any], _db_path: str) -> str:
 class SeededReplayClient(lsr._UsageCountingClient):
     """Production replay client pinned to the candidate and bake-off seed."""
 
-    def __init__(self, *, model: str, seed: int, timeout: float) -> None:
+    def __init__(self, *, model: str | None, seed: int, timeout: float) -> None:
         super().__init__(model=model, timeout=timeout)
         self._bakeoff_seed = seed
 
