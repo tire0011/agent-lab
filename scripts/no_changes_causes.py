@@ -16,22 +16,22 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from modules.no_changes_cause import CAUSES, classify  # noqa: E402
+
 NO_PUBLISHABLE = "no publishable source/test/documentation changes"
 
 
 def read_events(log_dir: Path, experiment_id: str) -> list[dict]:
     """Parse one experiment's JSONL log; unreadable or malformed lines are skipped."""
     path = log_dir / f"{experiment_id}.jsonl"
-    if not path.is_file():
+    try:
+        lines = path.read_bytes().split(b"\n") if path.is_file() else []
+    except OSError:
         return []
     events: list[dict] = []
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = line.strip()
-        if not line:
-            continue
+    for line in lines:
         try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
+            event = json.loads(line.decode("utf-8"))
+        except (ValueError, RecursionError):
             continue
         if isinstance(event, dict):
             events.append(event)
@@ -65,8 +65,7 @@ def main(argv: list[str] | None = None) -> int:
         counts[cause] += 1
     print("counts:")
     for cause in CAUSES:
-        if counts[cause]:
-            print(f"  {cause}: {counts[cause]}")
+        print(f"  {cause}: {counts[cause]}")
     return 0
 
 
