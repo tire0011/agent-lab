@@ -23,6 +23,7 @@ from modules.no_changes_cause import (
     NO_PUBLISHABLE,
     OTHER,
     classify,
+    recorded_cause,
 )
 from modules.coding_provider import (
     build_random_worker,
@@ -848,6 +849,35 @@ class RecordsMixin:
         return moved
 
 
+    def _experiment_log_events(self, experiment_id: str) -> list[dict]:
+        """All readable events of one experiment: rotated logs plus the active log.
+
+        #916: when the log rotates between an event write and a later retry,
+        the event moves from ``<id>.jsonl`` to ``<id>-1.jsonl`` (and on to
+        ``<id>-2.jsonl`` ...), so reading only the active file would miss it
+        and a retry could write a second event. Rotated files are read
+        oldest-first (highest suffix is the oldest backup), then the active
+        file, so the combined list is chronological. Best-effort: unreadable
+        files are skipped.
+        """
+        log_dir = Path(self.experiment_log_dir)
+        rotated: list[tuple[int, Path]] = []
+        for path in log_dir.glob(f"{experiment_id}-*.jsonl"):
+            match = re.fullmatch(rf"{re.escape(experiment_id)}-(\d+)", path.stem)
+            if match:
+                rotated.append((int(match.group(1)), path))
+        events: list[dict] = []
+        for _, path in sorted(rotated, key=lambda item: item[0], reverse=True):
+            try:
+                events.extend(read_log_entries(path))
+            except Exception:  # noqa: BLE001 - read-back is best-effort
+                continue
+        try:
+            events.extend(read_log_entries(self.experiment_log_path(experiment_id)))
+        except Exception:  # noqa: BLE001 - read-back is best-effort
+            pass
+        return events
+
     @staticmethod
     def _recorded_no_changes_cause(events: list[dict]) -> str | None:
         """The cause of an already-recorded ``no_changes_cause`` event, if any.
@@ -868,30 +898,31 @@ class RecordsMixin:
         ``ExperimentLogger`` swallows write errors internally, so a blanket
         ``except`` around the call cannot tell whether the event actually
         landed (#909 part 2 review). The write is therefore verified by
-        reading the log back; a failed or partial write is retried once. A
-        partial trailing line (no newline, unparseable) is terminated first
-        so the retry cannot be concatenated onto it. Persistent failure is
-        only logged - the annotation must never fail the run.
+        reading the log back - the active file plus its rotated backups
+        (#916) - and a failed or partial write is retried once. A partial
+        trailing line (no newline, unparseable) is terminated first so the
+        retry cannot be concatenated onto it. One logger instance is reused
+        for both attempts: a fresh instance per attempt would reset its
+        ``_limit_notice_written`` flag, so a log at its size limit could gain
+        one ``log_size_limit_reached`` notice per attempt (#916). Persistent
+        failure is only logged - the annotation must never fail the run.
         """
         log_path = self.experiment_log_path(experiment_id)
+        # Built directly, not via get_experiment_logger: this runs while
+        # _force_status holds self._lock, and the mailbox-task lookup
+        # there would re-acquire it.
+        elog = ExperimentLogger(experiment_id, log_dir=self.experiment_log_dir)
         for _attempt in (1, 2):
             self._terminate_partial_log_line(log_path)
             try:
-                # Built directly, not via get_experiment_logger: this runs while
-                # _force_status holds self._lock, and the mailbox-task lookup
-                # there would re-acquire it.
-                ExperimentLogger(experiment_id, log_dir=self.experiment_log_dir).info(
+                elog.info(
                     "experiment", "no_changes_cause",
                     f"No publishable changes run classified as {cause}",
                     cause=cause,
                 )
             except Exception:  # noqa: BLE001 - the read-back below is authoritative
                 pass
-            try:
-                events = read_log_entries(log_path)
-            except Exception:  # noqa: BLE001 - read-back is best-effort
-                events = []
-            if self._recorded_no_changes_cause(events) is not None:
+            if self._recorded_no_changes_cause(self._experiment_log_events(experiment_id)) is not None:
                 return
         logger.warning(
             "experiment %s: no_changes_cause event could not be verified after write",
@@ -929,10 +960,7 @@ class RecordsMixin:
         after a database failure), its cause is reused and no second event is
         written.
         """
-        try:
-            events = read_log_entries(self.experiment_log_path(experiment_id))
-        except Exception:  # noqa: BLE001 - classification must never fail the run
-            events = []
+        events = self._experiment_log_events(experiment_id)
         recorded = self._recorded_no_changes_cause(events)
         if recorded is not None:
             cause = recorded
@@ -943,6 +971,31 @@ class RecordsMixin:
                 cause = OTHER
             self._write_no_changes_cause_event(experiment_id, cause)
         return f"{error} {NO_CHANGES_CAUSE_TOKEN}{cause}"
+
+    def _retry_no_changes_cause_event(self, experiment_id: str, error: str) -> None:
+        """Retry a missing ``no_changes_cause`` event for an already-tagged error.
+
+        #916: when both event writes failed (e.g. the log hit its size limit
+        and ``ExperimentLogger`` dropped the entries), the run still stored
+        the ``no_changes_cause=<cause>`` token with no event, and because the
+        stored error carries the token no later ``_force_status`` call
+        re-annotated it - the event was permanently lost. Re-derive the cause
+        from the token and write the event if no recorded event (active or
+        rotated log) exists yet. Never raises; the error text is not touched.
+        """
+        try:
+            cause = recorded_cause(error)
+            if cause is None:
+                return
+            if self._recorded_no_changes_cause(self._experiment_log_events(experiment_id)) is not None:
+                return
+            self._write_no_changes_cause_event(experiment_id, cause)
+        except Exception:  # noqa: BLE001 - bookkeeping must never fail the run
+            logger.warning(
+                "experiment %s: no_changes_cause event retry failed",
+                experiment_id,
+                exc_info=True,
+            )
 
     def _force_status(self, experiment_id: str, status: str, **fields: Any) -> None:
         """Set status unconditionally (used for terminal/failure bookkeeping)."""
@@ -958,17 +1011,19 @@ class RecordsMixin:
                 return
             # #909 (part 2): every new 'no publishable changes' run records its
             # classified cause in the error text and as one log event. Already
-            # tagged errors (e.g. a later combined update) are left untouched,
+            # tagged errors (e.g. a later combined update) are not re-annotated,
             # and a retried call reuses an already recorded cause event instead
             # of writing a second one, so failures between the log write and
-            # this update cannot produce duplicate events.
+            # this update cannot produce duplicate events. #916: a tagged error
+            # whose event write failed earlier (log size limit, disk full) gets
+            # the missing event retried from its token, so the recorded cause is
+            # not permanently lost.
             error = fields.get("error")
-            if (
-                isinstance(error, str)
-                and NO_PUBLISHABLE in error
-                and NO_CHANGES_CAUSE_TOKEN not in error
-            ):
-                fields["error"] = self._annotate_no_changes_cause(experiment_id, error)
+            if isinstance(error, str) and NO_PUBLISHABLE in error:
+                if NO_CHANGES_CAUSE_TOKEN not in error:
+                    fields["error"] = self._annotate_no_changes_cause(experiment_id, error)
+                else:
+                    self._retry_no_changes_cause_event(experiment_id, error)
             set_clauses = ["status = ?"]
             values: list[Any] = [status]
             for key, value in fields.items():

@@ -32,7 +32,7 @@ from modules.no_changes_cause import (
     has_worker_failure_tokens,
 )
 from scripts.no_changes_causes import cause_from_error_token, collect, read_events
-from modules.central_logging import read_log_entries
+from modules.central_logging import ExperimentLogger, read_log_entries
 from modules.codex_worker import CodexResult
 from modules.experiment_service import STATUS_NEEDS_REVIEW, ExperimentService
 from modules.github_work_tracking import GitHubWorkTrackingError
@@ -655,6 +655,9 @@ class NoChangesCauseRecordingTests(unittest.TestCase):
         self.assertEqual([], self._cause_events(experiment.id))
 
     def test_already_tagged_error_is_not_reclassified(self) -> None:
+        # #916: an already-tagged error is not re-classified, but the missing
+        # event is retried from the token, so the recorded cause also exists
+        # as exactly one log event.
         experiment = self.service.create_experiment(goal="Change something small.")
         tagged = NO_PUBLISHABLE + " no_changes_cause=outside_worktree"
         with patch(
@@ -666,7 +669,9 @@ class NoChangesCauseRecordingTests(unittest.TestCase):
             )
         classify_mock.assert_not_called()
         self.assertEqual(tagged, self.service.get_experiment(experiment.id).error)
-        self.assertEqual([], self._cause_events(experiment.id))
+        events = self._cause_events(experiment.id)
+        self.assertEqual(1, len(events))
+        self.assertEqual(OUTSIDE_WORKTREE, events[0].get("cause"))
 
     def test_retry_with_untagged_error_does_not_duplicate_event(self) -> None:
         # Running the same terminal update twice (retry after a crash) must
@@ -770,6 +775,99 @@ class NoChangesCauseRecordingTests(unittest.TestCase):
             if line.strip()
         ]
         self.assertEqual(partial, raw_lines[0])
+
+    def test_tagged_error_retries_missing_event_on_later_force_status(self) -> None:
+        # #916: when both event writes fail (e.g. the log hit its size limit
+        # and ExperimentLogger dropped the entries), the run still stores the
+        # cause token with no event. A later _force_status carrying the stored
+        # tagged error must retry the event from the token instead of treating
+        # the cause as fully recorded.
+        experiment = self.service.create_experiment(goal="Change something small.")
+        raw_error = f"GitHub checkpoint failed before verification: {NO_PUBLISHABLE}"
+        with patch(
+            "modules.experiment_service.service_parts.records.ExperimentLogger"
+        ) as logger_cls:
+            logger_cls.return_value.info.side_effect = OSError("disk full")
+            self.service._force_status(experiment.id, STATUS_NEEDS_REVIEW, error=raw_error)
+        stored = self.service.get_experiment(experiment.id)
+        self.assertIn("no_changes_cause=other", stored.error)
+        self.assertEqual([], self._cause_events(experiment.id))
+
+        # A later call reusing the stored (already tagged) error retries the event.
+        self.service._force_status(experiment.id, STATUS_NEEDS_REVIEW, error=stored.error)
+        events = self._cause_events(experiment.id)
+        self.assertEqual(1, len(events))
+        self.assertEqual(OTHER, events[0].get("cause"))
+        # The error text itself is left untouched...
+        self.assertEqual(stored.error, self.service.get_experiment(experiment.id).error)
+        # ...and the retry is idempotent: no second event on the next call.
+        self.service._force_status(experiment.id, STATUS_NEEDS_REVIEW, error=stored.error)
+        self.assertEqual(1, len(self._cause_events(experiment.id)))
+
+    def test_recorded_cause_in_rotated_log_is_reused_without_duplicate(self) -> None:
+        # #916: if the log rotates between the event write and a retry, the
+        # event lives in <id>-1.jsonl; the retry must see it there (not only in
+        # the active file) and must not write a second event.
+        experiment = self.service.create_experiment(goal="Change something small.")
+        self.service.get_experiment_logger(experiment.id).warning(
+            "implementation", "agent_wrote_outside_worktree",
+            "Worker wrote outside the worktree",
+        )
+        raw_error = f"GitHub checkpoint failed before verification: {NO_PUBLISHABLE}"
+        self.service._force_status(experiment.id, STATUS_NEEDS_REVIEW, error=raw_error)
+        self.assertEqual(1, len(self._cause_events(experiment.id)))
+
+        # Simulate rotation moving the event out of the active file.
+        active = self.log_dir / f"{experiment.id}.jsonl"
+        rotated = self.log_dir / f"{experiment.id}-1.jsonl"
+        rotated.write_text(active.read_text(encoding="utf-8"), encoding="utf-8")
+        active.write_text("", encoding="utf-8")
+
+        self.service._force_status(experiment.id, STATUS_NEEDS_REVIEW, error=raw_error)
+        stored = self.service.get_experiment(experiment.id)
+        self.assertIn("no_changes_cause=outside_worktree", stored.error)
+        all_events = read_log_entries(active) + read_log_entries(rotated)
+        cause_events = [
+            event for event in all_events if event.get("event") == "no_changes_cause"
+        ]
+        self.assertEqual(1, len(cause_events))
+        self.assertEqual(OUTSIDE_WORKTREE, cause_events[0].get("cause"))
+
+    def test_size_limit_notice_written_once_across_write_attempts(self) -> None:
+        # #916: _write_no_changes_cause_event reuses one ExperimentLogger for
+        # both attempts, so a log at its size limit gains exactly one
+        # log_size_limit_reached notice, not one per attempt.
+        experiment = self.service.create_experiment(goal="Change something small.")
+        log_path = self.log_dir / f"{experiment.id}.jsonl"
+        log_path.write_text('{"event": "filler", "message": "pad"}\n', encoding="utf-8")
+
+        real_logger = ExperimentLogger
+
+        def tiny_logger(experiment_id, log_dir=None, **kwargs):
+            return real_logger(
+                experiment_id,
+                log_dir=log_dir if log_dir is not None else self.log_dir,
+                max_bytes=10,
+                _rotate_backups=0,
+            )
+
+        with patch(
+            "modules.experiment_service.service_parts.records.ExperimentLogger",
+            side_effect=tiny_logger,
+        ):
+            self.service._write_no_changes_cause_event(experiment.id, OTHER)
+
+        entries = read_log_entries(log_path)
+        notices = [
+            event for event in entries if event.get("event") == "log_size_limit_reached"
+        ]
+        self.assertEqual(1, len(notices))
+        # The event itself was suppressed by the size limit, so both attempts
+        # failed and no no_changes_cause event exists.
+        cause_events = [
+            event for event in entries if event.get("event") == "no_changes_cause"
+        ]
+        self.assertEqual([], cause_events)
 
 
 class CliTokenPreferenceTests(unittest.TestCase):
