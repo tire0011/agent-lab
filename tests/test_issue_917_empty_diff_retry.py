@@ -22,9 +22,11 @@ from unittest.mock import MagicMock
 from modules.central_logging import read_log_entries
 from modules.codex_worker import CodexResult
 from modules.experiment_service import (
+    STATUS_CANCELLED,
     STATUS_FAILED,
     STATUS_NEEDS_REVIEW,
     STATUS_SUCCEEDED,
+    STATUS_TIMED_OUT,
     ExperimentService,
 )
 from modules.no_changes_cause import NO_CHANGES_CAUSE_TOKEN, NO_PUBLISHABLE
@@ -222,6 +224,72 @@ class EmptyDiffRetryTests(unittest.TestCase):
             [],
         )
 
+    def test_retry_worker_failure_ends_failed_without_another_retry(self):
+        """The retry itself failing is terminal: the experiment ends failed
+        after exactly two dispatches and one empty_diff_retry event."""
+        runs = [
+            lambda *a, **k: _make_result(final_message="no edits"),
+            lambda *a, **k: _make_result(
+                success=False, exit_code=1, error="worker exploded", final_message=""
+            ),
+        ]
+        self.implementation_worker.run.side_effect = lambda *a, **k: runs.pop(0)(*a, **k)
+        github = self._github(
+            [RuntimeError(EMPTY_DIFF_ERROR), RuntimeError(EMPTY_DIFF_ERROR)]
+        )
+        experiment = self.service.create_experiment(goal="Change it.")
+        result = self.service.run_experiment(experiment.id, github_work_tracking=github)
+
+        self.assertEqual(result.status, STATUS_FAILED)
+        self.assertIn("worker exploded", result.error or "")
+        self.assertEqual(self.implementation_worker.run.call_count, 2)
+        self.assertEqual(
+            len([e for e in self._events(experiment.id) if e.get("event") == "empty_diff_retry"]),
+            1,
+        )
+
+    def test_retry_timeout_ends_timed_out_without_another_retry(self):
+        """A timed-out retry ends the experiment timed_out; no third dispatch."""
+        runs = [
+            lambda *a, **k: _make_result(final_message="no edits"),
+            lambda *a, **k: _make_result(timed_out=True, error="timed out", final_message=""),
+        ]
+        self.implementation_worker.run.side_effect = lambda *a, **k: runs.pop(0)(*a, **k)
+        github = self._github([RuntimeError(EMPTY_DIFF_ERROR)])
+        experiment = self.service.create_experiment(goal="Change it.")
+        result = self.service.run_experiment(experiment.id, github_work_tracking=github)
+
+        self.assertEqual(result.status, STATUS_TIMED_OUT)
+        self.assertEqual(self.implementation_worker.run.call_count, 2)
+        self.assertEqual(
+            len([e for e in self._events(experiment.id) if e.get("event") == "empty_diff_retry"]),
+            1,
+        )
+
+    def test_cancelled_during_the_retry_stops_cleanly(self):
+        """An operator cancellation landing mid-retry is kept: the pipeline
+        returns the cancelled experiment instead of verifying or re-dispatching."""
+        experiment = self.service.create_experiment(goal="Change it.")
+
+        def cancel_mid_retry(*args, **kwargs):
+            self.service._force_status(experiment.id, STATUS_CANCELLED)
+            return _make_result(final_message="too late, cancelled")
+
+        runs = [
+            lambda *a, **k: _make_result(final_message="no edits"),
+            cancel_mid_retry,
+        ]
+        self.implementation_worker.run.side_effect = lambda *a, **k: runs.pop(0)(*a, **k)
+        github = self._github([RuntimeError(EMPTY_DIFF_ERROR)])
+        result = self.service.run_experiment(experiment.id, github_work_tracking=github)
+
+        self.assertEqual(result.status, STATUS_CANCELLED)
+        self.assertEqual(self.implementation_worker.run.call_count, 2)
+        self.assertEqual(
+            len([e for e in self._events(experiment.id) if e.get("event") == "empty_diff_retry"]),
+            1,
+        )
+
 
 class EmptyDiffLoopGuardTests(unittest.TestCase):
     """(d) The per-issue loop guard in modules/nexus_initiative.py."""
@@ -230,17 +298,42 @@ class EmptyDiffLoopGuardTests(unittest.TestCase):
         self.fx = InitiativeFixture()
         self.comments: list[tuple[int, str]] = []
 
-    def _empty_diff_end(self, exp_id: str, issue: int = 917, *, ended=None) -> None:
+    def _empty_diff_end(
+        self, exp_id: str, issue: int = 917, *, ended=None,
+        status: str = "needs_review", cause: str | None = "other",
+    ) -> None:
+        """A qualifying empty-diff end; *cause* None writes no #909 token."""
         ended = ended or datetime.now(timezone.utc).isoformat()
-        error = (
-            "GitHub checkpoint failed before verification: "
-            + EMPTY_DIFF_ERROR + " " + NO_CHANGES_CAUSE_TOKEN + "other"
-        )
+        error = "GitHub checkpoint failed before verification: " + EMPTY_DIFF_ERROR
+        if cause is not None:
+            error += " " + NO_CHANGES_CAUSE_TOKEN + cause
         with sqlite3.connect(self.fx.db_path) as conn:
             conn.execute(
                 "INSERT INTO experiments (id, goal, status, ended_at, created_at, error) "
                 "VALUES (?,?,?,?,?,?)",
-                (exp_id, "g", "needs_review", ended, ended, error),
+                (exp_id, "g", status, ended, ended, error),
+            )
+            conn.execute(
+                "INSERT INTO github_experiment_links VALUES (?, ?)", (exp_id, issue)
+            )
+
+    def _failed_checkpoint_end(
+        self, exp_id: str, worker_error: str, *, issue: int = 917,
+        cause: str | None = None,
+    ) -> None:
+        """A worker failure whose interrupted checkpoint appended the
+        no-publishable text - must not count as an empty-diff end (#917)."""
+        ended = datetime.now(timezone.utc).isoformat()
+        error = (
+            f"{worker_error}; GitHub checkpoint failed: {EMPTY_DIFF_ERROR}"
+        )
+        if cause is not None:
+            error += " " + NO_CHANGES_CAUSE_TOKEN + cause
+        with sqlite3.connect(self.fx.db_path) as conn:
+            conn.execute(
+                "INSERT INTO experiments (id, goal, status, ended_at, created_at, error) "
+                "VALUES (?,?,?,?,?,?)",
+                (exp_id, "g", "failed", ended, ended, error),
             )
             conn.execute(
                 "INSERT INTO github_experiment_links VALUES (?, ?)", (exp_id, issue)
@@ -286,6 +379,86 @@ class EmptyDiffLoopGuardTests(unittest.TestCase):
         svc.tick()
         self.assertEqual(self.fx.controller.issues, [])
         self.assertEqual(len(self.comments), 1)
+
+    def test_failed_limit_ends_do_not_count_toward_the_guard(self):
+        """(d) Two failed http_402 runs whose interrupted checkpoint appended
+        the no-publishable text (recorded cause limit_or_timeout) must not
+        stop the issue - only qualifying empty-diff ends count."""
+        self._failed_checkpoint_end(
+            "e1", "http_402 payment required", cause="limit_or_timeout"
+        )
+        self._failed_checkpoint_end(
+            "e2", "http_429 too many requests", cause="limit_or_timeout"
+        )
+        svc = self._service()
+        self.assertNotIn(917, svc._empty_diff_guarded_issues())
+        self.assertEqual(svc.tick().decision, "dispatched")
+        self.assertEqual(self.fx.controller.issues, [917])
+        self.assertEqual(self.comments, [])
+
+    def test_weekly_limit_failure_without_cause_token_does_not_count(self):
+        """(d) A pre-#909-style failed weekly-limit run that merely quotes the
+        checkpoint stop (no token, no classifier token either) is still a
+        worker failure, not an empty-diff end."""
+        self._failed_checkpoint_end("e1", "You've hit your weekly limit")
+        self._failed_checkpoint_end("e2", "You've hit your weekly limit")
+        svc = self._service()
+        self.assertNotIn(917, svc._empty_diff_guarded_issues())
+        self.assertEqual(svc.tick().decision, "dispatched")
+        self.assertEqual(self.comments, [])
+
+    def test_edit_format_end_does_not_count_toward_the_guard(self):
+        """(d) A patch-rejected / edit-format end - whether recorded with the
+        edit_format cause or as a plain failed run - is covered by #763, not
+        by the empty-diff guard."""
+        self._failed_checkpoint_end(
+            "e1", "EditFormatError: patch rejected by the worker", cause="edit_format"
+        )
+        self._empty_diff_end("e2", cause="edit_format")  # needs_review, tagged
+        svc = self._service()
+        self.assertNotIn(917, svc._empty_diff_guarded_issues())
+        svc.tick()
+        # No empty-diff marker comment (an attempts-exhausted note may post).
+        self.assertNotIn(
+            EMPTY_DIFF_GUARD_MARKER, "".join(body for _, body in self.comments)
+        )
+
+    def test_non_empty_diff_causes_do_not_count_toward_the_guard(self):
+        """(d) needs_review ends whose recorded cause is outside_worktree or
+        already_on_main have their own handling (#803) and do not count."""
+        self._empty_diff_end("e1", cause="outside_worktree")
+        self._empty_diff_end("e2", cause="already_on_main")
+        svc = self._service()
+        self.assertNotIn(917, svc._empty_diff_guarded_issues())
+        svc.tick()
+        self.assertNotIn(
+            EMPTY_DIFF_GUARD_MARKER, "".join(body for _, body in self.comments)
+        )
+
+    def test_mixed_qualifying_and_failed_ends_do_not_trigger_the_guard(self):
+        """(d) One qualifying empty-diff end plus one failed limit end is
+        below the two-end allowance for qualifying ends only."""
+        self._empty_diff_end("e1")
+        self._failed_checkpoint_end(
+            "e2", "http_402 payment required", cause="limit_or_timeout"
+        )
+        svc = self._service()
+        self.assertNotIn(917, svc._empty_diff_guarded_issues())
+        self.assertEqual(svc.tick().decision, "dispatched")
+        self.assertEqual(self.comments, [])
+
+    def test_legacy_untagged_empty_diff_ends_still_count(self):
+        """(d) Pre-#909 runs carry no no_changes_cause token; a plain
+        needs_review checkpoint stop without failure tokens is a genuine
+        empty-diff end (the #745 evidence runs look exactly like this)."""
+        self._empty_diff_end("e1", cause=None)
+        self._empty_diff_end("e2", cause=None)
+        svc = self._service()
+        self.assertIn(917, svc._empty_diff_guarded_issues())
+        decision = svc.tick()
+        self.assertNotEqual(decision.decision, "dispatched")
+        self.assertEqual(len(self.comments), 1)
+        self.assertIn(EMPTY_DIFF_GUARD_MARKER, self.comments[0][1])
 
 
 if __name__ == "__main__":

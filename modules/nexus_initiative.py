@@ -26,7 +26,13 @@ from modules import review_size_stats
 from modules.experiment_evaluation import summarize_error
 from modules.experiment_service import policy as goal_policy
 from modules.experiment_service.models import PIPELINE_CRASH_ERROR_PREFIX
-from modules.no_changes_cause import NO_PUBLISHABLE
+from modules.no_changes_cause import (
+    ANSWERED_WITHOUT_EDIT,
+    NO_PUBLISHABLE,
+    OTHER,
+    has_worker_failure_tokens,
+    recorded_cause,
+)
 from modules.nexus_planner import PROPOSAL_LABEL
 from modules.nexus_sources import issue_source
 from modules.redaction import sanitized_reason
@@ -187,6 +193,37 @@ def _is_pipeline_crash(status: Any, error: Any) -> bool:
 
 def _is_goal_policy_rejection(status: Any, error: Any) -> bool:
     return status == "rejected" and str(error or "").startswith(_GOAL_POLICY_REASON_PREFIXES)
+
+
+#: Causes that mark a genuine empty-diff end (#917): the checkpoint found no
+#: publishable changes after a worker run that was not a failure, limit or
+#: format error. Every other recorded cause (limit_or_timeout, edit_format,
+#: outside_worktree, already_on_main) has its own handling and must not
+#: consume the empty-diff allowance.
+_EMPTY_DIFF_QUALIFYING_CAUSES = (ANSWERED_WITHOUT_EDIT, OTHER)
+
+
+def _is_qualifying_empty_diff_end(status: Any, error: Any) -> bool:
+    """#917: does this ended experiment count as an empty-diff end?
+
+    Only a ``needs_review`` end whose error carries the no-publishable
+    checkpoint stop counts. A failed or timed-out worker run whose
+    interrupted checkpoint appended the same text is a worker failure, not
+    an empty diff, and must not consume the two-end allowance - neither via
+    its recorded ``no_changes_cause`` token nor, for pre-#909 runs without a
+    token, via the failure/limit/format tokens in its error.
+    """
+    text = str(error or "")
+    if status != "needs_review" or NO_PUBLISHABLE not in text:
+        return False
+    if _is_goal_policy_rejection(status, text) or _is_provider_overload(status, text):
+        return False
+    cause = recorded_cause(text)
+    if cause is not None:
+        return cause in _EMPTY_DIFF_QUALIFYING_CAUSES
+    # No recorded cause (pre-#909 run): genuine empty-diff ends are plain
+    # checkpoint stops, so any worker failure/limit/format token excludes it.
+    return not has_worker_failure_tokens(text)
 
 
 def _gate_preflight_enabled() -> bool:
@@ -1367,8 +1404,10 @@ class NexusInitiativeService:
         """Issues stopped by the empty-diff guard (#917): ``issue -> detail``.
 
         ``_EMPTY_DIFF_GUARD_MAX_ENDS`` or more experiments on one issue that
-        ended with an empty publishable diff (the "no publishable changes"
-        checkpoint stop) end all further automatic retries of that issue.
+        ended with a qualifying empty publishable diff (the "no publishable
+        changes" checkpoint stop after a non-failure worker run - see
+        :func:`_is_qualifying_empty_diff_end`) end all further automatic
+        retries of that issue.
         """
         try:
             columns = {row[1] for row in self._conn.execute("PRAGMA table_info(experiments)")}
@@ -1392,11 +1431,10 @@ class NexusInitiativeService:
             except sqlite3.OperationalError:
                 continue
             for row in rows:
-                # An overload or auth failure that merely quotes the checkpoint
-                # stop is infrastructure, not an unsatisfiable issue (#753).
-                if _is_goal_policy_rejection(row["status"], row["error"]):
-                    continue
-                if _is_provider_overload(row["status"], row["error"]):
+                # Only qualifying empty-diff ends count (#917 review): a failed
+                # or edit-format run whose interrupted checkpoint appended the
+                # no-publishable text must not consume the two-end allowance.
+                if not _is_qualifying_empty_diff_end(row["status"], row["error"]):
                     continue
                 try:
                     number = int(row["issue_number"])
