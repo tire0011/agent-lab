@@ -62,8 +62,37 @@ ENV_VIBE_MODEL = "AGENT_VIBE_MODEL"
 _DEFAULT_MAX_OUTPUT_BYTES = 512 * 1024
 _DEFAULT_TIMEOUT_SECONDS = 1800
 _READ_ONLY_TOOLS = ("read_file", "grep")
+_READ_ONLY_TOOL_NAMES = frozenset(tool.lower() for tool in _READ_ONLY_TOOLS)
 #: Outcomes in export.json that mean the run finished normally.
 _SUCCESS_OUTCOMES = frozenset({"finished", "success", "succeeded", "completed", "complete", "done", "ok"})
+
+
+def edit_tools(stdout: str) -> list[str]:
+    """Sorted tool names from a ``--output streaming`` journal that can modify
+    the workspace.
+
+    The installed vibe 3.x journal carries the tool name of an ``effect``
+    entry in ``detail.toolName``. In workspace-write mode (``--auto-approve``)
+    the CLI's default tool set is enabled, so every tool outside the
+    read-only set counts as edit-capable - including tools added to the CLI
+    later (#912). Meant to be logged as a bounded comma-separated summary
+    *before* ``central_logging`` clips the stdout transcript.
+    """
+    tools: set[str] = set()
+    for line in (stdout or "").splitlines():
+        try:
+            record = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(record, dict) or record.get("type") != "effect":
+            continue
+        detail = record.get("detail")
+        name = detail.get("toolName") if isinstance(detail, dict) else None
+        if isinstance(name, str) and name.strip():
+            tool = name.strip().lower()
+            if tool not in _READ_ONLY_TOOL_NAMES:
+                tools.add(tool)
+    return sorted(tools)
 
 
 #: Where `uv tool install mistral-vibe` puts the CLI for the service user. The
@@ -241,6 +270,11 @@ class VibeWorker:
                     command=cmd, cwd=working_dir, duration_ms=result.runtime_ms,
                     exit_code=result.exit_code, stdout=result.stdout, stderr=result.stderr,
                     timed_out=result.timed_out, level="INFO" if result.success else "ERROR",
+                    # Bounded answer/edit summary parsed from the unclipped
+                    # journal, persisted before central_logging clips stdout
+                    # to 4,000 chars (#912).
+                    final_message=result.final_message,
+                    edit_tools=",".join(edit_tools(result.stdout)),
                 )
             return result
 
