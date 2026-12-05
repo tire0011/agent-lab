@@ -339,7 +339,9 @@ error.
 The initiative tick hands re-verification to the local API service as a
 background job. One parked branch is checked at a time, once per experiment
 and main commit, and the check uses no coding budget. Failed, stalled, and
-timed-out attempts leave the experiment parked.
+timed-out attempts leave the experiment parked. After a confirmed closed issue
+(`skipped:issue_closed`), the experiment is not picked again for 24 hours, even
+on a new main commit (#807). Other verdicts apply only to their main commit.
 
 - `NEXUS_REVERIFY_PARKED=0` disables the tick hand-off.
 - `NEXUS_REVERIFY_URL` sets the hand-off endpoint. The default is

@@ -76,7 +76,11 @@ def approve_issue(
 
 class InitiativeFixture:
     def __init__(self) -> None:
-        self.tmp = tempfile.mkdtemp(prefix="nexus-initiative-")
+        # Fixture-owned TemporaryDirectory (#807): it removes itself once the
+        # fixture is garbage-collected, so no `nexus-initiative-*` entries are
+        # left behind in /tmp the way the bare mkdtemp left them.
+        self._tmp_dir = tempfile.TemporaryDirectory(prefix="nexus-initiative-")
+        self.tmp = self._tmp_dir.name
         self.db_path = str(Path(self.tmp) / "agent.db")
         conn = sqlite3.connect(self.db_path)
         conn.executescript(
@@ -970,6 +974,21 @@ class PipelineCrashAttemptsTests(unittest.TestCase):
 
         subprocess.run(["git", "update-ref", "refs/remotes/origin/main", "HEAD"], cwd=repo, check=True)
         self.assertEqual(_parse_timestamp(_main_commit_date(repo)), _parse_timestamp(self.AFTER))
+
+
+class InitiativeFixtureCleanupTests(unittest.TestCase):
+    """#807: the fixture must not leave `nexus-initiative-*` directories in /tmp."""
+
+    def test_the_tmp_directory_is_removed_with_the_fixture(self):
+        import gc
+
+        fx = InitiativeFixture()
+        tmp_path = fx.tmp
+        self.assertTrue(os.path.isdir(tmp_path))
+        self.assertTrue(os.path.basename(tmp_path).startswith("nexus-initiative-"))
+        del fx
+        gc.collect()
+        self.assertFalse(os.path.exists(tmp_path))
 
 
 if __name__ == "__main__":

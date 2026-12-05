@@ -7,7 +7,7 @@ import re
 import shutil
 import sqlite3
 import tempfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -30,6 +30,9 @@ _EVIDENCE_COLUMNS = (
 # Verdicts that did not really run the branch; they do not count toward the
 # per-job limit, so closed issues can never starve open ones.
 SKIPPED_PREFIX = "skipped:"
+SKIPPED_ISSUE_CLOSED = f"{SKIPPED_PREFIX}issue_closed"
+# A confirmed closed issue is not re-checked on every new main commit (#807).
+CLOSED_ISSUE_COOLDOWN = timedelta(hours=24)
 _ISSUE_RE = re.compile(r"\bGitHub\s+Issue\s+#(\d+)\b", re.IGNORECASE)
 
 
@@ -169,12 +172,21 @@ def list_reverifications(service: Any, limit: int = 50) -> list[dict[str, Any]]:
     return [dict(row) for row in rows]
 
 
-def parked_candidates(service: Any, main_commit_sha: str, limit: int = 3) -> list[str]:
+def parked_candidates(service: Any, main_commit_sha: str, limit: int = 3,
+                      *, now: datetime | None = None) -> list[str]:
     """Newest eligible experiments not yet checked for this exact main tree.
 
     Closed or unresolvable issues get a ``skipped:`` row for the main commit,
     so they drop out here and older parked work with open issues is reached.
+
+    A confirmed closed issue (``skipped:issue_closed``) additionally keeps the
+    experiment out for ``CLOSED_ISSUE_COOLDOWN`` across *all* main commits
+    (#807): retirement can be deferred (active adoption, mailbox work), and
+    without the cooldown every new ``main`` SHA reselected the same closed
+    work - 60 skips for six experiments in one week. Other verdicts keep the
+    per-SHA rule, and after the cooldown the experiment is eligible again.
     """
+    cutoff = ((now or datetime.now(timezone.utc)) - CLOSED_ISSUE_COOLDOWN).isoformat()
     with service._lock:
         rows = service._conn.execute(
             """SELECT e.id FROM experiments e
@@ -183,8 +195,14 @@ def parked_candidates(service: Any, main_commit_sha: str, limit: int = 3) -> lis
                    SELECT 1 FROM reverifications r
                    WHERE r.experiment_id=e.id AND r.main_commit_sha=?
                  )
+                 AND NOT EXISTS (
+                   SELECT 1 FROM reverifications c
+                   WHERE c.experiment_id=e.id AND c.verdict=?
+                     AND c.created_at>=?
+                 )
                ORDER BY e.created_at DESC, e.id DESC LIMIT ?""",
-            (STATUS_NEEDS_REVIEW, main_commit_sha, max(0, limit)),
+            (STATUS_NEEDS_REVIEW, main_commit_sha, SKIPPED_ISSUE_CLOSED, cutoff,
+             max(0, limit)),
         ).fetchall()
     return [str(row[0]) for row in rows]
 
@@ -230,7 +248,7 @@ def reverify_parked(
         return None
     started = _now()
     if issue_number is None or not issue_is_open(issue_number):
-        verdict = f"{SKIPPED_PREFIX}{'no_issue' if issue_number is None else 'issue_closed'}"
+        verdict = f"{SKIPPED_PREFIX}no_issue" if issue_number is None else SKIPPED_ISSUE_CLOSED
         return _record(service, experiment_id, issue_number, main_sha,
                        experiment.branch_name, None, None, verdict, None, started,
                        outcome_path=outcome_path)
