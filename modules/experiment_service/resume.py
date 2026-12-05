@@ -17,13 +17,11 @@ from typing import Any
 
 from .git_utils import _run_git
 from .models import STATUS_FAILED, STATUS_VERIFYING
-from .text_utils import _utcnow_iso
 
 logger = logging.getLogger("modules.experiment_service")
 
 _CLAIM_COLUMNS = (
-    "id", "goal", "status", "worktree_path", "base_commit_sha",
-    "resume_pending", "resume_count",
+    "id", "worktree_path", "base_commit_sha",
 )
 
 
@@ -92,6 +90,13 @@ def _stage_worktree(worktree_path: str, base_commit_sha: str | None, elog: Any) 
         raise ResumePreparationError(
             "no base commit recorded; cannot verify against the original base"
         )
+    root = _git_step(
+        ["rev-parse", "--show-toplevel"], worktree_path, 30, elog,
+        "could not locate parked worktree root",
+    ).stdout.rstrip("\n")
+    if not root or Path(root).resolve() != Path(worktree_path).resolve():
+        raise ResumePreparationError("parked worktree path is not a Git worktree root")
+
     head = _git_step(["rev-parse", "HEAD"], worktree_path, 30, elog,
                      "could not read worktree HEAD").stdout.strip()
     if not head:
@@ -103,11 +108,6 @@ def _stage_worktree(worktree_path: str, base_commit_sha: str | None, elog: Any) 
                        30, elog, "could not read worktree status")
     if status.stdout.strip():
         _git_step(["add", "-A"], worktree_path, 60, elog, "could not stage worktree changes")
-
-
-def _fail_resume(service: Any, experiment_id: str, now_iso: str, error: str) -> None:
-    """Persist the terminal failure of a claimed resume (claim stays in place)."""
-    service._force_status(experiment_id, STATUS_FAILED, ended_at=now_iso, error=error)
 
 
 def resume_interrupted(service: Any, now: datetime) -> str | None:
@@ -125,46 +125,34 @@ def resume_interrupted(service: Any, now: datetime) -> str | None:
     failure is the normal needs_review/failed result and, the row no longer
     being pending, now counts as an attempt.
 
-    Any exception after the claim (worktree preparation or the verifier
-    itself) is persisted as a terminal ``failed`` status with its error, so the
-    row never stays in its prior interrupted state. Only a failure to write
-    that status propagates; the persisted claim still prevents a loop.
-
-    Returns the claimed experiment id, or None when no run is pending. Not
-    wired into the tick yet.
+    Preparation and verification errors are recorded as failures. A forced
+    process exit still leaves the committed claim, so startup cannot retry it.
     """
+    now_iso = now.isoformat()
     claimed = _claim_pending(service)
     if claimed is None:
         return None
-    experiment_id = str(claimed["id"])
-    now_iso = now.isoformat() if now is not None else _utcnow_iso()
+
+    experiment_id = claimed["id"]
+    phase = "preparation"
     try:
-        _resume_claimed(service, experiment_id, claimed)
-    except Exception as exc:  # noqa: BLE001 - every failure must become terminal
-        phase = "preparation" if isinstance(exc, ResumePreparationError) else "verification"
+        worktree_path = claimed["worktree_path"]
+        if not worktree_path or not Path(worktree_path).is_dir():
+            raise ResumePreparationError("parked worktree is missing, nothing to verify")
+        elog = service.get_experiment_logger(experiment_id)
+        elog.info(
+            "verifying", "resume_interrupted_started",
+            f"Resuming interrupted experiment {experiment_id} without a coding-provider call",
+            base_commit_sha=claimed["base_commit_sha"], worktree_path=worktree_path,
+        )
+        _stage_worktree(worktree_path, claimed["base_commit_sha"], elog)
+        phase = "verification"
+        service._force_status(experiment_id, STATUS_VERIFYING, error=None, ended_at=None)
+        service._verify(experiment_id, worktree_path, elog, allow_timing_repair=False)
+    except (Exception, KeyboardInterrupt, SystemExit) as exc:  # noqa: BLE001
         error = f"resume_interrupted: {phase} failed: {type(exc).__name__}: {exc}"[:1000]
+        service._force_status(experiment_id, STATUS_FAILED, ended_at=now_iso, error=error)
         logger.warning("Resume of experiment %s failed: %s", experiment_id, error)
-        _fail_resume(service, experiment_id, now_iso, error)
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
     return experiment_id
-
-
-def _resume_claimed(service: Any, experiment_id: str, claimed: dict[str, Any]) -> None:
-    elog = service.get_experiment_logger(experiment_id)
-    elog.info(
-        "verifying", "resume_interrupted_started",
-        f"Resuming interrupted experiment {experiment_id} without a coding-provider call",
-        base_commit_sha=claimed["base_commit_sha"], worktree_path=claimed["worktree_path"],
-    )
-    worktree_path = claimed["worktree_path"]
-    if not worktree_path or not Path(str(worktree_path)).is_dir():
-        raise ResumePreparationError("parked worktree is missing, nothing to verify")
-    _stage_worktree(str(worktree_path), claimed["base_commit_sha"], elog)
-    # Keep the ORIGINAL base commit on the row: verification must measure the
-    # whole implementation against it, not against whatever HEAD happens to be.
-    service._force_status(experiment_id, STATUS_VERIFYING, error=None, ended_at=None)
-    result = service._verify(experiment_id, str(worktree_path), elog)
-    elog.info(
-        "verifying", "resume_interrupted_finished",
-        f"Resume of experiment {experiment_id} ended {result.status}",
-        outcome=result.status, error=result.error,
-    )
