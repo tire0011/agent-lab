@@ -8,8 +8,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from pathlib import Path
+from types import SimpleNamespace
 
 import re
 
@@ -29,11 +30,36 @@ from modules.no_changes_cause import (
     OUTSIDE_WORKTREE,
     classify,
 )
-from scripts.no_changes_causes import read_events
+from scripts.no_changes_causes import cause_from_error_token, collect, read_events
+from modules.codex_worker import CodexResult
+from modules.experiment_service import STATUS_NEEDS_REVIEW, ExperimentService
+from modules.github_work_tracking import GitHubWorkTrackingError
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 NO_PUBLISHABLE = "implementation produced no publishable source/test/documentation changes"
 EDIT_EVENT = {"event": "tool_call", "message": "applied edit to src/a.py", "tool_name": "edit"}
+
+
+def _worker_result(**overrides) -> CodexResult:
+    defaults = dict(
+        success=True,
+        exit_code=0,
+        stdout="",
+        stderr="",
+        runtime_ms=10,
+        timed_out=False,
+        stdout_truncated=False,
+        stderr_truncated=False,
+        thread_id="tid-1",
+        final_message="done",
+        usage={"input_tokens": 100, "output_tokens": 20},
+        task="task",
+        working_dir="/agent",
+        sandbox="read-only",
+        error=None,
+    )
+    defaults.update(overrides)
+    return CodexResult(**defaults)
 
 
 class ClassifyTests(unittest.TestCase):
@@ -447,6 +473,199 @@ class WorkerSyncTests(unittest.TestCase):
             with self.subTest(module=module_name):
                 self.assertIn("edit_tools=", source)
                 self.assertIn("final_message=result.final_message", source)
+
+
+class NoChangesCauseRecordingTests(unittest.TestCase):
+    """#909 (part 2): the experiment service records the classified cause on
+    every new 'no publishable changes' run - as a ``no_changes_cause=<cause>``
+    token in the stored error plus exactly one ``no_changes_cause`` JSONL
+    event - and never fails the run because of it."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.repo_root = root / "repo"
+        self.repo_root.mkdir()
+        subprocess.run(["git", "init", "-q", str(self.repo_root)], check=True)
+        subprocess.run(["git", "-C", str(self.repo_root), "config", "user.email", "a@example.com"], check=True)
+        subprocess.run(["git", "-C", str(self.repo_root), "config", "user.name", "Test"], check=True)
+        (self.repo_root / "IDEAS.md").write_text("# IDEAS\n")
+        subprocess.run(["git", "-C", str(self.repo_root), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(self.repo_root), "commit", "-q", "-m", "init"], check=True)
+        self.log_dir = root / "experiment-logs"
+        self.log_dir.mkdir()
+        self.service = ExperimentService(
+            selection_worker=MagicMock(),
+            plan_worker_factory=lambda scratch_dir: MagicMock(),
+            worker_factory=lambda worktree_path: MagicMock(),
+            db_path=str(root / "agent.db"),
+            repo_root=str(self.repo_root),
+            worktrees_root=str(root / "worktrees"),
+            experiment_log_dir=str(self.log_dir),
+        )
+        self.addCleanup(self.service.close)
+
+    def _no_changes_github(self) -> MagicMock:
+        github = MagicMock()
+        github.checkpoint_experiment.side_effect = GitHubWorkTrackingError(
+            "implementation produced no publishable source/test/documentation changes"
+        )
+        return github
+
+    def _log_events(self, experiment_id: str) -> list[dict]:
+        path = self.log_dir / f"{experiment_id}.jsonl"
+        if not path.is_file():
+            return []
+        return [
+            json.loads(line)
+            for line in path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+
+    def _cause_events(self, experiment_id: str) -> list[dict]:
+        return [
+            event for event in self._log_events(experiment_id)
+            if event.get("event") == "no_changes_cause"
+        ]
+
+    def _verify_no_changes_run(self, experiment_id: str, github: MagicMock):
+        worktree = Path(self.tmp.name) / f"worktree-{experiment_id[:8]}"
+        worktree.mkdir(exist_ok=True)
+        return self.service._verify(
+            experiment_id, str(worktree), github_work_tracking=github
+        )
+
+    def test_no_changes_run_records_outside_worktree_cause(self) -> None:
+        experiment = self.service.create_experiment(goal="Change something small.")
+        self.service.get_experiment_logger(experiment.id).warning(
+            "implementation", "agent_wrote_outside_worktree",
+            "Worker wrote outside the worktree",
+        )
+        result = self._verify_no_changes_run(experiment.id, self._no_changes_github())
+
+        self.assertEqual(STATUS_NEEDS_REVIEW, result.status)
+        self.assertIn(NO_PUBLISHABLE, result.error)
+        self.assertIn("no_changes_cause=outside_worktree", result.error)
+        events = self._cause_events(experiment.id)
+        self.assertEqual(1, len(events))
+        self.assertEqual(OUTSIDE_WORKTREE, events[0].get("cause"))
+
+    def test_classify_exception_records_other_and_run_ends_normally(self) -> None:
+        experiment = self.service.create_experiment(goal="Change something small.")
+        with patch(
+            "modules.experiment_service.service_parts.records.classify",
+            side_effect=RuntimeError("classifier exploded"),
+        ):
+            result = self._verify_no_changes_run(experiment.id, self._no_changes_github())
+
+        self.assertEqual(STATUS_NEEDS_REVIEW, result.status)
+        self.assertIn(NO_PUBLISHABLE, result.error)
+        self.assertIn("no_changes_cause=other", result.error)
+        events = self._cause_events(experiment.id)
+        self.assertEqual(1, len(events))
+        self.assertEqual(OTHER, events[0].get("cause"))
+
+    def test_run_with_changes_gets_no_token(self) -> None:
+        plan = json.dumps(
+            {
+                "title": "Add a stub module",
+                "motivation": "Small change.",
+                "affected_files": ["stub.py"],
+                "expected_changes": "Add stub.py.",
+                "success_criteria": "Tests pass.",
+                "planned_tests": "tests/test_placeholder.py",
+                "risks": "None significant.",
+                "estimated_scope": "5 minutes",
+            }
+        )
+        selection_worker = MagicMock()
+        selection_worker.run.return_value = _worker_result(
+            final_message="Research summary: small change."
+        )
+        plan_worker = MagicMock()
+        plan_worker.run.return_value = _worker_result(final_message=plan)
+        implementation_worker = MagicMock()
+
+        def implement(*args, **kwargs):
+            working_dir = kwargs.get("working_dir")
+            if working_dir:
+                (Path(working_dir) / "stub.py").write_text('"""Stub."""\n')
+            return _worker_result(final_message="implemented", sandbox="workspace-write")
+
+        implementation_worker.run.side_effect = implement
+        self.service.selection_worker = selection_worker
+        self.service.plan_worker_factory = lambda scratch_dir: plan_worker
+        self.service.worker_factory = lambda worktree_path: implementation_worker
+
+        github = MagicMock()
+        github.experiment_base_sha.return_value = subprocess.run(
+            ["git", "-C", str(self.repo_root), "rev-parse", "HEAD"],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()
+        github.checkpoint_experiment.return_value = SimpleNamespace(
+            branch_name="nexus/issue-909", checkpoint_sha="checkpoint-sha",
+        )
+        github.wait_for_ci.return_value = SimpleNamespace(
+            status="unavailable", commit_sha="checkpoint-sha", conclusion=None,
+            run_id=None, url=None, reason="no matching workflow run",
+        )
+        experiment = self.service.create_experiment(goal="Change something small.")
+        result = self.service.run_experiment(experiment.id, github_work_tracking=github)
+
+        github.checkpoint_experiment.assert_called_once()
+        self.assertNotIn("no_changes_cause=", result.error or "")
+        self.assertEqual([], self._cause_events(experiment.id))
+
+    def test_already_tagged_error_is_not_reclassified(self) -> None:
+        experiment = self.service.create_experiment(goal="Change something small.")
+        tagged = NO_PUBLISHABLE + " no_changes_cause=outside_worktree"
+        with patch(
+            "modules.experiment_service.service_parts.records.classify",
+            side_effect=AssertionError("must not be called for a tagged error"),
+        ) as classify_mock:
+            self.service._force_status(
+                experiment.id, STATUS_NEEDS_REVIEW, error=tagged
+            )
+        classify_mock.assert_not_called()
+        self.assertEqual(tagged, self.service.get_experiment(experiment.id).error)
+        self.assertEqual([], self._cause_events(experiment.id))
+
+
+class CliTokenPreferenceTests(unittest.TestCase):
+    """#909 (part 2): the CLI prefers the recorded error token over re-classifying."""
+
+    def test_cause_from_error_token(self) -> None:
+        self.assertEqual(
+            OUTSIDE_WORKTREE,
+            cause_from_error_token(f"GitHub checkpoint failed: {NO_PUBLISHABLE} no_changes_cause=outside_worktree"),
+        )
+        self.assertIsNone(cause_from_error_token(NO_PUBLISHABLE))
+        self.assertIsNone(cause_from_error_token(NO_PUBLISHABLE + " no_changes_cause=bogus"))
+
+    def test_collect_prefers_token_without_classifying(self) -> None:
+        with tempfile.TemporaryDirectory(dir=REPO_ROOT) as tmp:
+            root = Path(tmp)
+            db = root / "agent.db"
+            log_dir = root / "experiment-logs"
+            log_dir.mkdir()
+            with sqlite3.connect(db) as conn:
+                conn.execute(
+                    "CREATE TABLE experiments (id TEXT PRIMARY KEY, goal TEXT, status TEXT, "
+                    "created_at TEXT, error TEXT)"
+                )
+                conn.execute(
+                    "INSERT INTO experiments (id, goal, status, created_at, error) "
+                    "VALUES ('e1', 'g', 'needs_review', '2026-12-05T00:00:00', ?)",
+                    (NO_PUBLISHABLE + " no_changes_cause=outside_worktree",),
+                )
+            with patch(
+                "scripts.no_changes_causes.classify",
+                side_effect=AssertionError("token must be preferred over classify"),
+            ):
+                self.assertEqual(
+                    [("e1", OUTSIDE_WORKTREE)], collect(db, log_dir, 20)
+                )
 
 
 if __name__ == "__main__":

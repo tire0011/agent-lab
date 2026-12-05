@@ -15,8 +15,14 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-from modules.central_logging import DEFAULT_LOG_DIR, ExperimentLogger
+from modules.central_logging import DEFAULT_LOG_DIR, ExperimentLogger, read_log_entries
 from modules.codex_worker import CodexWorker
+from modules.no_changes_cause import (
+    NO_CHANGES_CAUSE_TOKEN,
+    NO_PUBLISHABLE,
+    OTHER,
+    classify,
+)
 from modules.coding_provider import (
     build_random_worker,
     build_worker,
@@ -841,15 +847,34 @@ class RecordsMixin:
         return moved
 
 
+    def _annotate_no_changes_cause(self, experiment_id: str, error: str) -> str:
+        """#909 (part 2): tag a terminal 'no publishable changes' error with its cause.
+
+        Classifies the run's error plus JSONL log events, appends
+        `` no_changes_cause=<cause>`` to the error text, and writes one
+        ``no_changes_cause`` log event with the cause. A classification failure
+        records ``other``; this never fails the run.
+        """
+        try:
+            events = read_log_entries(self.experiment_log_path(experiment_id))
+            cause = classify(error, events)
+        except Exception:  # noqa: BLE001 - classification must never fail the run
+            cause = OTHER
+        try:
+            # Built directly, not via get_experiment_logger: this runs while
+            # _force_status holds self._lock, and the mailbox-task lookup there
+            # would re-acquire it.
+            ExperimentLogger(experiment_id, log_dir=self.experiment_log_dir).info(
+                "experiment", "no_changes_cause",
+                f"No publishable changes run classified as {cause}",
+                cause=cause,
+            )
+        except Exception:  # noqa: BLE001 - bookkeeping only
+            pass
+        return f"{error} {NO_CHANGES_CAUSE_TOKEN}{cause}"
+
     def _force_status(self, experiment_id: str, status: str, **fields: Any) -> None:
         """Set status unconditionally (used for terminal/failure bookkeeping)."""
-        set_clauses = ["status = ?"]
-        values: list[Any] = [status]
-        for key, value in fields.items():
-            set_clauses.append(f"{key} = ?")
-            values.append(value)
-        values.append(experiment_id)
-
         with self._lock, self._conn:
             current = self._conn.execute(
                 "SELECT status, error FROM experiments WHERE id = ?", (experiment_id,)
@@ -860,6 +885,22 @@ class RecordsMixin:
             # stopped; the stall verdict stands (#400).
             if current is not None and _is_stalled(current[0], current[1]):
                 return
+            # #909 (part 2): every new 'no publishable changes' run records its
+            # classified cause in the error text and as one log event. Already
+            # tagged errors (e.g. a later combined update) are left untouched.
+            error = fields.get("error")
+            if (
+                isinstance(error, str)
+                and NO_PUBLISHABLE in error
+                and NO_CHANGES_CAUSE_TOKEN not in error
+            ):
+                fields["error"] = self._annotate_no_changes_cause(experiment_id, error)
+            set_clauses = ["status = ?"]
+            values: list[Any] = [status]
+            for key, value in fields.items():
+                set_clauses.append(f"{key} = ?")
+                values.append(value)
+            values.append(experiment_id)
             self._conn.execute(
                 f"UPDATE experiments SET {', '.join(set_clauses)} WHERE id = ?",
                 values,

@@ -28,6 +28,14 @@ from modules import claude_worker as _claude_worker
 from modules import vibe_worker as _vibe_worker
 from modules.checkout_guard import EVENT as OUTSIDE_WORKTREE_EVENT
 
+# Substring of a stored terminal error that marks a "no publishable changes"
+# run. #909 (part 2): when the experiment service ends a run with this outcome
+# it appends `` no_changes_cause=<cause>`` to the error text and logs one
+# ``no_changes_cause`` event, so the weekly review and scripts/no_changes_causes.py
+# can read the recorded cause straight from the error without re-classifying.
+NO_PUBLISHABLE = "no publishable source/test/documentation changes"
+NO_CHANGES_CAUSE_TOKEN = "no_changes_cause="
+
 OUTSIDE_WORKTREE = "outside_worktree"
 LIMIT_OR_TIMEOUT = "limit_or_timeout"
 EDIT_FORMAT = "edit_format"
