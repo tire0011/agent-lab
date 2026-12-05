@@ -30,7 +30,7 @@ from modules.no_changes_cause import (
     OUTSIDE_WORKTREE,
     classify,
 )
-from scripts.no_changes_causes import cause_from_error_token, collect, read_events
+from scripts.no_changes_causes import cause_from_error_token, collect, no_changes_share, read_events
 from modules.central_logging import read_log_entries
 from modules.codex_worker import CodexResult
 from modules.experiment_service import STATUS_NEEDS_REVIEW, ExperimentService
@@ -71,6 +71,21 @@ class ClassifyTests(unittest.TestCase):
     def test_limit_or_timeout(self) -> None:
         error = "http_402; GitHub checkpoint failed: " + NO_PUBLISHABLE
         self.assertEqual(LIMIT_OR_TIMEOUT, classify(error, []))
+
+    def test_provider_weekly_limit_is_limit_or_timeout(self) -> None:
+        # #910: verbatim stored error of 04b8e685/bdbb0a4a/95c00c35 (2026-11-18).
+        error = (
+            "You've hit your weekly limit · resets 12pm (UTC); "
+            "GitHub checkpoint failed: " + NO_PUBLISHABLE
+        )
+        self.assertEqual(LIMIT_OR_TIMEOUT, classify(error, []))
+        events = [{"event": "codex_call_failed", "level": "ERROR",
+                   "message": "You've hit your usage limit"}]
+        self.assertEqual(LIMIT_OR_TIMEOUT, classify(NO_PUBLISHABLE, events))
+        # A routine INFO event mentioning a limit is not a failure.
+        info = [{"event": "local_prompt_budget", "level": "INFO",
+                 "message": "usage limit 4000 tokens"}]
+        self.assertNotEqual(LIMIT_OR_TIMEOUT, classify(NO_PUBLISHABLE, info))
 
     def test_edit_format(self) -> None:
         self.assertEqual(EDIT_FORMAT, classify(NO_PUBLISHABLE + ": EditFormatError: no blocks", []))
@@ -770,6 +785,55 @@ class CliTokenPreferenceTests(unittest.TestCase):
                 self.assertEqual(
                     [("e1", OUTSIDE_WORKTREE)], collect(db, log_dir, 20)
                 )
+
+
+class NoChangesShareTests(unittest.TestCase):
+    """#910 (part 3): the weekly 'no changes' share helper counts only finished
+    (terminal-status) experiments and 'no publishable changes' errors within
+    the half-open window [start, end)."""
+
+    def test_no_changes_share(self) -> None:
+        with tempfile.TemporaryDirectory(dir=REPO_ROOT) as tmp:
+            db = Path(tmp) / "agent.db"
+            with sqlite3.connect(db) as conn:
+                conn.execute(
+                    "CREATE TABLE experiments (id TEXT PRIMARY KEY, goal TEXT, status TEXT, "
+                    "created_at TEXT, error TEXT)"
+                )
+                rows = [
+                    # In the window, terminal, no-changes error.
+                    ("e1", "failed", "2026-11-17T00:00:00", NO_PUBLISHABLE),
+                    ("e2", "retired", "2026-11-22T23:59:59", "GitHub checkpoint failed: " + NO_PUBLISHABLE),
+                    # In the window, terminal, but a different error.
+                    ("e3", "failed", "2026-11-18T00:00:00", "tests failed (exit code 1)"),
+                    # In the window, but not terminal: not counted as finished.
+                    ("e4", "implementing", "2026-11-19T00:00:00", NO_PUBLISHABLE),
+                    # Terminal no-changes, but outside the window (end is exclusive).
+                    ("e5", "failed", "2026-11-23T00:00:00", NO_PUBLISHABLE),
+                    ("e6", "succeeded", "2026-11-16T00:00:00", None),
+                ]
+                conn.executemany(
+                    "INSERT INTO experiments (id, goal, status, created_at, error) "
+                    "VALUES (?, 'g', ?, ?, ?)",
+                    rows,
+                )
+            db_before = db.read_bytes()
+            for _ in range(2):
+                self.assertEqual(
+                    (2, 4, 0.5),
+                    no_changes_share(db, "2026-11-16T00:00:00", "2026-11-23T00:00:00"),
+                )
+            self.assertEqual(db_before, db.read_bytes())
+
+    def test_no_changes_share_empty_window(self) -> None:
+        with tempfile.TemporaryDirectory(dir=REPO_ROOT) as tmp:
+            db = Path(tmp) / "agent.db"
+            with sqlite3.connect(db) as conn:
+                conn.execute(
+                    "CREATE TABLE experiments (id TEXT PRIMARY KEY, goal TEXT, status TEXT, "
+                    "created_at TEXT, error TEXT)"
+                )
+            self.assertEqual((0, 0, 0.0), no_changes_share(db, "2026-11-28T00:00:00", "2026-12-05T00:00:00"))
 
 
 if __name__ == "__main__":

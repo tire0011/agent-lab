@@ -4,7 +4,11 @@ no schema change.
 
 #909 (part 2): when the stored error carries a ``no_changes_cause=<cause>``
 token (recorded by the experiment service when the run ended), that token is
-preferred and the error is not re-classified."""
+preferred and the error is not re-classified.
+
+#910 (part 3): ``--share START END`` additionally prints the share of 'no
+changes' runs among all finished (terminal-status) experiments created in the
+ISO window ``[START, END)``."""
 
 from __future__ import annotations
 
@@ -28,6 +32,21 @@ from modules.no_changes_cause import (  # noqa: E402
 )
 
 _TOKEN_RE = re.compile(re.escape(NO_CHANGES_CAUSE_TOKEN) + r"([a-z_]+)")
+
+# #910 (part 3): the terminal statuses of the experiment state machine
+# (modules/experiment_service/models.py::_TERMINAL_STATUSES), duplicated here
+# so this read-only CLI does not import the service package. "Finished" runs
+# are exactly the ones with a terminal status.
+FINISHED_STATUSES = (
+    "rejected",
+    "succeeded",
+    "failed",
+    "timed_out",
+    "needs_review",
+    "cancelled",
+    "interrupted",
+    "retired",
+)
 
 
 def cause_from_error_token(error: str) -> str | None:
@@ -78,11 +97,44 @@ def collect(db_path: Path, log_dir: Path, last: int) -> list[tuple[str, str]]:
     return results
 
 
+def no_changes_share(db_path: Path, start: str, end: str) -> tuple[int, int, float]:
+    """Return ``(no_changes, finished, share)`` for the window ``[start, end)``.
+
+    Windows are ISO timestamp strings compared lexicographically, matching the
+    stored ``created_at`` format. ``finished`` counts experiments in a terminal
+    status created in the window; ``no_changes`` counts those whose stored error
+    marks a 'no publishable changes' run. The share is 0.0 for an empty window.
+    """
+    uri = db_path.resolve().as_uri() + "?mode=ro"
+    placeholders = ",".join("?" for _ in FINISHED_STATUSES)
+    with closing(sqlite3.connect(uri, uri=True)) as conn:
+        finished = conn.execute(
+            f"SELECT COUNT(*) FROM experiments "
+            f"WHERE status IN ({placeholders}) AND created_at >= ? AND created_at < ?",
+            (*FINISHED_STATUSES, start, end),
+        ).fetchone()[0]
+        no_changes = conn.execute(
+            f"SELECT COUNT(*) FROM experiments "
+            f"WHERE status IN ({placeholders}) AND created_at >= ? AND created_at < ? "
+            "AND COALESCE(error, '') LIKE ?",
+            (*FINISHED_STATUSES, start, end, f"%{NO_PUBLISHABLE}%"),
+        ).fetchone()[0]
+    return no_changes, finished, (no_changes / finished if finished else 0.0)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--last", type=int, default=20, help="how many recent failures to read")
     parser.add_argument("--db", type=Path, default=REPO_ROOT / "state" / "agent.db")
     parser.add_argument("--log-dir", type=Path, default=REPO_ROOT / "state" / "experiment-logs")
+    parser.add_argument(
+        "--share",
+        nargs=2,
+        action="append",
+        default=[],
+        metavar=("START", "END"),
+        help="ISO window [START, END): also print the 'no changes' share of finished experiments",
+    )
     args = parser.parse_args(argv)
     if not args.db.is_file():
         parser.error(f"Database does not exist: {args.db}")
@@ -93,6 +145,9 @@ def main(argv: list[str] | None = None) -> int:
     print("counts:")
     for cause in CAUSES:
         print(f"  {cause}: {counts[cause]}")
+    for start, end in args.share:
+        no_changes, finished, share = no_changes_share(args.db, start, end)
+        print(f"share [{start}, {end}): {no_changes}/{finished} = {share:.1%}")
     return 0
 
 
