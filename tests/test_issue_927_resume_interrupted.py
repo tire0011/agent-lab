@@ -11,13 +11,14 @@ needs_review/failed result, now counted as an attempt.
 
 from __future__ import annotations
 
+import sqlite3
 import subprocess
 import tempfile
 import threading
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from modules.experiment_service import (
     STATUS_FAILED,
@@ -27,6 +28,8 @@ from modules.experiment_service import (
     STATUS_VERIFYING,
     ExperimentService,
 )
+from modules.experiment_service import resume as resume_module
+from modules.experiment_service.git_utils import _run_git as _real_run_git
 from modules.experiment_service.resume import resume_interrupted
 
 NOW = datetime(2026, 12, 5, 20, 0, 0, tzinfo=timezone.utc)
@@ -52,7 +55,9 @@ def _raising_factory(_path: str):
     return _RaisingWorker()
 
 
-class ResumeInterruptedTests(unittest.TestCase):
+class _ResumeFixture(unittest.TestCase):
+    """Service with raising workers, a base repo and a cloned worktree."""
+
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -103,7 +108,8 @@ class ResumeInterruptedTests(unittest.TestCase):
 
     def _row(self, experiment_id: str) -> dict:
         row = self.service._conn.execute(
-            "SELECT status, resume_pending, resume_count, base_commit_sha, worktree_path "
+            "SELECT status, error, ended_at, resume_pending, resume_count, base_commit_sha, "
+            "worktree_path "
             "FROM experiments WHERE id=?", (experiment_id,),
         ).fetchone()
         return dict(row)
@@ -121,6 +127,8 @@ class ResumeInterruptedTests(unittest.TestCase):
         self.service._verify = MagicMock(side_effect=verify)
         return self.service._verify
 
+
+class ResumeInterruptedTests(_ResumeFixture):
     def test_pass_reaches_adoption_with_zero_worker_calls(self) -> None:
         experiment_id = self._park()
         (self.worktree / "feature.py").write_text("x = 1\n", encoding="utf-8")
@@ -197,7 +205,7 @@ class ResumeInterruptedTests(unittest.TestCase):
         self.assertEqual(row["resume_count"], 1)
         self.assertIsNone(resume_interrupted(self.service, NOW))
 
-    def test_crash_during_resume_never_loops(self) -> None:
+    def test_crash_during_verify_is_terminal_and_never_loops(self) -> None:
         experiment_id = self._park()
         (self.worktree / "wip.py").write_text("wip\n", encoding="utf-8")
 
@@ -205,14 +213,35 @@ class ResumeInterruptedTests(unittest.TestCase):
             raise RuntimeError("verifier crashed")
         self.service._verify = MagicMock(side_effect=boom)
 
-        with self.assertRaises(RuntimeError):
-            resume_interrupted(self.service, NOW)
+        self.assertEqual(resume_interrupted(self.service, NOW), experiment_id)
 
-        # The claim was persisted before any other work: never resumed again.
+        # Not left in 'verifying' or 'interrupted': the normal failed result.
+        row = self._row(experiment_id)
+        self.assertEqual(row["status"], STATUS_FAILED)
+        self.assertIn("verifier crashed", row["error"])
+        self.assertEqual(row["ended_at"], NOW.isoformat())
+        self.assertEqual(row["resume_pending"], 0)
+        self.assertEqual(row["resume_count"], 1)
+        self.assertIsNone(resume_interrupted(self.service, NOW))
+        self.assertEqual(self.service._verify.call_count, 1)
+
+    def test_status_write_failure_propagates_but_claim_prevents_loop(self) -> None:
+        experiment_id = self._park()
+        self._fake_verify(STATUS_SUCCEEDED)
+        original = self.service._force_status
+
+        def broken(*args, **kwargs):
+            raise sqlite3.OperationalError("database is locked")
+        self.service._force_status = broken
+        with self.assertRaises(sqlite3.OperationalError):
+            resume_interrupted(self.service, NOW)
+        self.service._force_status = original
+
         row = self._row(experiment_id)
         self.assertEqual(row["resume_pending"], 0)
         self.assertEqual(row["resume_count"], 1)
         self.assertIsNone(resume_interrupted(self.service, NOW))
+        self.service._verify.assert_not_called()
 
     def test_two_ticks_cannot_both_claim_one_row(self) -> None:
         experiment_id = self._park()
@@ -270,6 +299,7 @@ class ResumeInterruptedTests(unittest.TestCase):
         verify.assert_not_called()  # nothing to verify, no coding call either
         row = self._row(experiment_id)
         self.assertEqual(row["status"], STATUS_FAILED)
+        self.assertIn("worktree is missing", row["error"])
         self.assertEqual(row["resume_pending"], 0)
         self.assertEqual(row["resume_count"], 1)
         self.assertIsNone(resume_interrupted(self.service, NOW))
@@ -296,6 +326,88 @@ class ResumeInterruptedTests(unittest.TestCase):
         resume_interrupted(self.service, NOW)
 
         self.assertEqual(seen, [STATUS_VERIFYING])
+
+
+class ResumePreparationFailureTests(_ResumeFixture):
+    """#927 review: every preparation failure after the claim is terminal."""
+
+    def _assert_terminal_failure(self, experiment_id: str, needle: str) -> None:
+        row = self._row(experiment_id)
+        self.assertEqual(row["status"], STATUS_FAILED)
+        self.assertIn("resume_interrupted: preparation failed", row["error"])
+        self.assertIn(needle, row["error"])
+        self.assertEqual(row["ended_at"], NOW.isoformat())
+        # Claim retained: never retried, never loops.
+        self.assertEqual(row["resume_pending"], 0)
+        self.assertEqual(row["resume_count"], 1)
+        self.assertIsNone(resume_interrupted(self.service, NOW))
+        self.service._verify.assert_not_called()
+
+    def _fail_git(self, subcommand: str, *, exc: BaseException | None = None,
+                  before=None):
+        """Patch resume's git runner so ``git <subcommand>`` fails."""
+        def fake(args, cwd, timeout=60, env=None, elog=None, phase="verification"):
+            if args[0] != subcommand:
+                return _real_run_git(args, cwd, timeout=timeout, env=env, elog=elog, phase=phase)
+            if before is not None:
+                before(cwd)
+            if exc is not None:
+                raise exc
+            return subprocess.CompletedProcess(["git", *args], 128, "", f"fatal: {subcommand} broke")
+        return patch.object(resume_module, "_run_git", side_effect=fake)
+
+    def _run_failing(self, subcommand: str, needle: str, **kwargs) -> str:
+        experiment_id = self._park()
+        (self.worktree / "new.py").write_text("n = 1\n", encoding="utf-8")
+        self._fake_verify(STATUS_SUCCEEDED)
+        with self._fail_git(subcommand, **kwargs):
+            self.assertEqual(resume_interrupted(self.service, NOW), experiment_id)
+        self._assert_terminal_failure(experiment_id, needle)
+        return experiment_id
+
+    def test_rev_parse_failure_is_terminal(self) -> None:
+        self._run_failing("rev-parse", "rev-parse broke")
+
+    def test_reset_failure_is_terminal(self) -> None:
+        (self.worktree / "c.py").write_text("c\n", encoding="utf-8")
+        _git(self.worktree, "add", "-A")
+        _git(self.worktree, *_CID, "-m", "worker commit")
+        self._run_failing("reset", "reset broke")
+
+    def test_status_failure_is_terminal(self) -> None:
+        self._run_failing("status", "status broke")
+
+    def test_add_failure_is_terminal(self) -> None:
+        self._run_failing("add", "add broke")
+
+    def test_partial_add_failure_is_terminal(self) -> None:
+        def stage_one_file(cwd: str) -> None:
+            # git add got halfway: one path is in the index, then it died.
+            (Path(cwd) / "second.py").write_text("s\n", encoding="utf-8")
+            _git(Path(cwd), "add", "new.py")
+        self._run_failing("add", "add broke", before=stage_one_file)
+
+    def test_git_timeout_is_terminal(self) -> None:
+        self._run_failing("status", "timed out",
+                          exc=subprocess.TimeoutExpired(["git", "status"], 30))
+
+    def test_git_oserror_is_terminal(self) -> None:
+        self._run_failing("rev-parse", "could not run",
+                          exc=FileNotFoundError("git not found"))
+
+    def test_missing_base_commit_is_terminal(self) -> None:
+        experiment_id = self._park(base=None)
+        self._fake_verify(STATUS_SUCCEEDED)
+        self.assertEqual(resume_interrupted(self.service, NOW), experiment_id)
+        self._assert_terminal_failure(experiment_id, "no base commit")
+
+    def test_worktree_that_is_not_a_repo_is_terminal(self) -> None:
+        plain = Path(self.tmp.name) / "plain"
+        plain.mkdir()
+        experiment_id = self._park(worktree=str(plain))
+        self._fake_verify(STATUS_SUCCEEDED)
+        self.assertEqual(resume_interrupted(self.service, NOW), experiment_id)
+        self._assert_terminal_failure(experiment_id, "could not read worktree HEAD")
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ the tick yet.
 from __future__ import annotations
 
 import logging
+import subprocess
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -54,6 +55,25 @@ def _claim_pending(service: Any) -> dict[str, Any] | None:
         return dict(candidate)
 
 
+class ResumePreparationError(RuntimeError):
+    """The parked worktree could not be prepared for verification (#927)."""
+
+
+def _git_step(args: list[str], worktree_path: str, timeout: int, elog: Any, what: str):
+    """Run one git step; any failure (exit code, timeout, OSError) raises."""
+    try:
+        proc = _run_git(args, cwd=worktree_path, timeout=timeout, elog=elog, phase="verifying")
+    except subprocess.TimeoutExpired as exc:
+        raise ResumePreparationError(f"{what}: git {args[0]} timed out after {timeout}s") from exc
+    except OSError as exc:
+        raise ResumePreparationError(f"{what}: git {args[0]} could not run: {exc}") from exc
+    if proc.returncode != 0:
+        raise ResumePreparationError(
+            f"{what}: git {args[0]} exited {proc.returncode}: {(proc.stderr or '').strip()[:500]}"
+        )
+    return proc
+
+
 def _stage_worktree(worktree_path: str, base_commit_sha: str | None, elog: Any) -> None:
     """Stage the whole implementation so the verifier sees all of it.
 
@@ -63,33 +83,31 @@ def _stage_worktree(worktree_path: str, base_commit_sha: str | None, elog: Any) 
     HEAD) cover the whole implementation. Afterwards every uncommitted change
     - including untracked files - is staged with one ``git add -A`` (#927
     review finding: a snapshot that drops them would verify an empty diff).
+
+    Every failing step - including ``git rev-parse``, ``git reset``, ``git
+    status`` and a partial/failed ``git add -A`` - raises
+    ResumePreparationError; the caller turns it into a terminal failure.
     """
-    head = _run_git(
-        ["rev-parse", "HEAD"], cwd=worktree_path, timeout=30, elog=elog, phase="verifying",
-    )
-    if (base_commit_sha and head.returncode == 0
-            and head.stdout.strip() and head.stdout.strip() != base_commit_sha):
-        reset = _run_git(
-            ["reset", "--mixed", base_commit_sha], cwd=worktree_path, timeout=60,
-            elog=elog, phase="verifying",
+    if not base_commit_sha:
+        raise ResumePreparationError(
+            "no base commit recorded; cannot verify against the original base"
         )
-        if reset.returncode != 0:
-            raise RuntimeError(
-                f"could not reset worktree to base {base_commit_sha}: "
-                f"{reset.stderr.strip()[:500]}"
-            )
-    status = _run_git(
-        ["status", "--porcelain", "--untracked-files=all"], cwd=worktree_path,
-        timeout=30, elog=elog, phase="verifying",
-    )
-    if status.returncode != 0:
-        raise RuntimeError(f"could not read worktree status: {status.stderr.strip()[:500]}")
+    head = _git_step(["rev-parse", "HEAD"], worktree_path, 30, elog,
+                     "could not read worktree HEAD").stdout.strip()
+    if not head:
+        raise ResumePreparationError("could not read worktree HEAD: empty output")
+    if head != base_commit_sha:
+        _git_step(["reset", "--mixed", base_commit_sha], worktree_path, 60, elog,
+                  f"could not reset worktree to base {base_commit_sha}")
+    status = _git_step(["status", "--porcelain", "--untracked-files=all"], worktree_path,
+                       30, elog, "could not read worktree status")
     if status.stdout.strip():
-        add = _run_git(
-            ["add", "-A"], cwd=worktree_path, timeout=60, elog=elog, phase="verifying",
-        )
-        if add.returncode != 0:
-            raise RuntimeError(f"could not stage worktree changes: {add.stderr.strip()[:500]}")
+        _git_step(["add", "-A"], worktree_path, 60, elog, "could not stage worktree changes")
+
+
+def _fail_resume(service: Any, experiment_id: str, now_iso: str, error: str) -> None:
+    """Persist the terminal failure of a claimed resume (claim stays in place)."""
+    service._force_status(experiment_id, STATUS_FAILED, ended_at=now_iso, error=error)
 
 
 def resume_interrupted(service: Any, now: datetime) -> str | None:
@@ -107,15 +125,30 @@ def resume_interrupted(service: Any, now: datetime) -> str | None:
     failure is the normal needs_review/failed result and, the row no longer
     being pending, now counts as an attempt.
 
-    Returns the claimed experiment id, or None when no run is pending. A hard
-    crash propagates, but the persisted claim means the run is never resumed
-    again. Not wired into the tick yet.
+    Any exception after the claim (worktree preparation or the verifier
+    itself) is persisted as a terminal ``failed`` status with its error, so the
+    row never stays in its prior interrupted state. Only a failure to write
+    that status propagates; the persisted claim still prevents a loop.
+
+    Returns the claimed experiment id, or None when no run is pending. Not
+    wired into the tick yet.
     """
     claimed = _claim_pending(service)
     if claimed is None:
         return None
     experiment_id = str(claimed["id"])
     now_iso = now.isoformat() if now is not None else _utcnow_iso()
+    try:
+        _resume_claimed(service, experiment_id, claimed)
+    except Exception as exc:  # noqa: BLE001 - every failure must become terminal
+        phase = "preparation" if isinstance(exc, ResumePreparationError) else "verification"
+        error = f"resume_interrupted: {phase} failed: {type(exc).__name__}: {exc}"[:1000]
+        logger.warning("Resume of experiment %s failed: %s", experiment_id, error)
+        _fail_resume(service, experiment_id, now_iso, error)
+    return experiment_id
+
+
+def _resume_claimed(service: Any, experiment_id: str, claimed: dict[str, Any]) -> None:
     elog = service.get_experiment_logger(experiment_id)
     elog.info(
         "verifying", "resume_interrupted_started",
@@ -124,11 +157,7 @@ def resume_interrupted(service: Any, now: datetime) -> str | None:
     )
     worktree_path = claimed["worktree_path"]
     if not worktree_path or not Path(str(worktree_path)).is_dir():
-        service._force_status(
-            experiment_id, STATUS_FAILED, ended_at=now_iso,
-            error="resume_interrupted: parked worktree is missing, nothing to verify",
-        )
-        return experiment_id
+        raise ResumePreparationError("parked worktree is missing, nothing to verify")
     _stage_worktree(str(worktree_path), claimed["base_commit_sha"], elog)
     # Keep the ORIGINAL base commit on the row: verification must measure the
     # whole implementation against it, not against whatever HEAD happens to be.
@@ -139,4 +168,3 @@ def resume_interrupted(service: Any, now: datetime) -> str | None:
         f"Resume of experiment {experiment_id} ended {result.status}",
         outcome=result.status, error=result.error,
     )
-    return experiment_id
