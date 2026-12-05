@@ -15,8 +15,14 @@ from modules.experiment_lessons import (
     mark_injected_for,
     note_experiment_finished,
 )
-from modules.central_logging import ExperimentLogger
+from modules.central_logging import ExperimentLogger, read_log_entries
 from modules.implementation_dispatch import run_dispatch
+from modules.no_changes_cause import (
+    ANSWERED_WITHOUT_EDIT,
+    NO_PUBLISHABLE,
+    OTHER,
+    classify,
+)
 from modules.codex_worker import CodexResult
 from modules.coding_provider import (
     build_worker,
@@ -622,6 +628,14 @@ class ImplementationMixin:
             elog,
             github_work_tracking=github_work_tracking,
         )
+        # #917: an empty publishable diff after a non-failed implementation gets
+        # one same-experiment re-dispatch before the attempt is burned.
+        result = self._retry_empty_diff_implementation(
+            experiment_id, worktree_path, elog, result,
+            implementation_prompt=implementation_prompt,
+            previous_result=implementation_result,
+            github_work_tracking=github_work_tracking,
+        ) or result
         return self._repair_failed_verification(
             experiment_id, worktree_path, elog, result,
             github_work_tracking=github_work_tracking,
@@ -809,6 +823,128 @@ class ImplementationMixin:
             )
         return final
 
+
+    def _empty_diff_cause(self, experiment_id: str, error: str) -> str:
+        """The cause of a 'no publishable changes' end (#909/#917).
+
+        Reuses the ``no_changes_cause`` event written when the run ended; when
+        that event is missing (log write failed) the classifier runs directly.
+        """
+        try:
+            events = read_log_entries(self.experiment_log_path(experiment_id))
+        except Exception:  # noqa: BLE001 - classification must never fail the run
+            events = []
+        recorded = self._recorded_no_changes_cause(events)
+        if recorded is not None:
+            return recorded
+        try:
+            return classify(error, events)
+        except Exception:  # noqa: BLE001 - classification must never fail the run
+            return OTHER
+
+    def _retry_empty_diff_implementation(
+        self, experiment_id: str, worktree_path: str, elog: ExperimentLogger,
+        result: Experiment, *, implementation_prompt: str, previous_result: Any,
+        github_work_tracking: Any | None = None,
+    ) -> Experiment | None:
+        """#917: re-dispatch once when a successful run left no publishable diff.
+
+        The GitHub checkpoint ends a run whose implementation changed nothing
+        with "no publishable source/test/documentation changes". When the
+        worker result was not a failure/limit/format error (the recorded cause
+        is ``answered_without_edit`` or ``other``), the implementation is
+        re-dispatched once within the same experiment, with a one-line nudge
+        appended to the task. Returns the verification result of that retry,
+        or None when no retry applies - a second empty diff ends as today.
+        """
+        if result.status != STATUS_NEEDS_REVIEW:
+            return None
+        error = result.error or ""
+        if NO_PUBLISHABLE not in error:
+            return None
+        cause = self._empty_diff_cause(experiment_id, error)
+        if cause not in (ANSWERED_WITHOUT_EDIT, OTHER):
+            return None
+        previous_message = str(getattr(previous_result, "final_message", "") or "")
+        elog.warning(
+            "implementation", "empty_diff_retry",
+            "Implementation produced no publishable changes; re-dispatching once "
+            "with an edit nudge (#917)",
+            previous_final_message=previous_message[:300],
+            cause=cause,
+        )
+        nudge = (
+            "\n\nYour previous run ended without modifying any file. You must edit "
+            "at least one file; answering with text only fails the attempt."
+        )
+        self._force_status(experiment_id, STATUS_IMPLEMENTING)
+        worker = GuardedWorker(self.worker_factory(worktree_path), self.repo_root)
+        retry_provider = provider_of(worker)
+        self._force_status(
+            experiment_id, STATUS_IMPLEMENTING,
+            implementation_provider=retry_provider,
+        )
+        elog.info(
+            "implementation", "implementation_provider_selected",
+            f"Empty-diff retry runs on coding agent {retry_provider or 'unknown'}",
+            provider=retry_provider or "",
+        )
+        stall_seconds, max_seconds = agent_watchdog_limits()
+        live_usage, live_state = self._live_worker_usage_callback(experiment_id, elog)
+        retry_result: CodexResult = run_dispatch(
+            self.db_path, experiment_id, worker, stage="empty_diff_retry", section_chars=0,
+            task=implementation_prompt + nudge,
+            working_dir=worktree_path,
+            sandbox="workspace-write",
+            timeout_seconds=max_seconds,
+            stall_seconds=stall_seconds,
+            experiment_logger=elog,
+            phase="implementation",
+            on_process=lambda process: self._track_process(experiment_id, process),
+            on_live_usage=live_usage,
+        )
+        self._usage_after_run(experiment_id, retry_result, live_state, elog)
+        if self._ended_from_outside(experiment_id):
+            return self.get_experiment(experiment_id)
+        if retry_result.timed_out:
+            checkpoint_error = self._checkpoint_interrupted_work(
+                experiment_id, worktree_path, github_work_tracking, elog
+            )
+            self._force_status(
+                experiment_id, STATUS_TIMED_OUT,
+                ended_at=_utcnow_iso(),
+                implementation_ended_at=_utcnow_iso(),
+                error="implementation phase timed out"
+                + (f" ({retry_result.error})" if retry_result.error else "")
+                + checkpoint_error,
+            )
+            return self.get_experiment(experiment_id)
+        if retry_result.error:
+            checkpoint_error = self._checkpoint_interrupted_work(
+                experiment_id, worktree_path, github_work_tracking, elog
+            )
+            self._force_status(
+                experiment_id, STATUS_FAILED,
+                ended_at=_utcnow_iso(),
+                implementation_ended_at=_utcnow_iso(),
+                error=retry_result.error + checkpoint_error,
+            )
+            return self.get_experiment(experiment_id)
+        self._transition(
+            experiment_id, STATUS_IMPLEMENTING, STATUS_VERIFYING,
+            implementation_ended_at=_utcnow_iso(),
+        )
+        _report_issue_progress(github_work_tracking, experiment_id, "verifying")
+        if self._ended_from_outside(experiment_id):
+            return self.get_experiment(experiment_id)
+        elog.info(
+            "verifying", "verification_started",
+            "Starting verification phase after the empty-diff retry (git diff + tests)",
+        )
+        return self._verify(
+            experiment_id, worktree_path, elog,
+            github_work_tracking=github_work_tracking,
+        )
 
     def _checkpoint_interrupted_work(
         self,

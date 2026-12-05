@@ -22,7 +22,9 @@ historical transcript is not sufficient evidence for
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterator
+from typing import Any
 
 from modules import claude_worker as _claude_worker
 from modules import vibe_worker as _vibe_worker
@@ -55,6 +57,36 @@ CAUSES = (
 _LIMIT_OR_TIMEOUT_TOKENS = ("http_402", "http_429", "timed out", "step limit", "budget")
 _EDIT_FORMAT_TOKENS = ("editformaterror", "patch rejected", "patch_rejected")
 _ALREADY_ON_MAIN_TOKENS = ("already", "nothing to change")
+
+
+_RECORDED_CAUSE_RE = re.compile(re.escape(NO_CHANGES_CAUSE_TOKEN) + r"([a-z_]+)")
+
+
+def recorded_cause(error_text: Any) -> str | None:
+    """The cause a run recorded in its error text via ``no_changes_cause=`` (#909).
+
+    Returns None when the error carries no (valid) token - e.g. a run from
+    before #909 part 2 - so callers can fall back to their own checks instead
+    of mistaking an untagged failure for a classified empty-diff end.
+    """
+    match = _RECORDED_CAUSE_RE.search(str(error_text or ""))
+    if match and match.group(1) in CAUSES:
+        return match.group(1)
+    return None
+
+
+def has_worker_failure_tokens(error_text: Any) -> bool:
+    """Whether the error text names a worker failure, limit or format problem.
+
+    For runs without a recorded ``no_changes_cause`` token: a failed or
+    edit-format run whose interrupted checkpoint appended the no-publishable
+    text still carries these tokens, so they must not count as empty-diff ends.
+    """
+    lowered = str(error_text or "").lower()
+    return any(
+        token in lowered
+        for token in _LIMIT_OR_TIMEOUT_TOKENS + _EDIT_FORMAT_TOKENS
+    )
 
 
 def _csv_tool_names(csv: str) -> set[str]:
