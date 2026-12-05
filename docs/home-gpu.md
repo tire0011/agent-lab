@@ -136,6 +136,20 @@ format-failure row). The `unit_variants` summary of `GET /local-replays` and
 `local_replays_list` groups by `host`, so `vm` and `home-gpu` rows of the same
 unit sit side by side.
 
+**`bakeoff_prompt` jobs (#762)** - `scripts/local_model_bakeoff.py --via home-gpu`
+sends one `bakeoff_prompt` job per bake-off fixture case (the fixed
+`benchmarks/bakeoff_hunks.json` experiment ids; per experiment the first merged
+hunk unit that has no `host='home-gpu'` row yet, mirroring the VM path's
+`max_units=1`) through `submit_job` and returns at once, writing **no** rows.
+The payload is the same micro-task prompt plus the base commit id only - the PC
+works from its own clone at that base commit. `scripts/local_model_bakeoff.py
+--collect` applies each answered edit with the same SR applier and test checker
+as the VM path in a temporary worktree at the base commit (the tests stay the
+judge; the PC never decides anything) and writes the normal
+`local_replay_units` row with `host='home-gpu'`, so VM and PC numbers never
+mix. Unanswered jobs stay `queued` and are not scored as failures; a later
+`--collect` picks them up once answered.
+
 **Collection** - `collect_replies` runs in the mailbox poll when
 `NEXUS_HOME_GPU=1`. It matches each outbox reply's `reply_to` to a `queued`
 `home_gpu_jobs` row and, in one transaction, claims the row (`answered` with
