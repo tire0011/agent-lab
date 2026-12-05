@@ -26,6 +26,7 @@ from modules import review_size_stats
 from modules.experiment_evaluation import summarize_error
 from modules.experiment_service import policy as goal_policy
 from modules.experiment_service.models import PIPELINE_CRASH_ERROR_PREFIX
+from modules.no_changes_cause import NO_PUBLISHABLE
 from modules.nexus_planner import PROPOSAL_LABEL
 from modules.nexus_sources import issue_source
 from modules.redaction import sanitized_reason
@@ -114,6 +115,13 @@ _LOOP_GUARD_MAX_NO_CHANGE = 3
 _LOOP_GUARD_WINDOW = timedelta(hours=1)
 _LOOP_GUARD_PAUSE = timedelta(hours=6)
 _NO_CHANGE_STATUSES = ("failed", "timed_out", "rejected", "interrupted", "needs_review", "cancelled")
+# Empty-diff guard (#917): once this many experiments on one issue ended with an
+# empty publishable diff (the "no publishable changes" checkpoint stop), the
+# issue is not auto-retried anymore and a marker comment is posted on it, so
+# one unsatisfiable issue cannot burn attempts indefinitely (the #745 pattern).
+DECISION_SKIPPED_EMPTY_DIFF_GUARD = "skipped_empty_diff_guard"
+_EMPTY_DIFF_GUARD_MAX_ENDS = 2
+EMPTY_DIFF_GUARD_MARKER = "<!-- nexus-empty-diff-guard -->"
 # The planner split an issue into parts (#626); detail holds the part numbers.
 DECISION_SPLIT = "split"
 _MAX_SPLIT_DEPTH = 2
@@ -704,6 +712,7 @@ class NexusInitiativeService:
             self._close_finished_splits({int(i["number"]) for i in issues if i.get("number") is not None})
         linked, exhausted = self._issue_attempts()
         looping = self._loop_guarded_issues()
+        empty_diff = self._empty_diff_guarded_issues()
         reported = self._exhausted_reports()
         review_blocked = self._review_blocked_issues()
         skipped = self._goal_policy_skips()
@@ -729,8 +738,16 @@ class NexusInitiativeService:
                 self._open_proposals += 1
                 self._open_proposal_titles.append(str(issue.get("title") or ""))
                 continue
-            if number is None or int(number) in linked:
-                if number is not None and int(number) in exhausted:
+            if number is None:
+                continue
+            if int(number) in empty_diff:
+                # #917: two empty-diff ends stop auto-retries of the issue and
+                # post a marker comment on it, ahead of the plain attempts
+                # bookkeeping (the #745 pattern).
+                self._note_empty_diff_guard(issue, empty_diff[int(number)], record=record_skips)
+                continue
+            if int(number) in linked:
+                if int(number) in exhausted:
                     attempts = exhausted[int(number)]
                     if attempts.get("split_guard") and not self._issue_execution_allowed(issue):
                         # #821 review: an approval revoked or invalidated by an
@@ -1344,6 +1361,125 @@ class NexusInitiativeService:
                 detail=json.dumps(detail, sort_keys=True),
                 tick_id=uuid.uuid4().hex,
             )
+        )
+
+    def _empty_diff_guarded_issues(self) -> dict[int, dict[str, Any]]:
+        """Issues stopped by the empty-diff guard (#917): ``issue -> detail``.
+
+        ``_EMPTY_DIFF_GUARD_MAX_ENDS`` or more experiments on one issue that
+        ended with an empty publishable diff (the "no publishable changes"
+        checkpoint stop) end all further automatic retries of that issue.
+        """
+        try:
+            columns = {row[1] for row in self._conn.execute("PRAGMA table_info(experiments)")}
+        except sqlite3.Error:
+            return {}
+        if "error" not in columns:
+            return {}
+        ends: dict[int, dict[str, datetime]] = {}
+        for table in ("github_experiment_links", "github_work_links"):
+            try:
+                rows = self._conn.execute(
+                    f"""
+                    SELECT l.issue_number AS issue_number, e.id AS experiment_id,
+                           e.status AS status, e.error AS error,
+                           e.ended_at AS ended_at, e.created_at AS created_at
+                    FROM {table} l JOIN experiments e ON e.id = l.experiment_id
+                    WHERE COALESCE(e.error, '') LIKE '%' || ? || '%'
+                    """,
+                    (NO_PUBLISHABLE,),
+                ).fetchall()
+            except sqlite3.OperationalError:
+                continue
+            for row in rows:
+                # An overload or auth failure that merely quotes the checkpoint
+                # stop is infrastructure, not an unsatisfiable issue (#753).
+                if _is_goal_policy_rejection(row["status"], row["error"]):
+                    continue
+                if _is_provider_overload(row["status"], row["error"]):
+                    continue
+                try:
+                    number = int(row["issue_number"])
+                except (TypeError, ValueError):
+                    continue
+                ended = _parse_timestamp(row["ended_at"] or row["created_at"]) or _utcnow()
+                ends.setdefault(number, {})[str(row["experiment_id"])] = ended
+        guarded: dict[int, dict[str, Any]] = {}
+        for number, by_experiment in ends.items():
+            if len(by_experiment) < _EMPTY_DIFF_GUARD_MAX_ENDS:
+                continue
+            guarded[number] = {
+                "issue": number,
+                "empty_diff_ends": len(by_experiment),
+                "experiment_ids": sorted(by_experiment),
+                "last_ended_at": sorted(by_experiment.values())[-1].isoformat(),
+            }
+        return guarded
+
+    def _note_empty_diff_guard(self, issue: dict[str, Any], detail: dict[str, Any], *, record: bool) -> None:
+        """Stop auto-retrying an issue after repeated empty-diff ends (#917).
+
+        The marker comment is tracked in the log entry, so a comment that
+        failed while GitHub was down is posted on a later tick.
+        """
+        number = str(issue.get("number"))
+        logger.warning(
+            "initiative: empty-diff guard stops issue #%s (%s experiments ended with an empty diff)",
+            number, detail["empty_diff_ends"],
+        )
+        if not record:
+            return
+        rows = self._conn.execute(
+            "SELECT tick_id, detail FROM nexus_initiative_log WHERE decision = ? AND source_ref = ?",
+            (DECISION_SKIPPED_EMPTY_DIFF_GUARD, number),
+        ).fetchall()
+        if rows:
+            tick_id = str(rows[0]["tick_id"])
+            try:
+                stored_detail = json.loads(rows[0]["detail"] or "{}")
+            except ValueError:
+                stored_detail = {}
+            if stored_detail.get("commented"):
+                return
+        else:
+            title = str(issue.get("title") or f"Issue #{number}")[:200]
+            tick_id = uuid.uuid4().hex
+            stored_detail = {**detail, "commented": False}
+            self._record(
+                InitiativeDecision(
+                    DECISION_SKIPPED_EMPTY_DIFF_GUARD,
+                    candidate=Candidate(
+                        KIND_ISSUE, number, title,
+                        f"{detail['empty_diff_ends']} experiments ended with an empty "
+                        "publishable diff",
+                    ),
+                    detail=json.dumps(stored_detail, sort_keys=True),
+                    tick_id=tick_id,
+                )
+            )
+        if stored_detail.get("commented") or self._issue_commenter is None:
+            return
+        try:
+            self._issue_commenter(
+                int(number),
+                f"{EMPTY_DIFF_GUARD_MARKER}\n"
+                f"Nexus stopped retrying this issue: its last {detail['empty_diff_ends']} "
+                "experiments all ended without a single publishable file change (empty "
+                "diff), so another automatic attempt would only burn budget.\n\n"
+                f"Experiments: {', '.join(detail['experiment_ids'])}\n\n"
+                "A human has to decide how it goes on: edit the issue or close it.",
+            )
+        except Exception as exc:  # noqa: BLE001 - tried again on the next tick
+            logger.warning("initiative: empty-diff guard comment failed for #%s: %s", number, exc)
+            return
+        stored_detail["commented"] = True
+        self._record(
+            InitiativeDecision(
+                DECISION_SKIPPED_EMPTY_DIFF_GUARD,
+                detail=json.dumps(stored_detail, sort_keys=True),
+                tick_id=tick_id,
+            ),
+            update=True,
         )
 
     def _providers_cooling_down(self) -> dict[str, str] | None:
