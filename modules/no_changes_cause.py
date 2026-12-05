@@ -27,6 +27,7 @@ from collections.abc import Iterator
 from modules import claude_worker as _claude_worker
 from modules import vibe_worker as _vibe_worker
 from modules.checkout_guard import EVENT as OUTSIDE_WORKTREE_EVENT
+from modules.coding_provider import is_provider_limit
 
 # Substring of a stored terminal error that marks a "no publishable changes"
 # run. #909 (part 2): when the experiment service ends a run with this outcome
@@ -228,7 +229,14 @@ def classify(error_text: str, events: list[dict]) -> str:
     failure_text = " ".join(
         _event_text(e) for e in events if e.get("level") in ("WARNING", "ERROR", "CRITICAL")
     )
-    if any(token in error or token in failure_text for token in _LIMIT_OR_TIMEOUT_TOKENS):
+    # #910: the provider's own usage-limit wording (#753's is_provider_limit,
+    # e.g. "You've hit your weekly limit · resets 12pm (UTC)") - the probe found
+    # 3 of the last 20 runs with that error counted as ``other``.
+    if (
+        any(token in error or token in failure_text for token in _LIMIT_OR_TIMEOUT_TOKENS)
+        or is_provider_limit(error_text)
+        or is_provider_limit(failure_text)
+    ):
         return LIMIT_OR_TIMEOUT
     if any(token in error or token in event_text for token in _EDIT_FORMAT_TOKENS) or any(
         e.get("event") == "local_patch_round" and e.get("outcome") == "edit_format" for e in events

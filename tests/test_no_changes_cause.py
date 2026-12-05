@@ -72,6 +72,21 @@ class ClassifyTests(unittest.TestCase):
         error = "http_402; GitHub checkpoint failed: " + NO_PUBLISHABLE
         self.assertEqual(LIMIT_OR_TIMEOUT, classify(error, []))
 
+    def test_provider_weekly_limit_is_limit_or_timeout(self) -> None:
+        # #910: verbatim stored error of 04b8e685/bdbb0a4a/95c00c35 (2026-11-18).
+        error = (
+            "You've hit your weekly limit · resets 12pm (UTC); "
+            "GitHub checkpoint failed: " + NO_PUBLISHABLE
+        )
+        self.assertEqual(LIMIT_OR_TIMEOUT, classify(error, []))
+        events = [{"event": "codex_call_failed", "level": "ERROR",
+                   "message": "You've hit your usage limit"}]
+        self.assertEqual(LIMIT_OR_TIMEOUT, classify(NO_PUBLISHABLE, events))
+        # A routine INFO event mentioning a limit is not a failure.
+        info = [{"event": "local_prompt_budget", "level": "INFO",
+                 "message": "usage limit 4000 tokens"}]
+        self.assertNotEqual(LIMIT_OR_TIMEOUT, classify(NO_PUBLISHABLE, info))
+
     def test_edit_format(self) -> None:
         self.assertEqual(EDIT_FORMAT, classify(NO_PUBLISHABLE + ": EditFormatError: no blocks", []))
         events = [{"event": "mistral_patch_rejected", "message": "patch rejected (no_diff): x"}]
