@@ -78,27 +78,35 @@ from .core import (
 logger = logging.getLogger("modules.experiment_service")
 
 
+def _git_probe(args: list[str], cwd: str) -> subprocess.CompletedProcess | None:
+    """One git probe; ``None`` on timeout/OSError so one bad row never aborts the rest."""
+    try:
+        return _run_git(args, cwd=cwd, timeout=30)
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+
+
 def _worktree_has_finished_work(worktree_path: str | None, base_commit_sha: str | None) -> bool:
-    """True when *worktree_path* exists and holds a commit ahead of
-    *base_commit_sha* or uncommitted changes (#926): implementation work that a
-    restart interrupted after it finished, and that a resume could pick up."""
+    """True when *worktree_path* is a git worktree with a commit ahead of
+    *base_commit_sha* or uncommitted changes (#926)."""
     if not worktree_path or not Path(worktree_path).is_dir():
         return False
-    status = _run_git(["status", "--porcelain"], cwd=worktree_path, timeout=30)
-    if status.returncode != 0:
+    # A plain directory must not be probed: git would find an enclosing repo.
+    toplevel = _git_probe(["rev-parse", "--show-toplevel"], worktree_path)
+    if toplevel is None or toplevel.returncode != 0:
         return False
-    if status.stdout.strip():
-        return True
-    head = _run_git(["rev-parse", "HEAD"], cwd=worktree_path, timeout=30)
-    if head.returncode != 0:
+    if Path(toplevel.stdout.strip()).resolve() != Path(worktree_path).resolve():
         return False
+    status = _git_probe(["status", "--porcelain"], worktree_path)
+    if status is not None and status.returncode == 0 and status.stdout.strip():
+        return True  # uncommitted changes count with or without a usable base
     if not base_commit_sha:
-        return bool(head.stdout.strip())
-    ahead = _run_git(
-        ["rev-list", "--count", f"{base_commit_sha}..HEAD"], cwd=worktree_path, timeout=30
-    )
+        return False  # HEAD alone does not establish a commit ahead of the base
+    # The commit check runs even when the status probe failed (corrupt index).
+    ahead = _git_probe(["rev-list", "--count", f"{base_commit_sha}..HEAD"], worktree_path)
     return (
-        ahead.returncode == 0
+        ahead is not None
+        and ahead.returncode == 0
         and ahead.stdout.strip().isdigit()
         and int(ahead.stdout.strip()) > 0
     )
@@ -1116,12 +1124,8 @@ class RecordsMixin:
         Implementation/verification become ``interrupted`` (legacy ``selecting`` becomes
         ``failed``); worktrees are deliberately retained for inspection or retry.
 
-        #926 (resume, part 1): an implementing/verifying row whose implementation
-        phase finished (``implementation_ended_at`` set) and whose worktree holds a
-        commit ahead of its base or uncommitted changes is parked as
-        ``resume_pending=1`` - the implementation work exists and only the resume is
-        missing, so the row must not count as a fresh attempt. Every other row gets
-        ``resume_pending=0`` and behaves exactly as before.
+        #926: a row whose implementation finished with work in its worktree is
+        parked as ``resume_pending=1``; all other rows get ``resume_pending=0``.
 
         Returns the list of reconciled experiment ids.
         """
@@ -1137,13 +1141,13 @@ class RecordsMixin:
             terminal_status = (
                 STATUS_FAILED if row["status"] == STATUS_SELECTING else STATUS_INTERRUPTED
             )
-            resume_pending = int(
-                bool(
-                    terminal_status == STATUS_INTERRUPTED
-                    and row["implementation_ended_at"]
-                    and _worktree_has_finished_work(row["worktree_path"], row["base_commit_sha"])
-                )
-            )
+            resume_pending = 0
+            if terminal_status == STATUS_INTERRUPTED and row["implementation_ended_at"]:
+                try:
+                    resume_pending = int(_worktree_has_finished_work(
+                        row["worktree_path"], row["base_commit_sha"]))
+                except Exception:  # noqa: BLE001 - one bad row must not abort the rest
+                    logger.warning("experiment %s: worktree probe failed", row["id"], exc_info=True)
             if self._transition(
                 row["id"], row["status"], terminal_status,
                 ended_at=_utcnow_iso(),

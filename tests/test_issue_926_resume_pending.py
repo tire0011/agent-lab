@@ -1,12 +1,4 @@
-"""#926 (resume, part 1): restart-interrupted runs whose implementation finished
-are parked as ``resume_pending=1`` and do not count as attempts.
-
-``mark_interrupted_experiments_failed`` sorts these rows: implementing/verifying
-with ``implementation_ended_at`` set, an existing worktree, and a commit ahead of
-the base (or a non-empty ``git status --porcelain``) becomes ``interrupted`` with
-``resume_pending=1``. Every other row gets ``resume_pending=0`` as before, and
-``NexusInitiativeService._issue_attempts`` does not count a resume_pending row.
-"""
+"""#926: restart-interrupted runs with finished implementation work are parked as resume_pending=1 and not counted as attempts; all other rows get 0."""
 
 from __future__ import annotations
 
@@ -16,33 +8,18 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
-from modules.experiment_service import (
-    STATUS_IMPLEMENTING,
-    STATUS_INTERRUPTED,
-    ExperimentService,
-)
+from modules.experiment_service import STATUS_IMPLEMENTING, STATUS_INTERRUPTED, ExperimentService
+from modules.experiment_service.service_parts import records as records_module
 from modules.nexus_initiative import NexusInitiativeService
+
+_CID = ("-c", "user.name=T", "-c", "user.email=t@t", "commit", "-q")
 
 
 def _git(cwd: Path, *args: str) -> str:
-    proc = subprocess.run(
-        ["git", *args], cwd=cwd, capture_output=True, text=True, check=True
-    )
-    return proc.stdout.strip()
-
-
-def _make_experiment_service(tmp: str) -> ExperimentService:
-    return ExperimentService(
-        selection_worker=MagicMock(),
-        worker_factory=lambda _path: MagicMock(),
-        plan_worker_factory=lambda _path: MagicMock(),
-        db_path=str(Path(tmp) / "agent.db"),
-        repo_root=tmp,
-        worktrees_root=str(Path(tmp) / "worktrees"),
-        experiment_log_dir=str(Path(tmp) / "logs"),
-    )
+    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True,
+                          check=True).stdout.strip()
 
 
 class ResumePendingTests(unittest.TestCase):
@@ -51,139 +28,111 @@ class ResumePendingTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         root = Path(self.tmp.name)
         self.db_path = str(root / "agent.db")
-        self.service = _make_experiment_service(self.tmp.name)
+        self.service = ExperimentService(
+            selection_worker=MagicMock(), worker_factory=lambda _p: MagicMock(),
+            plan_worker_factory=lambda _p: MagicMock(), db_path=self.db_path,
+            repo_root=self.tmp.name, experiment_log_dir=str(root / "logs"))
         self.addCleanup(self.service.close)
-        # A base repository whose single commit is the base of every worktree.
-        self.base_repo = root / "base"
-        self.base_repo.mkdir()
-        _git(self.base_repo, "init", "-q")
-        _git(
-            self.base_repo, "-c", "user.name=T", "-c", "user.email=t@t",
-            "commit", "-q", "--allow-empty", "-m", "base",
-        )
-        self.base_sha = _git(self.base_repo, "rev-parse", "HEAD")
+        base = root / "base"
+        base.mkdir()
+        _git(base, "init", "-q")
+        _git(base, *_CID, "--allow-empty", "-m", "base")
+        self.base_sha = _git(base, "rev-parse", "HEAD")
 
-    def _worktree(self, name: str, *, commit: bool = False, dirty: bool = False) -> str:
+    def _wt(self, name: str, *, commit: bool = False, dirty: bool = False) -> str:
         path = Path(self.tmp.name) / name
-        _git(Path(self.tmp.name), "clone", "-q", str(self.base_repo), str(path))
+        _git(Path(self.tmp.name), "clone", "-q", str(Path(self.tmp.name) / "base"), str(path))
         if commit:
-            (path / "work.txt").write_text("work\n")
-            _git(path, "add", "work.txt")
-            _git(
-                path, "-c", "user.name=T", "-c", "user.email=t@t",
-                "commit", "-q", "-m", "work",
-            )
+            _git(path, *_CID, "--allow-empty", "-m", "w")
         if dirty:
-            (path / "scratch.txt").write_text("uncommitted\n")
+            (path / "s").write_text("x\n")
         return str(path)
 
-    def _experiment(self, worktree_path: str | None, *, implementation_ended: bool) -> str:
-        experiment = self.service.create_experiment("goal")
+    def _exp(self, wt: str | None, *, ended: bool = True, base: object = "default") -> str:
+        if base == "default":
+            base = self.base_sha
+        exp = self.service.create_experiment("goal")
         with self.service._conn:
             self.service._conn.execute(
-                "UPDATE experiments SET status = ?, implementation_ended_at = ?, "
-                "worktree_path = ?, base_commit_sha = ? WHERE id = ?",
-                (
-                    STATUS_IMPLEMENTING,
-                    "2026-01-01T00:00:00+00:00" if implementation_ended else None,
-                    worktree_path,
-                    self.base_sha,
-                    experiment.id,
-                ),
-            )
-        return experiment.id
+                "UPDATE experiments SET status=?, implementation_ended_at=?, worktree_path=?, "
+                "base_commit_sha=? WHERE id=?",
+                (STATUS_IMPLEMENTING, "2026-01-01T00:00:00+00:00" if ended else None,
+                 wt, base, exp.id))
+        return exp.id
 
-    def _resume_pending(self, experiment_id: str) -> int | None:
-        row = self.service._conn.execute(
-            "SELECT status, resume_pending FROM experiments WHERE id = ?", (experiment_id,)
-        ).fetchone()
-        self.assertEqual(row["status"], STATUS_INTERRUPTED)
-        return row["resume_pending"]
+    def _flags(self) -> dict[str, tuple[str, int | None]]:
+        return {row["id"]: (row["status"], row["resume_pending"]) for row in
+                self.service._conn.execute("SELECT id, status, resume_pending FROM experiments")}
 
-    def _link(self, experiment_id: str, issue_number: int) -> None:
+    def _link(self, eid: str, issue: int) -> None:
         with sqlite3.connect(self.db_path) as conn:
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS github_experiment_links ("
-                "experiment_id TEXT PRIMARY KEY, issue_number INTEGER NOT NULL)"
-            )
-            conn.execute(
-                "INSERT INTO github_experiment_links (experiment_id, issue_number) VALUES (?, ?)",
-                (experiment_id, issue_number),
-            )
+            conn.execute("CREATE TABLE IF NOT EXISTS github_experiment_links ("
+                         "experiment_id TEXT PRIMARY KEY, issue_number INTEGER NOT NULL)")
+            conn.execute("INSERT INTO github_experiment_links VALUES (?, ?)", (eid, issue))
 
     def _attempts(self) -> tuple[set[int], dict[int, dict]]:
-        service = NexusInitiativeService(
-            db_path=self.db_path,
-            experiment_service=SimpleNamespace(),
-            adoption_service=MagicMock(),
-            controller=MagicMock(),
-            idea_lister=lambda: [],
-            repository="tire0011/agent-lab",
-        )
-        self.addCleanup(service.close)
-        return service._issue_attempts()
+        svc = NexusInitiativeService(
+            db_path=self.db_path, experiment_service=SimpleNamespace(),
+            adoption_service=MagicMock(), controller=MagicMock(),
+            idea_lister=lambda: [], repository="tire0011/agent-lab")
+        self.addCleanup(svc.close)
+        return svc._issue_attempts()
 
-    def test_finished_implementation_with_commit_is_resume_pending(self):
-        worktree = self._worktree("wt-commit", commit=True)
-        experiment_id = self._experiment(worktree, implementation_ended=True)
-
-        self.assertEqual(self.service.mark_interrupted_experiments_failed(), [experiment_id])
-        self.assertEqual(self._resume_pending(experiment_id), 1)
-
-    def test_finished_implementation_with_uncommitted_changes_is_resume_pending(self):
-        worktree = self._worktree("wt-dirty", dirty=True)
-        experiment_id = self._experiment(worktree, implementation_ended=True)
-
-        self.service.mark_interrupted_experiments_failed()
-        self.assertEqual(self._resume_pending(experiment_id), 1)
-
-    def test_interrupted_during_implementation_is_not_resume_pending(self):
-        worktree = self._worktree("wt-early", commit=True)
-        experiment_id = self._experiment(worktree, implementation_ended=False)
+    def test_sorting(self) -> None:
+        commit = self._exp(self._wt("c", commit=True))
+        early = self._exp(self._wt("e", commit=True), ended=False)
+        missing = self._exp(str(Path(self.tmp.name) / "gone"))
+        empty = self._exp(self._wt("n"))
+        dirty = self._exp(self._wt("d", dirty=True))
+        dirty_nb = self._exp(self._wt("dn", dirty=True), base=None)
+        clean_nb = self._exp(self._wt("cn"), base=None)
+        corrupt = self._wt("x", commit=True)
+        (Path(corrupt) / ".git" / "index").write_text("garbage")  # status probe fails
+        corrupt_id = self._exp(corrupt)
+        leftover = Path(self._wt("l", commit=True)) / "sub"  # plain dir inside a worktree
+        leftover.mkdir()
+        not_root = self._exp(str(leftover))
 
         self.service.mark_interrupted_experiments_failed()
-        self.assertEqual(self._resume_pending(experiment_id), 0)
+        flags = self._flags()
+        self.assertTrue(all(status == STATUS_INTERRUPTED for status, _ in flags.values()))
+        self.assertEqual({eid: flag for eid, (_, flag) in flags.items()},
+                         {commit: 1, dirty: 1, dirty_nb: 1, corrupt_id: 1,
+                          early: 0, missing: 0, empty: 0, clean_nb: 0, not_root: 0})
+        # Idempotent rerun (second startup): no active rows, values unchanged.
+        self.assertEqual(self.service.mark_interrupted_experiments_failed(), [])
+        self.assertEqual(self._flags(), flags)
 
-    def test_missing_worktree_is_not_resume_pending(self):
-        experiment_id = self._experiment(
-            str(Path(self.tmp.name) / "does-not-exist"), implementation_ended=True
-        )
+    def test_probe_failure_continues_with_later_rows(self) -> None:
+        wt_t, wt_o, wt_g = (self._wt(n, commit=True) for n in ("t", "o", "g"))
+        id_t, id_o, id_g = self._exp(wt_t), self._exp(wt_o), self._exp(wt_g)
+        real = records_module._run_git
 
+        def flaky(args: list[str], cwd: str, **kw) -> subprocess.CompletedProcess:
+            if cwd == wt_t:
+                raise subprocess.TimeoutExpired("git", 30)
+            if cwd == wt_o:
+                raise OSError("worktree vanished")
+            return real(args, cwd=cwd, **kw)
+
+        with patch.object(records_module, "_run_git", flaky):
+            marked = self.service.mark_interrupted_experiments_failed()
+        self.assertEqual(set(marked), {id_t, id_o, id_g})
+        flags = self._flags()
+        self.assertEqual((flags[id_t][1], flags[id_o][1], flags[id_g][1]), (0, 0, 1))
+
+    def test_parked_row_not_counted_as_attempt(self) -> None:
+        parked = self._exp(self._wt("p", commit=True))
+        plain1 = self._exp(self._wt("1", commit=True), ended=False)
+        plain2 = self._exp(self._wt("2", commit=True), ended=False)
         self.service.mark_interrupted_experiments_failed()
-        self.assertEqual(self._resume_pending(experiment_id), 0)
-
-    def test_empty_worktree_at_base_commit_is_not_resume_pending(self):
-        worktree = self._worktree("wt-empty")
-        experiment_id = self._experiment(worktree, implementation_ended=True)
-
-        self.service.mark_interrupted_experiments_failed()
-        self.assertEqual(self._resume_pending(experiment_id), 0)
-
-    def test_resume_pending_row_is_not_counted_as_an_attempt(self):
-        # Issue 926: one parked-for-resume run plus one plain interruption.
-        parked = self._experiment(self._worktree("wt-parked", commit=True), implementation_ended=True)
-        plain = self._experiment(self._worktree("wt-plain", commit=True), implementation_ended=False)
-        # Issue 927: two plain interruptions reach the attempt cap on their own.
-        first = self._experiment(self._worktree("wt-a", commit=True), implementation_ended=False)
-        second = self._experiment(self._worktree("wt-b", commit=True), implementation_ended=False)
-        self.service.mark_interrupted_experiments_failed()
-        self.assertEqual(self._resume_pending(parked), 1)
-        self.assertEqual(self._resume_pending(plain), 0)
-
+        flags = self._flags()
+        self.assertEqual((flags[parked][1], flags[plain1][1], flags[plain2][1]), (1, 0, 0))
         self._link(parked, 926)
-        self._link(plain, 926)
-        self._link(first, 927)
-        self._link(second, 927)
-
+        self._link(plain1, 927)
+        self._link(plain2, 927)
         blocked, exhausted = self._attempts()
-        # The resume_pending row does not count: issue 926 has one counted
-        # attempt, below the cap of two, so it stays startable.
         self.assertNotIn(926, blocked)
         self.assertNotIn(926, exhausted)
-        # Both plain interruptions count: issue 927 is out of attempts.
         self.assertIn(927, blocked)
         self.assertIn(927, exhausted)
-
-
-if __name__ == "__main__":
-    unittest.main()

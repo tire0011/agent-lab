@@ -563,9 +563,7 @@ _EXPERIMENTS_ADDITIVE_COLUMNS = [
     ("diff_files", "INTEGER"),
     ("diff_added", "INTEGER"),
     ("diff_removed", "INTEGER"),
-    # #926 (resume, part 1): 1 when a restart-interrupted run had finished its
-    # implementation with unpushed work in its worktree, so it is parked for
-    # resume instead of counting as a fresh attempt; NULL/0 otherwise.
+    # #926: 1 = restart-interrupted run finished implementing, parked for resume.
     ("resume_pending", "INTEGER"),
 ]
 
