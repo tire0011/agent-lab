@@ -1,11 +1,16 @@
 """#908 (part 1): read-only CLI counting causes of the last N 'no publishable
 changes' failures: one row per experiment plus counts per cause. No writes,
-no schema change."""
+no schema change.
+
+#909 (part 2): when the stored error carries a ``no_changes_cause=<cause>``
+token (recorded by the experiment service when the run ended), that token is
+preferred and the error is not re-classified."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import re
 import sqlite3
 import sys
 from contextlib import closing
@@ -15,9 +20,22 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from modules.no_changes_cause import CAUSES, classify  # noqa: E402
+from modules.no_changes_cause import (  # noqa: E402
+    CAUSES,
+    NO_CHANGES_CAUSE_TOKEN,
+    NO_PUBLISHABLE,
+    classify,
+)
 
-NO_PUBLISHABLE = "no publishable source/test/documentation changes"
+_TOKEN_RE = re.compile(re.escape(NO_CHANGES_CAUSE_TOKEN) + r"([a-z_]+)")
+
+
+def cause_from_error_token(error: str) -> str | None:
+    """The recorded ``no_changes_cause=<cause>`` token of an error, if valid."""
+    match = _TOKEN_RE.search(error)
+    if match and match.group(1) in CAUSES:
+        return match.group(1)
+    return None
 
 
 def read_events(log_dir: Path, experiment_id: str) -> list[dict]:
@@ -48,7 +66,16 @@ def collect(db_path: Path, log_dir: Path, last: int) -> list[tuple[str, str]]:
             "WHERE COALESCE(error, '') LIKE ? ORDER BY created_at DESC, id DESC LIMIT ?",
             (f"%{NO_PUBLISHABLE}%", last),
         ).fetchall()
-    return [(row["id"], classify(row["error"] or "", read_events(log_dir, row["id"]))) for row in rows]
+    results: list[tuple[str, str]] = []
+    for row in rows:
+        error = row["error"] or ""
+        # #909 (part 2): prefer the cause recorded in the error text when the
+        # run ended; re-classify only the historical runs without a token.
+        cause = cause_from_error_token(error)
+        if cause is None:
+            cause = classify(error, read_events(log_dir, row["id"]))
+        results.append((row["id"], cause))
+    return results
 
 
 def main(argv: list[str] | None = None) -> int:

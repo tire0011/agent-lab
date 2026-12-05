@@ -15,8 +15,15 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-from modules.central_logging import DEFAULT_LOG_DIR, ExperimentLogger
+from modules.central_logging import DEFAULT_LOG_DIR, ExperimentLogger, read_log_entries
 from modules.codex_worker import CodexWorker
+from modules.no_changes_cause import (
+    CAUSES,
+    NO_CHANGES_CAUSE_TOKEN,
+    NO_PUBLISHABLE,
+    OTHER,
+    classify,
+)
 from modules.coding_provider import (
     build_random_worker,
     build_worker,
@@ -841,15 +848,104 @@ class RecordsMixin:
         return moved
 
 
+    @staticmethod
+    def _recorded_no_changes_cause(events: list[dict]) -> str | None:
+        """The cause of an already-recorded ``no_changes_cause`` event, if any.
+
+        A retry of ``_force_status`` with the original untagged error must not
+        emit a second event (#909 part 2): when a previous attempt already
+        wrote one - e.g. the database update failed after the log write - its
+        cause is reused and no new event is written.
+        """
+        for event in events:
+            if event.get("event") == "no_changes_cause" and event.get("cause") in CAUSES:
+                return str(event["cause"])
+        return None
+
+    def _write_no_changes_cause_event(self, experiment_id: str, cause: str) -> None:
+        """Write exactly one ``no_changes_cause`` log event; never raises.
+
+        ``ExperimentLogger`` swallows write errors internally, so a blanket
+        ``except`` around the call cannot tell whether the event actually
+        landed (#909 part 2 review). The write is therefore verified by
+        reading the log back; a failed or partial write is retried once. A
+        partial trailing line (no newline, unparseable) is terminated first
+        so the retry cannot be concatenated onto it. Persistent failure is
+        only logged - the annotation must never fail the run.
+        """
+        log_path = self.experiment_log_path(experiment_id)
+        for _attempt in (1, 2):
+            self._terminate_partial_log_line(log_path)
+            try:
+                # Built directly, not via get_experiment_logger: this runs while
+                # _force_status holds self._lock, and the mailbox-task lookup
+                # there would re-acquire it.
+                ExperimentLogger(experiment_id, log_dir=self.experiment_log_dir).info(
+                    "experiment", "no_changes_cause",
+                    f"No publishable changes run classified as {cause}",
+                    cause=cause,
+                )
+            except Exception:  # noqa: BLE001 - the read-back below is authoritative
+                pass
+            try:
+                events = read_log_entries(log_path)
+            except Exception:  # noqa: BLE001 - read-back is best-effort
+                events = []
+            if self._recorded_no_changes_cause(events) is not None:
+                return
+        logger.warning(
+            "experiment %s: no_changes_cause event could not be verified after write",
+            experiment_id,
+        )
+
+    @staticmethod
+    def _terminate_partial_log_line(log_path: Path) -> None:
+        """Append a newline if the log file ends mid-line (partial write).
+
+        Best-effort: a crash or disk-full can leave the last JSONL line without
+        its trailing newline; without this repair the next append would be
+        concatenated onto it and stay unparseable forever.
+        """
+        try:
+            with open(log_path, "r+b") as fh:
+                fh.seek(0, os.SEEK_END)
+                if fh.tell() == 0:
+                    return
+                fh.seek(fh.tell() - 1)
+                if fh.read(1) != b"\n":
+                    fh.seek(0, os.SEEK_END)
+                    fh.write(b"\n")
+        except OSError:
+            pass
+
+    def _annotate_no_changes_cause(self, experiment_id: str, error: str) -> str:
+        """#909 (part 2): tag a terminal 'no publishable changes' error with its cause.
+
+        Classifies the run's error plus JSONL log events, appends
+        `` no_changes_cause=<cause>`` to the error text, and writes one
+        ``no_changes_cause`` log event with the cause. A classification failure
+        records ``other``; this never fails the run. Idempotent: when a
+        ``no_changes_cause`` event already exists (a retried ``_force_status``
+        after a database failure), its cause is reused and no second event is
+        written.
+        """
+        try:
+            events = read_log_entries(self.experiment_log_path(experiment_id))
+        except Exception:  # noqa: BLE001 - classification must never fail the run
+            events = []
+        recorded = self._recorded_no_changes_cause(events)
+        if recorded is not None:
+            cause = recorded
+        else:
+            try:
+                cause = classify(error, events)
+            except Exception:  # noqa: BLE001 - classification must never fail the run
+                cause = OTHER
+            self._write_no_changes_cause_event(experiment_id, cause)
+        return f"{error} {NO_CHANGES_CAUSE_TOKEN}{cause}"
+
     def _force_status(self, experiment_id: str, status: str, **fields: Any) -> None:
         """Set status unconditionally (used for terminal/failure bookkeeping)."""
-        set_clauses = ["status = ?"]
-        values: list[Any] = [status]
-        for key, value in fields.items():
-            set_clauses.append(f"{key} = ?")
-            values.append(value)
-        values.append(experiment_id)
-
         with self._lock, self._conn:
             current = self._conn.execute(
                 "SELECT status, error FROM experiments WHERE id = ?", (experiment_id,)
@@ -860,6 +956,25 @@ class RecordsMixin:
             # stopped; the stall verdict stands (#400).
             if current is not None and _is_stalled(current[0], current[1]):
                 return
+            # #909 (part 2): every new 'no publishable changes' run records its
+            # classified cause in the error text and as one log event. Already
+            # tagged errors (e.g. a later combined update) are left untouched,
+            # and a retried call reuses an already recorded cause event instead
+            # of writing a second one, so failures between the log write and
+            # this update cannot produce duplicate events.
+            error = fields.get("error")
+            if (
+                isinstance(error, str)
+                and NO_PUBLISHABLE in error
+                and NO_CHANGES_CAUSE_TOKEN not in error
+            ):
+                fields["error"] = self._annotate_no_changes_cause(experiment_id, error)
+            set_clauses = ["status = ?"]
+            values: list[Any] = [status]
+            for key, value in fields.items():
+                set_clauses.append(f"{key} = ?")
+                values.append(value)
+            values.append(experiment_id)
             self._conn.execute(
                 f"UPDATE experiments SET {', '.join(set_clauses)} WHERE id = ?",
                 values,
