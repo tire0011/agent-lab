@@ -387,6 +387,9 @@ class NexusInitiativeService:
         self._exhausted_trust: dict[int, bool] = {}
         self._planner_called = False
         self._current_tick_id: str | None = None
+        # #928: issues whose restart-interrupted experiment the tick resumed
+        # before planning; no new experiment (paid start) for them this tick.
+        self.resumed_issue_numbers: set[int] = set()
         if daily_budget is None:
             raw = os.environ.get("NEXUS_INITIATIVE_DAILY_BUDGET", str(_DEFAULT_DAILY_BUDGET))
             try:
@@ -776,6 +779,15 @@ class NexusInitiativeService:
                 self._open_proposal_titles.append(str(issue.get("title") or ""))
                 continue
             if number is None:
+                continue
+            if int(number) in self.resumed_issue_numbers:
+                # #928: the tick resumed this issue's interrupted run before
+                # planning; no new paid start for the same issue while that
+                # resume is in progress.
+                logger.info(
+                    "initiative: issue #%s skipped: its interrupted run was resumed this tick",
+                    number,
+                )
                 continue
             if int(number) in empty_diff:
                 # #917: two empty-diff ends stop auto-retries of the issue and
