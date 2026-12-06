@@ -4,9 +4,11 @@
   transaction" when ``expected_status`` is given while the shared connection
   already holds an uncommitted implicit transaction; the guarded write still
   has to be atomic.
-- A guarded write that is skipped must say why: which guard (wrong status,
-  cancelled or stalled) and what the current status is. ``_fail_resume``
-  surfaces that reason in its warning.
+- A guarded write that is skipped must say why: which guard (cancelled,
+  stalled, budget-stopped or wrong status - classified before the
+  expected-status comparison) and what the current status is, never the raw
+  stored error. ``_fail_resume`` surfaces that reason in its warning.
+- A crash halfway through rolls back and a second run is safe.
 - End to end: a resumed worktree whose implementation is staged but NOT
   committed is committed and merged by the adoption pipeline.
 """
@@ -20,12 +22,13 @@ import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from modules.experiment_service import (
     STATUS_CANCELLED,
     STATUS_FAILED,
     STATUS_INTERRUPTED,
+    STATUS_NEEDS_REVIEW,
     STATUS_QUEUED,
     STATUS_SUCCEEDED,
     STATUS_VERIFYING,
@@ -147,70 +150,137 @@ class ForceStatusTransactionGuardTests(_ServiceFixture):
         self.assertEqual(self._row(exp.id)["status"], STATUS_VERIFYING)
 
 
+_SECRET = "ghp_" + "S3cr3tT0k3nValue1234567890abcdef"
+_BUDGET_ERROR = (
+    "experiment token budget exceeded: stop_reason=total, budget=10, consumed=20 "
+    f"Authorization: Bearer {_SECRET}"
+)
+_STALL_ERROR = f"stalled: no progress for 600s in phase verifying; stderr token={_SECRET}"
+
+
 class ForceStatusSkipReasonTests(_ServiceFixture):
-    """#935: a skipped guarded write names the guard and the current status."""
+    """#935: a skipped guarded write names the guard category and the current
+    status, classified BEFORE the expected-status comparison, and never the
+    raw stored error."""
+
+    def _skip(self, experiment_id: str, status: str = STATUS_FAILED, **kwargs) -> tuple[bool, list[str], list[str]]:
+        skip_reasons: list[str] = []
+        with self.assertLogs("modules.experiment_service", level="WARNING") as logs:
+            updated = self.service._force_status(
+                experiment_id, status, skip_reasons=skip_reasons, **kwargs,
+            )
+        return updated, skip_reasons, logs.output
+
+    def _assert_no_secret(self, *texts) -> None:
+        for text in texts:
+            self.assertNotIn(_SECRET, str(text))
+            self.assertNotIn("Bearer", str(text))
+            self.assertNotIn("token=", str(text))
 
     def test_wrong_status_guard_reports_expected_and_current(self) -> None:
         exp = self.service.create_experiment("guard me")
-        skip_reasons: list[str] = []
-        with self.assertLogs("modules.experiment_service", level="WARNING") as logs:
-            updated = self.service._force_status(
-                exp.id, STATUS_FAILED, expected_status=STATUS_VERIFYING,
-                skip_reasons=skip_reasons,
-            )
+        updated, reasons, logs = self._skip(exp.id, expected_status=STATUS_VERIFYING)
         self.assertFalse(updated)
-        self.assertEqual(len(skip_reasons), 1)
-        self.assertIn("status guard", skip_reasons[0])
-        self.assertIn(f"expected {STATUS_VERIFYING!r}", skip_reasons[0])
-        self.assertIn(f"current status {STATUS_QUEUED!r}", skip_reasons[0])
-        self.assertTrue(any("status guard" in line for line in logs.output))
+        self.assertEqual(
+            reasons,
+            [f"status guard: current status {STATUS_QUEUED!r}, expected {STATUS_VERIFYING!r}"],
+        )
+        self.assertTrue(any(reasons[0] in line for line in logs))
         self.assertEqual(self._row(exp.id)["status"], STATUS_QUEUED)
 
-    def test_missing_row_reports_none_as_current_status(self) -> None:
-        skip_reasons: list[str] = []
-        with self.assertLogs("modules.experiment_service", level="WARNING"):
-            updated = self.service._force_status(
-                "f" * 32, STATUS_FAILED, expected_status=STATUS_VERIFYING,
-                skip_reasons=skip_reasons,
-            )
+    def test_wrong_status_guard_never_includes_stored_error(self) -> None:
+        exp = self.service.create_experiment("guard me")
+        self._set_status(exp.id, STATUS_FAILED, f"git push failed: https://x:{_SECRET}@github.com")
+        updated, reasons, logs = self._skip(exp.id, expected_status=STATUS_VERIFYING)
         self.assertFalse(updated)
-        self.assertEqual(len(skip_reasons), 1)
-        self.assertIn("current status None", skip_reasons[0])
+        self.assertEqual(
+            reasons,
+            [f"status guard: current status {STATUS_FAILED!r}, expected {STATUS_VERIFYING!r}"],
+        )
+        self._assert_no_secret(*reasons, *logs)
 
-    def test_cancelled_guard_reports_cancelled(self) -> None:
+    def test_missing_row_reports_none_as_current_status(self) -> None:
+        updated, reasons, _logs = self._skip("f" * 32, expected_status=STATUS_VERIFYING)
+        self.assertFalse(updated)
+        self.assertEqual(
+            reasons, [f"missing row guard: current status None, expected {STATUS_VERIFYING!r}"],
+        )
+
+    def test_cancelled_guard_without_expected_status(self) -> None:
         exp = self.service.create_experiment("guard me")
         self._set_status(exp.id, STATUS_CANCELLED, "cancelled by operator")
-        skip_reasons: list[str] = []
-        with self.assertLogs("modules.experiment_service", level="WARNING") as logs:
-            updated = self.service._force_status(
-                exp.id, STATUS_FAILED, error="boom", skip_reasons=skip_reasons,
-            )
+        updated, reasons, logs = self._skip(exp.id, error="boom")
         self.assertFalse(updated)
-        self.assertEqual(len(skip_reasons), 1)
-        self.assertIn("cancelled guard", skip_reasons[0])
-        self.assertIn(STATUS_CANCELLED, skip_reasons[0])
-        self.assertTrue(any("cancelled guard" in line for line in logs.output))
+        self.assertEqual(reasons, [f"cancelled guard: current status {STATUS_CANCELLED!r}"])
+        self.assertTrue(any("cancelled guard" in line for line in logs))
         row = self._row(exp.id)
         self.assertEqual(row["status"], STATUS_CANCELLED)
         self.assertEqual(row["error"], "cancelled by operator")
 
-    def test_stalled_guard_reports_failed_status_and_error(self) -> None:
+    def test_cancelled_guard_wins_over_expected_status_mismatch(self) -> None:
         exp = self.service.create_experiment("guard me")
-        self._set_status(exp.id, STATUS_FAILED, "stalled: no progress for 600s in phase verifying")
-        skip_reasons: list[str] = []
-        with self.assertLogs("modules.experiment_service", level="WARNING") as logs:
-            updated = self.service._force_status(
-                exp.id, STATUS_FAILED, error="other", skip_reasons=skip_reasons,
-            )
+        self._set_status(exp.id, STATUS_CANCELLED, f"cancelled; {_SECRET}")
+        updated, reasons, logs = self._skip(exp.id, expected_status=STATUS_VERIFYING)
         self.assertFalse(updated)
-        self.assertEqual(len(skip_reasons), 1)
-        self.assertIn("stalled guard", skip_reasons[0])
-        self.assertIn(f"{STATUS_FAILED!r}", skip_reasons[0])
-        self.assertIn("stalled:", skip_reasons[0])
-        self.assertTrue(any("stalled guard" in line for line in logs.output))
+        self.assertEqual(
+            reasons,
+            [f"cancelled guard: current status {STATUS_CANCELLED!r}, expected {STATUS_VERIFYING!r}"],
+        )
+        self._assert_no_secret(*reasons, *logs)
+
+    def test_stalled_guard_without_expected_status_hides_error(self) -> None:
+        exp = self.service.create_experiment("guard me")
+        self._set_status(exp.id, STATUS_FAILED, _STALL_ERROR)
+        updated, reasons, logs = self._skip(exp.id, error="other")
+        self.assertFalse(updated)
+        self.assertEqual(reasons, [f"stalled guard: current status {STATUS_FAILED!r}"])
+        self._assert_no_secret(*reasons, *logs)
         row = self._row(exp.id)
         self.assertEqual(row["status"], STATUS_FAILED)
-        self.assertEqual(row["error"], "stalled: no progress for 600s in phase verifying")
+        self.assertEqual(row["error"], _STALL_ERROR)
+
+    def test_stalled_guard_wins_over_expected_status_mismatch(self) -> None:
+        exp = self.service.create_experiment("guard me")
+        self._set_status(exp.id, STATUS_FAILED, _STALL_ERROR)
+        updated, reasons, logs = self._skip(exp.id, expected_status=STATUS_VERIFYING)
+        self.assertFalse(updated)
+        self.assertEqual(
+            reasons,
+            [f"stalled guard: current status {STATUS_FAILED!r}, expected {STATUS_VERIFYING!r}"],
+        )
+        self._assert_no_secret(*reasons, *logs)
+
+    def test_budget_stop_guard_wins_over_expected_status_mismatch(self) -> None:
+        exp = self.service.create_experiment("guard me")
+        self._set_status(exp.id, STATUS_NEEDS_REVIEW, _BUDGET_ERROR)
+        updated, reasons, logs = self._skip(exp.id, expected_status=STATUS_VERIFYING)
+        self.assertFalse(updated)
+        self.assertEqual(
+            reasons,
+            [f"budget-stop guard: current status {STATUS_NEEDS_REVIEW!r}, "
+             f"expected {STATUS_VERIFYING!r}"],
+        )
+        self._assert_no_secret(*reasons, *logs)
+        self.assertEqual(self._row(exp.id)["error"], _BUDGET_ERROR)
+
+    def test_budget_stop_without_expected_status_stays_writable(self) -> None:
+        # Write eligibility is preserved: a budget stop only blocks via the
+        # status guard, never on its own (unchanged behaviour).
+        exp = self.service.create_experiment("guard me")
+        self._set_status(exp.id, STATUS_NEEDS_REVIEW, _BUDGET_ERROR)
+        skip_reasons: list[str] = []
+        self.assertTrue(self.service._force_status(
+            exp.id, STATUS_FAILED, error="later", skip_reasons=skip_reasons,
+        ))
+        self.assertEqual(skip_reasons, [])
+        self.assertEqual(self._row(exp.id)["status"], STATUS_FAILED)
+
+    def test_cancel_to_cancelled_stays_writable(self) -> None:
+        exp = self.service.create_experiment("guard me")
+        self._set_status(exp.id, STATUS_CANCELLED, "cancelled by operator")
+        self.assertTrue(self.service._force_status(
+            exp.id, STATUS_CANCELLED, expected_status=STATUS_CANCELLED, error="again",
+        ))
 
     def test_successful_write_reports_no_reason(self) -> None:
         exp = self.service.create_experiment("guard me")
@@ -224,43 +294,65 @@ class ForceStatusSkipReasonTests(_ServiceFixture):
 
 
 class FailResumeWarningTests(_ServiceFixture):
-    """#935: the _fail_resume skip warning names the guard and current status."""
+    """#935: the _fail_resume skip warning names the classified guard and the
+    current status, never the stored error."""
 
-    def test_warning_includes_current_status_when_cancelled(self) -> None:
-        exp = self.service.create_experiment("guard me")
-        self._set_status(exp.id, STATUS_CANCELLED, "cancelled by operator")
+    def _fail_and_capture(self, experiment_id: str) -> list[str]:
         with self.assertLogs("modules.experiment_service", level="WARNING") as logs:
-            _fail_resume(self.service, exp.id, NOW.isoformat(), "resume blew up")
-        row = self._row(exp.id)
-        self.assertEqual(row["status"], STATUS_CANCELLED)
-        # expected_status is checked first, so the reported guard is the status
-        # guard - but it must name the current status, which is 'cancelled'.
-        self.assertTrue(
-            any(
-                "not recorded" in line and "status guard" in line
-                and f"current status {STATUS_CANCELLED!r}" in line and exp.id in line
-                for line in logs.output
-            ),
-            msg=f"expected the guard reason in the skip warning, got: {logs.output}",
+            _fail_resume(self.service, experiment_id, NOW.isoformat(), "resume blew up")
+        lines = [line for line in logs.output if "not recorded" in line]
+        self.assertEqual(len(lines), 1, logs.output)
+        self._assert_clean(logs.output)
+        return lines
+
+    def _assert_clean(self, output: list[str]) -> None:
+        for line in output:
+            self.assertNotIn(_SECRET, line)
+            self.assertNotIn("resume blew up", line)
+
+    def test_warning_names_cancelled_guard(self) -> None:
+        exp = self.service.create_experiment("guard me")
+        self._set_status(exp.id, STATUS_CANCELLED, f"cancelled {_SECRET}")
+        (line,) = self._fail_and_capture(exp.id)
+        self.assertIn(exp.id, line)
+        self.assertIn(
+            f"cancelled guard: current status {STATUS_CANCELLED!r}, expected {STATUS_VERIFYING!r}",
+            line,
         )
+        self.assertEqual(self._row(exp.id)["status"], STATUS_CANCELLED)
 
-    def test_warning_includes_wrong_status_reason_with_current_status(self) -> None:
+    def test_warning_names_stalled_guard(self) -> None:
         exp = self.service.create_experiment("guard me")
-        self._set_status(exp.id, STATUS_FAILED, "stalled: worker did not progress")
-        with self.assertLogs("modules.experiment_service", level="WARNING") as logs:
-            _fail_resume(self.service, exp.id, NOW.isoformat(), "resume blew up")
+        self._set_status(exp.id, STATUS_FAILED, _STALL_ERROR)
+        (line,) = self._fail_and_capture(exp.id)
+        self.assertIn(
+            f"stalled guard: current status {STATUS_FAILED!r}, expected {STATUS_VERIFYING!r}",
+            line,
+        )
         row = self._row(exp.id)
-        # The stall verdict stands; the failure write was skipped.
         self.assertEqual(row["status"], STATUS_FAILED)
-        self.assertEqual(row["error"], "stalled: worker did not progress")
-        self.assertTrue(
-            any(
-                "not recorded" in line and "status guard" in line
-                and f"current status {STATUS_FAILED!r}" in line and "stalled:" in line
-                for line in logs.output
-            ),
-            msg=f"expected the guard reason in the skip warning, got: {logs.output}",
+        self.assertEqual(row["error"], _STALL_ERROR)
+
+    def test_warning_names_budget_stop_guard(self) -> None:
+        exp = self.service.create_experiment("guard me")
+        self._set_status(exp.id, STATUS_NEEDS_REVIEW, _BUDGET_ERROR)
+        (line,) = self._fail_and_capture(exp.id)
+        self.assertIn(
+            f"budget-stop guard: current status {STATUS_NEEDS_REVIEW!r}, "
+            f"expected {STATUS_VERIFYING!r}",
+            line,
         )
+        self.assertEqual(self._row(exp.id)["status"], STATUS_NEEDS_REVIEW)
+
+    def test_warning_names_wrong_status_guard(self) -> None:
+        exp = self.service.create_experiment("guard me")
+        self._set_status(exp.id, STATUS_SUCCEEDED, None)
+        (line,) = self._fail_and_capture(exp.id)
+        self.assertIn(
+            f"status guard: current status {STATUS_SUCCEEDED!r}, expected {STATUS_VERIFYING!r}",
+            line,
+        )
+        self.assertEqual(self._row(exp.id)["status"], STATUS_SUCCEEDED)
 
     def test_recorded_failure_still_works_without_reason(self) -> None:
         exp = self.service.create_experiment("guard me")
@@ -269,6 +361,100 @@ class FailResumeWarningTests(_ServiceFixture):
         row = self._row(exp.id)
         self.assertEqual(row["status"], STATUS_FAILED)
         self.assertEqual(row["error"], "resume blew up")
+
+    def test_running_twice_records_once_then_reports_status_guard(self) -> None:
+        exp = self.service.create_experiment("guard me")
+        self._set_status(exp.id, STATUS_VERIFYING)
+        _fail_resume(self.service, exp.id, NOW.isoformat(), "resume blew up")
+        with self.assertLogs("modules.experiment_service", level="WARNING") as logs:
+            _fail_resume(self.service, exp.id, NOW.isoformat(), "second attempt")
+        self.assertTrue(any(
+            f"status guard: current status {STATUS_FAILED!r}, expected {STATUS_VERIFYING!r}"
+            in line for line in logs.output
+        ), logs.output)
+        row = self._row(exp.id)
+        self.assertEqual(row["error"], "resume blew up")
+        forced = self.service._conn.execute(
+            "SELECT COUNT(*) FROM activity_log WHERE entity_id=? AND event='status_forced'",
+            (exp.id,),
+        ).fetchone()[0]
+        self.assertEqual(forced, 1)
+
+
+class ForceStatusCrashTests(_ServiceFixture):
+    """#935: a guarded write that crashes halfway rolls back completely and
+    leaves the shared connection usable for the next (BEGIN IMMEDIATE) call."""
+
+    def test_crash_after_update_rolls_back_and_connection_recovers(self) -> None:
+        exp = self.service.create_experiment("guard me")
+        self._set_status(exp.id, STATUS_VERIFYING)
+        with patch(
+            "modules.experiment_service.service_parts.records.insert_activity",
+            side_effect=sqlite3.OperationalError("disk I/O error"),
+        ):
+            with self.assertRaises(sqlite3.OperationalError):
+                self.service._force_status(
+                    exp.id, STATUS_FAILED, expected_status=STATUS_VERIFYING, error="x",
+                )
+        self.assertFalse(self.service._conn.in_transaction)
+        self.assertEqual(self._row(exp.id)["status"], STATUS_VERIFYING)
+        # Retry (the "runs twice" case) succeeds exactly once.
+        self.assertTrue(self.service._force_status(
+            exp.id, STATUS_FAILED, expected_status=STATUS_VERIFYING, error="x",
+        ))
+        self.assertEqual(self._row(exp.id)["status"], STATUS_FAILED)
+
+    def test_crash_inside_open_transaction_rolls_back_caller_write_too(self) -> None:
+        exp = self.service.create_experiment("guard me")
+        self._set_status(exp.id, STATUS_VERIFYING)
+        self.service._conn.execute(
+            "UPDATE experiments SET goal=? WHERE id=?", ("uncommitted", exp.id)
+        )
+        self.assertTrue(self.service._conn.in_transaction)
+        with patch(
+            "modules.experiment_service.service_parts.records.insert_activity",
+            side_effect=RuntimeError("interrupted"),
+        ):
+            with self.assertRaises(RuntimeError):
+                self.service._force_status(
+                    exp.id, STATUS_FAILED, expected_status=STATUS_VERIFYING, error="x",
+                )
+        self.assertFalse(self.service._conn.in_transaction)
+        goal = self.service._conn.execute(
+            "SELECT goal FROM experiments WHERE id=?", (exp.id,)
+        ).fetchone()[0]
+        self.assertEqual(goal, "guard me")
+        self.assertEqual(self._row(exp.id)["status"], STATUS_VERIFYING)
+
+    def test_fail_resume_propagates_crash_and_leaves_row_verifying(self) -> None:
+        exp = self.service.create_experiment("guard me")
+        self._set_status(exp.id, STATUS_VERIFYING)
+        with patch(
+            "modules.experiment_service.service_parts.records.insert_activity",
+            side_effect=sqlite3.OperationalError("database is locked"),
+        ):
+            with self.assertRaises(sqlite3.OperationalError):
+                _fail_resume(self.service, exp.id, NOW.isoformat(), "resume blew up")
+        self.assertEqual(self._row(exp.id)["status"], STATUS_VERIFYING)
+        _fail_resume(self.service, exp.id, NOW.isoformat(), "resume blew up")
+        self.assertEqual(self._row(exp.id)["status"], STATUS_FAILED)
+
+    def test_concurrent_writer_lock_is_reported_not_swallowed(self) -> None:
+        exp = self.service.create_experiment("guard me")
+        self._set_status(exp.id, STATUS_VERIFYING)
+        other = sqlite3.connect(self.db_path, timeout=0.1)
+        self.addCleanup(other.close)
+        other.execute("BEGIN IMMEDIATE")
+        self.service._conn.execute("PRAGMA busy_timeout = 100")
+        with self.assertRaises(sqlite3.OperationalError):
+            self.service._force_status(
+                exp.id, STATUS_FAILED, expected_status=STATUS_VERIFYING, error="x",
+            )
+        other.rollback()
+        self.assertFalse(self.service._conn.in_transaction)
+        self.assertTrue(self.service._force_status(
+            exp.id, STATUS_FAILED, expected_status=STATUS_VERIFYING, error="x",
+        ))
 
 
 class ResumedWorktreeAdoptionTests(unittest.TestCase):

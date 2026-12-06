@@ -1019,6 +1019,44 @@ class RecordsMixin:
             "experiment %s: status force to %s skipped: %s", experiment_id, status, reason,
         )
 
+    @staticmethod
+    def _skip_reason(
+        current: Any, status: str, expected_status: str | None,
+    ) -> str | None:
+        """Classify why a guarded ``_force_status`` write must be skipped (#935).
+
+        Returns ``None`` when the write is eligible. The current row is
+        classified (cancelled, stalled, budget-stopped) BEFORE the
+        expected-status comparison, so a caller expecting e.g. ``verifying``
+        learns that an operator cancelled the run instead of only "wrong
+        status". Write eligibility is unchanged: an expected-status mismatch,
+        a cancelled row (unless the target is ``cancelled``) and a stalled
+        row block the write; a budget stop only blocks via the status guard.
+
+        The reason names the guard category and the current status only. The
+        stored error text is never included: it may carry subprocess output or
+        exception text with credentials (#935 review).
+        """
+        current_status = current[0] if current is not None else None
+        current_error = current[1] if current is not None else None
+        status_mismatch = expected_status is not None and current_status != expected_status
+        expected = f", expected {expected_status!r}" if expected_status is not None else ""
+        if current is None:
+            if not status_mismatch:
+                return None
+            return f"missing row guard: current status None{expected}"
+        if current_status == STATUS_CANCELLED and (status != STATUS_CANCELLED or status_mismatch):
+            return f"cancelled guard: current status {current_status!r}{expected}"
+        if _is_stalled(current_status, current_error):
+            # The pipeline thread of a stalled experiment may still wake up once
+            # its worker is stopped; the stall verdict stands (#400).
+            return f"stalled guard: current status {current_status!r}{expected}"
+        if not status_mismatch:
+            return None
+        if _is_budget_stop(current_status, current_error):
+            return f"budget-stop guard: current status {current_status!r}{expected}"
+        return f"status guard: current status {current_status!r}{expected}"
+
     def _force_status(
         self, experiment_id: str, status: str, *, expected_status: str | None = None,
         skip_reasons: list[str] | None = None, **fields: Any,
@@ -1039,29 +1077,9 @@ class RecordsMixin:
             current = self._conn.execute(
                 "SELECT status, error FROM experiments WHERE id = ?", (experiment_id,)
             ).fetchone()
-            if expected_status is not None and (current is None or current[0] != expected_status):
-                current_status = current[0] if current is not None else None
-                current_error = str(current[1])[:200] if current is not None and current[1] else None
-                self._report_skip(
-                    skip_reasons, experiment_id, status,
-                    f"status guard: expected {expected_status!r}, current status {current_status!r}"
-                    + (f", current error {current_error!r}" if current_error else ""),
-                )
-                return False
-            if current is not None and current[0] == STATUS_CANCELLED and status != STATUS_CANCELLED:
-                self._report_skip(
-                    skip_reasons, experiment_id, status,
-                    f"cancelled guard: current status is {STATUS_CANCELLED!r}",
-                )
-                return False
-            # The pipeline thread of a stalled experiment may still wake up once its worker is
-            # stopped; the stall verdict stands (#400).
-            if current is not None and _is_stalled(current[0], current[1]):
-                self._report_skip(
-                    skip_reasons, experiment_id, status,
-                    f"stalled guard: current status is {current[0]!r} "
-                    f"with error {str(current[1])[:200]!r}",
-                )
+            skip_reason = self._skip_reason(current, status, expected_status)
+            if skip_reason is not None:
+                self._report_skip(skip_reasons, experiment_id, status, skip_reason)
                 return False
             # #909 (part 2): every new 'no publishable changes' run records its
             # classified cause in the error text and as one log event. Already
