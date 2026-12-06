@@ -373,13 +373,18 @@ class BuildOwnLlamaCppTests(unittest.TestCase):
             upstream.mkdir()
 
             def git(*args):
-                return subprocess.check_output(["git", "-C", str(upstream), *args],
-                                               text=True).strip()
+                return subprocess.check_output(
+                    ["git", "-C", str(upstream), "-c", "user.name=Fixture",
+                     "-c", "user.email=fixture@example.invalid", *args],
+                    text=True,
+                ).strip()
 
-            git("init", "-q")
-            git("fetch", "-q", "--depth=2", str(ROOT), "HEAD")
-            head = git("rev-parse", "FETCH_HEAD")
-            previous = git("rev-parse", "FETCH_HEAD^")
+            git("init", "-q", "--initial-branch=main")
+            # CI can check out this repository with only one commit.
+            git("commit", "-q", "--allow-empty", "-m", "Tagged release")
+            previous = git("rev-parse", "HEAD")
+            git("commit", "-q", "--allow-empty", "-m", "Branch tip")
+            head = git("rev-parse", "HEAD")
             git("update-ref", "refs/heads/branch-only", head)
             git("update-ref", "refs/heads/b123", head)
             git("update-ref", "refs/tags/b123", previous)
