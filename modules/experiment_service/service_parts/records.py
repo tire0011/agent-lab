@@ -1008,18 +1008,26 @@ class RecordsMixin:
                 exc_info=True,
             )
 
-    def _force_status(self, experiment_id: str, status: str, **fields: Any) -> None:
-        """Set status unconditionally (used for terminal/failure bookkeeping)."""
+    def _force_status(
+        self, experiment_id: str, status: str, *, expected_status: str | None = None,
+        **fields: Any,
+    ) -> bool:
+        """Set status for bookkeeping and report whether the row was updated."""
         with self._lock, self._conn:
+            if expected_status is not None:
+                # Hold the SQLite write lock across the eligibility read and update.
+                self._conn.execute("BEGIN IMMEDIATE")
             current = self._conn.execute(
                 "SELECT status, error FROM experiments WHERE id = ?", (experiment_id,)
             ).fetchone()
+            if expected_status is not None and (current is None or current[0] != expected_status):
+                return False
             if current is not None and current[0] == STATUS_CANCELLED and status != STATUS_CANCELLED:
-                return
+                return False
             # The pipeline thread of a stalled experiment may still wake up once its worker is
             # stopped; the stall verdict stands (#400).
             if current is not None and _is_stalled(current[0], current[1]):
-                return
+                return False
             # #909 (part 2): every new 'no publishable changes' run records its
             # classified cause in the error text and as one log event. Already
             # tagged errors (e.g. a later combined update) are not re-annotated,
@@ -1041,10 +1049,11 @@ class RecordsMixin:
                 set_clauses.append(f"{key} = ?")
                 values.append(value)
             values.append(experiment_id)
-            self._conn.execute(
+            cursor = self._conn.execute(
                 f"UPDATE experiments SET {', '.join(set_clauses)} WHERE id = ?",
                 values,
             )
+            updated = cursor.rowcount == 1
             insert_activity(
                 self._conn,
                 timestamp=_utcnow_iso(),
@@ -1087,6 +1096,7 @@ class RecordsMixin:
                 logger.warning(
                     "experiment %s: lesson reconcile failed", experiment_id, exc_info=True
                 )
+        return updated
 
 
     def mark_interrupted_experiments_failed(self) -> list[str]:

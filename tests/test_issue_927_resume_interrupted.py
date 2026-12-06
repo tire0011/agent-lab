@@ -16,6 +16,7 @@ import subprocess
 import tempfile
 import threading
 import unittest
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -110,7 +111,7 @@ class _ResumeFixture(unittest.TestCase):
     def _row(self, experiment_id: str) -> dict:
         row = self.service._conn.execute(
             "SELECT status, error, ended_at, resume_pending, resume_count, base_commit_sha, "
-            "worktree_path "
+            "worktree_path, resume_finished_at, resume_finished_status "
             "FROM experiments WHERE id=?", (experiment_id,),
         ).fetchone()
         return dict(row)
@@ -416,30 +417,33 @@ class ResumeConcurrentStatusTests(_ResumeFixture):
     """#932: a run cancelled/stalled at the same moment keeps that status, and
     the skipped failure record is logged explicitly, not silently dropped."""
 
-    def _crash_verify_after_status_change(self, status: str, error: str | None) -> None:
-        """Fake verifier that moves the row out of 'verifying' via raw SQL
-        (bypassing _force_status guards), then crashes like a real failure."""
-        def verify(experiment_id, worktree_path, elog, **kwargs):
-            with self.service._conn:
-                self.service._conn.execute(
+    def _race_failure_write(self, status: str, error: str):
+        self.service._verify = MagicMock(side_effect=RuntimeError("verifier crashed"))
+        force_status = self.service._force_status
+
+        def change_status_then_write(experiment_id, *args, **kwargs):
+            self.assertEqual(self._row(experiment_id)["status"], STATUS_VERIFYING)
+            with closing(sqlite3.connect(self.db_path)) as writer, writer:
+                writer.execute(
                     "UPDATE experiments SET status=?, error=? WHERE id=?",
                     (status, error, experiment_id),
                 )
-            raise RuntimeError("verifier crashed")
-        self.service._verify = MagicMock(side_effect=verify)
+            return force_status(experiment_id, *args, **kwargs)
+
+        # A separate writer wins immediately before the status helper is called.
+        return patch.object(self.service, "_force_status", change_status_then_write)
 
     def test_concurrent_cancel_keeps_cancelled_and_logs_the_skip(self) -> None:
         experiment_id = self._park()
         (self.worktree / "wip.py").write_text("wip\n", encoding="utf-8")
-        self._crash_verify_after_status_change(STATUS_CANCELLED, "cancelled by operator")
-
-        with self.assertLogs("modules.experiment_service", level="WARNING") as logs:
+        with (
+            self._race_failure_write(STATUS_CANCELLED, "cancelled by operator"),
+            self.assertLogs("modules.experiment_service", level="WARNING") as logs,
+        ):
             result = resume_interrupted(self.service, NOW)
 
         self.assertEqual(result, experiment_id)
         row = self._row(experiment_id)
-        # _force_status intentionally does not overwrite 'cancelled': the row
-        # keeps it and the resume error is not recorded.
         self.assertEqual(row["status"], STATUS_CANCELLED)
         self.assertEqual(row["error"], "cancelled by operator")
         # The claim still counts: the run is never resumed again.
@@ -454,9 +458,10 @@ class ResumeConcurrentStatusTests(_ResumeFixture):
     def test_concurrent_stall_verdict_keeps_failed_and_logs_the_skip(self) -> None:
         experiment_id = self._park()
         (self.worktree / "wip.py").write_text("wip\n", encoding="utf-8")
-        self._crash_verify_after_status_change(STATUS_FAILED, "stalled: worker did not progress")
-
-        with self.assertLogs("modules.experiment_service", level="WARNING") as logs:
+        with (
+            self._race_failure_write(STATUS_FAILED, "stalled: worker did not progress"),
+            self.assertLogs("modules.experiment_service", level="WARNING") as logs,
+        ):
             result = resume_interrupted(self.service, NOW)
 
         self.assertEqual(result, experiment_id)
@@ -498,20 +503,22 @@ class ResumeConcurrentStatusTests(_ResumeFixture):
         experiment_id = self._park()
         (self.worktree / "wip.py").write_text("wip\n", encoding="utf-8")
 
-        def boom(experiment_id, worktree_path, elog, **kwargs):
-            raise RuntimeError("verifier crashed")
-        self.service._verify = MagicMock(side_effect=boom)
-        original = self.service._force_status
+        self.service._verify = MagicMock(side_effect=RuntimeError("verifier crashed"))
 
-        def broken(*args, **kwargs):
-            raise sqlite3.OperationalError("database is locked")
-        self.service._force_status = broken
-        try:
-            with self.assertLogs("modules.experiment_service", level="WARNING") as logs:
-                with self.assertRaises(sqlite3.OperationalError):
-                    resume_interrupted(self.service, NOW)
-        finally:
-            self.service._force_status = original
+        def fail_activity(conn, **kwargs):
+            # The status UPDATE and its verdict trigger run before activity insertion.
+            row = self._row(experiment_id)
+            self.assertEqual(row["status"], STATUS_FAILED)
+            self.assertEqual(row["resume_finished_status"], STATUS_FAILED)
+            raise sqlite3.OperationalError("activity insert failed")
+
+        with (
+            patch("modules.experiment_service.service_parts.records.insert_activity",
+                  side_effect=fail_activity),
+            self.assertLogs("modules.experiment_service", level="WARNING") as logs,
+            self.assertRaisesRegex(sqlite3.OperationalError, "activity insert failed"),
+        ):
+            resume_interrupted(self.service, NOW)
 
         self.assertTrue(
             any("Could not record the resume failure" in line for line in logs.output),
@@ -521,6 +528,8 @@ class ResumeConcurrentStatusTests(_ResumeFixture):
         # claim still prevents a loop.
         row = self._row(experiment_id)
         self.assertEqual(row["status"], STATUS_VERIFYING)
+        self.assertIsNone(row["error"])
+        self.assertIsNone(row["resume_finished_at"])
         self.assertEqual(row["resume_pending"], 0)
         self.assertEqual(row["resume_count"], 1)
         self.assertIsNone(resume_interrupted(self.service, NOW))

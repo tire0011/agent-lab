@@ -145,6 +145,7 @@ def _stage_worktree(worktree_path: str, base_commit_sha: str | None, elog: Any) 
     HEAD) cover the whole implementation. Afterwards every uncommitted change
     - including untracked files - is staged with one ``git add -A`` (#927
     review finding: a snapshot that drops them would verify an empty diff).
+    Adoption can then validate the staged diff and commit the verified content.
 
     Every failing step - including ``git rev-parse``, ``git reset``, ``git
     status`` and a partial/failed ``git add -A`` - raises
@@ -169,22 +170,15 @@ def _stage_worktree(worktree_path: str, base_commit_sha: str | None, elog: Any) 
 
 
 def _fail_resume(service: Any, experiment_id: str, now_iso: str, error: str) -> None:
-    """Persist the terminal failure of a claimed resume (claim stays in place).
-
-    #932: when the row is no longer in ``verifying`` - cancelled or stalled at
-    the same moment - ``_force_status`` intentionally does not overwrite that
-    status, so the resume error is not recorded. The skip is logged explicitly
-    here instead of happening silently.
-    """
-    status = service.get_experiment(experiment_id).status
-    if status != STATUS_VERIFYING:
+    """Record the failure only while the claim still owns the verifying status."""
+    if not service._force_status(
+        experiment_id, STATUS_FAILED, expected_status=STATUS_VERIFYING, ended_at=now_iso, error=error,
+    ):
         logger.warning(
-            "Resume failure of experiment %s not recorded: status is %r, not %r "
-            "(_force_status intentionally keeps a cancelled/stalled row)",
-            experiment_id, status, STATUS_VERIFYING,
+            "Resume failure of experiment %s not recorded: row is no longer eligible "
+            "for the verifying-to-failed transition",
+            experiment_id,
         )
-        return
-    service._force_status(experiment_id, STATUS_FAILED, ended_at=now_iso, error=error)
 
 
 def resume_interrupted(
