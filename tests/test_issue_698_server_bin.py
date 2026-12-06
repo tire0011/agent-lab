@@ -102,6 +102,9 @@ exec /usr/bin/stat "$@"
             '    case "$FAKE_FAILURE" in\n'
             '      health) exit 22 ;;\n'
             '      stall) while [[ "$1" != --max-time ]]; do shift; done; sleep "$2"; exit 28 ;;\n'
+            f'      health_term) if [[ ! -f {self.dir}/term-marker ]]; then\n'
+            f'        touch {self.dir}/term-marker; kill -TERM "$PPID"\n'
+            '      fi; exit 28 ;;\n'
             '    esac\n'
             '  fi ;;\n'
             'esac'
@@ -169,6 +172,44 @@ exec /usr/bin/stat "$@"
                 self.assertEqual(self.conf.read_bytes(), before)
                 self.assertEqual(self.running.read_text(), str(self.stock))
                 self.assertFalse(Path(f"{self.conf}.pending").exists())
+
+    def test_sigterm_during_health_wait_rolls_back(self):
+        before = self.conf.read_bytes()
+        result = self._run("switch", "CTX=8192", f"SERVER_BIN={self.own_server}",
+                           FAKE_FAILURE="health_term")
+        self.assertEqual(result.returncode, 4, result.stderr)
+        self.assertIn("verified healthy", result.stderr)
+        self.assertEqual(self.conf.read_bytes(), before)
+        self.assertFalse(Path(f"{self.conf}.pending").exists())
+        self.assertEqual(self.running.read_text(), str(self.stock))
+
+    def test_switching_twice_to_the_same_binary_is_idempotent(self):
+        self.assertEqual(self._run("switch", f"SERVER_BIN={self.own_server}").returncode, 0)
+        self.assertEqual(self._run("switch", f"SERVER_BIN={self.own_server}").returncode, 0)
+        lines = [line for line in self.conf.read_text().splitlines()
+                 if line.startswith("SERVER_BIN=")]
+        self.assertEqual(lines, [f"SERVER_BIN={self.own_server}"])
+
+    def test_rollback_incomplete_when_the_previous_binary_vanished(self):
+        self.assertEqual(self._run("switch", f"SERVER_BIN={self.own_server}").returncode, 0)
+        before = self.conf.read_bytes()
+        # the fake deletes the selected binary during the failed switch, so the
+        # rollback cannot verify recovery: it must report that, keep the journal
+        result = self._run("switch", "CTX=8192", f"SERVER_BIN={self.own_server}",
+                           FAKE_FAILURE="disappear")
+        self.assertEqual(result.returncode, 5, result.stderr)
+        self.assertIn("rollback incomplete", result.stderr)
+        self.assertNotIn("verified healthy", result.stderr)
+        self.assertEqual(self.conf.read_bytes(), before)
+        self.assertTrue(Path(f"{self.conf}.pending").exists())
+        # with the binary back, the next switch finishes the interrupted
+        # rollback first and the requested switch succeeds afterwards
+        self.own_server.write_text("#!/usr/bin/env bash\ntrue\n")
+        self.own_server.chmod(0o755)
+        self.assertEqual(self._run("switch", "CTX=2048").returncode, 4)
+        self.assertFalse(Path(f"{self.conf}.pending").exists())
+        self.assertEqual(self.conf.read_bytes(), before)
+        self.assertEqual(self._run("switch", "CTX=2048").returncode, 0)
 
     def test_newline_in_an_existing_filename_is_refused(self):
         injected = self.build / "llama-server\nMODEL_DIR=injected"
@@ -255,6 +296,10 @@ class ServerBinStartTests(unittest.TestCase):
             self._fake_server(stock)
             envbin = tmp / "env-llama-server"
             self._fake_server(envbin)
+            outside = tmp / "outside"
+            outside.mkdir()
+            self._fake_server(outside / "evil")
+            (build / "link").symlink_to(outside / "evil")
             models = tmp / "m"
             models.mkdir()
             (models / "a.gguf").write_text("x")
@@ -286,6 +331,13 @@ class ServerBinStartTests(unittest.TestCase):
             self.assertEqual(out.stdout, "", bad)
             self.assertIn("invalid SERVER_BIN", out.stderr, bad)
 
+    def test_a_symlink_inside_the_build_dir_is_refused_at_launch(self):
+        out, _, _, _ = self._start(
+            "MODEL_DIR={models}\nMODEL=a.gguf\nSERVER_BIN={build}/link\n")
+        self.assertEqual(out.returncode, 2, out.stderr)
+        self.assertEqual(out.stdout, "")
+        self.assertIn("invalid SERVER_BIN", out.stderr)
+
     def test_without_server_bin_the_env_binary_is_used(self):
         out, _, _, envbin = self._start("MODEL_DIR={models}\nMODEL=a.gguf\n")
         self.assertEqual(out.returncode, 0, out.stderr)
@@ -316,7 +368,8 @@ class ServerBinOperationTests(unittest.TestCase):
         self.assertEqual(self.runner.call_args.args[0], [*LLAMA_MODEL_COMMAND, "switch", "SERVER_BIN="])
 
     def test_bad_server_bin_values_never_reach_the_script(self):
-        for value in ("relative/path", "/tmp/x;rm -rf /", "/tmp/a b", "..", "/tmp/$(id)"):
+        for value in ("relative/path", "/tmp/x;rm -rf /", "/tmp/a b", "..", "/tmp/$(id)",
+                      "/tmp/a\nMODEL=x", "/var/lib/nexus/llama-build/x\nPORT=1"):
             with self.assertRaises(OperationValidationError, msg=value):
                 self.registry.execute("llama_model_switch", {"server_bin": value})
         self.runner.assert_not_called()
@@ -365,6 +418,61 @@ class BuildOwnLlamaCppTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn(f"binary=present path={binary}", result.stdout)
             self.assertFalse(marker.exists())
+
+    def _fake_toolbin(self, root: Path, id_output="12345"):
+        fake_bin = root / "fake-bin"
+        fake_bin.mkdir()
+        for name, script in {
+            "id": f"echo {id_output}",
+            "git": "exit 0",
+            "cmake": "exit 0",
+            "pkg-config": "exit 0",
+        }.items():
+            tool = fake_bin / name
+            tool.write_text("#!/bin/bash\n" + script + "\n")
+            tool.chmod(0o755)
+        return fake_bin
+
+    def test_build_is_refused_as_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            builds = root / "builds"
+            fake_bin = self._fake_toolbin(root, id_output="0")
+            result = self._run("build", LLAMA_CPP_TAG="b123",
+                               NEXUS_LLAMA_BUILD_DIR=str(builds),
+                               NEXUS_LLAMA_BUILD_MIN_FREE_BYTES="0",
+                               PATH=f"{fake_bin}:{os.environ['PATH']}")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("agent user", result.stderr)
+        self.assertFalse(builds.exists())
+
+    def test_a_second_concurrent_build_is_refused_by_the_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            builds = root / "builds"
+            builds.mkdir()
+            fake_bin = self._fake_toolbin(root)
+            with (builds / ".build.lock").open("w") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                result = self._run("build", LLAMA_CPP_TAG="b123",
+                                   NEXUS_LLAMA_BUILD_DIR=str(builds),
+                                   NEXUS_LLAMA_BUILD_MIN_FREE_BYTES="0",
+                                   PATH=f"{fake_bin}:{os.environ['PATH']}")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("another llama.cpp build is in progress", result.stderr)
+        self.assertEqual(list(builds.glob("candidate.*")), [])
+
+    def test_check_refuses_a_redirected_build_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real = root / "real"
+            real.mkdir()
+            link = root / "link"
+            link.symlink_to(real, target_is_directory=True)
+            result = self._run("check", NEXUS_LLAMA_BUILD_DIR=str(link),
+                               NEXUS_LLAMA_BUILD_MIN_FREE_BYTES="0")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("canonical", result.stderr)
 
     def test_exact_tag_and_isolated_publication_survive_build_failures_and_retries(self):
         with tempfile.TemporaryDirectory() as tmp:
