@@ -169,9 +169,22 @@ def _stage_worktree(worktree_path: str, base_commit_sha: str | None, elog: Any) 
 
 
 def _fail_resume(service: Any, experiment_id: str, now_iso: str, error: str) -> None:
-    """Persist the terminal failure of a claimed resume (claim stays in place)."""
-    if service.get_experiment(experiment_id).status == STATUS_VERIFYING:
-        service._force_status(experiment_id, STATUS_FAILED, ended_at=now_iso, error=error)
+    """Persist the terminal failure of a claimed resume (claim stays in place).
+
+    #932: when the row is no longer in ``verifying`` - cancelled or stalled at
+    the same moment - ``_force_status`` intentionally does not overwrite that
+    status, so the resume error is not recorded. The skip is logged explicitly
+    here instead of happening silently.
+    """
+    status = service.get_experiment(experiment_id).status
+    if status != STATUS_VERIFYING:
+        logger.warning(
+            "Resume failure of experiment %s not recorded: status is %r, not %r "
+            "(_force_status intentionally keeps a cancelled/stalled row)",
+            experiment_id, status, STATUS_VERIFYING,
+        )
+        return
+    service._force_status(experiment_id, STATUS_FAILED, ended_at=now_iso, error=error)
 
 
 def resume_interrupted(
@@ -189,7 +202,16 @@ def resume_interrupted(
         phase = "preparation" if isinstance(exc, ResumePreparationError) else "verification"
         error = f"resume_interrupted: {phase} failed: {type(exc).__name__}: {exc}"[:1000]
         logger.warning("Resume of experiment %s failed: %s", experiment_id, error)
-        _fail_resume(service, experiment_id, now_iso, error)
+        try:
+            _fail_resume(service, experiment_id, now_iso, error)
+        except Exception as fail_exc:  # noqa: BLE001 - #932: log, then let the tick see it
+            # The claim still prevents a loop; the row stays in its prior
+            # status and the tick caller logs/alerts on the propagated error.
+            logger.warning(
+                "Could not record the resume failure of experiment %s: %s",
+                experiment_id, fail_exc,
+            )
+            raise
     return experiment_id
 
 

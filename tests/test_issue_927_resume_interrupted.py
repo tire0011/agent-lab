@@ -21,6 +21,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from modules.experiment_service import (
+    STATUS_CANCELLED,
     STATUS_FAILED,
     STATUS_INTERRUPTED,
     STATUS_NEEDS_REVIEW,
@@ -409,6 +410,153 @@ class ResumePreparationFailureTests(_ResumeFixture):
         self._fake_verify(STATUS_SUCCEEDED)
         self.assertEqual(resume_interrupted(self.service, NOW), experiment_id)
         self._assert_terminal_failure(experiment_id, "could not read worktree root")
+
+
+class ResumeConcurrentStatusTests(_ResumeFixture):
+    """#932: a run cancelled/stalled at the same moment keeps that status, and
+    the skipped failure record is logged explicitly, not silently dropped."""
+
+    def _crash_verify_after_status_change(self, status: str, error: str | None) -> None:
+        """Fake verifier that moves the row out of 'verifying' via raw SQL
+        (bypassing _force_status guards), then crashes like a real failure."""
+        def verify(experiment_id, worktree_path, elog, **kwargs):
+            with self.service._conn:
+                self.service._conn.execute(
+                    "UPDATE experiments SET status=?, error=? WHERE id=?",
+                    (status, error, experiment_id),
+                )
+            raise RuntimeError("verifier crashed")
+        self.service._verify = MagicMock(side_effect=verify)
+
+    def test_concurrent_cancel_keeps_cancelled_and_logs_the_skip(self) -> None:
+        experiment_id = self._park()
+        (self.worktree / "wip.py").write_text("wip\n", encoding="utf-8")
+        self._crash_verify_after_status_change(STATUS_CANCELLED, "cancelled by operator")
+
+        with self.assertLogs("modules.experiment_service", level="WARNING") as logs:
+            result = resume_interrupted(self.service, NOW)
+
+        self.assertEqual(result, experiment_id)
+        row = self._row(experiment_id)
+        # _force_status intentionally does not overwrite 'cancelled': the row
+        # keeps it and the resume error is not recorded.
+        self.assertEqual(row["status"], STATUS_CANCELLED)
+        self.assertEqual(row["error"], "cancelled by operator")
+        # The claim still counts: the run is never resumed again.
+        self.assertEqual(row["resume_pending"], 0)
+        self.assertEqual(row["resume_count"], 1)
+        self.assertIsNone(resume_interrupted(self.service, NOW))
+        self.assertTrue(
+            any("not recorded" in line and experiment_id in line for line in logs.output),
+            msg=f"expected an explicit skip log, got: {logs.output}",
+        )
+
+    def test_concurrent_stall_verdict_keeps_failed_and_logs_the_skip(self) -> None:
+        experiment_id = self._park()
+        (self.worktree / "wip.py").write_text("wip\n", encoding="utf-8")
+        self._crash_verify_after_status_change(STATUS_FAILED, "stalled: worker did not progress")
+
+        with self.assertLogs("modules.experiment_service", level="WARNING") as logs:
+            result = resume_interrupted(self.service, NOW)
+
+        self.assertEqual(result, experiment_id)
+        row = self._row(experiment_id)
+        # The stall verdict stands (#400): status and error are untouched.
+        self.assertEqual(row["status"], STATUS_FAILED)
+        self.assertEqual(row["error"], "stalled: worker did not progress")
+        self.assertEqual(row["resume_count"], 1)
+        self.assertIsNone(resume_interrupted(self.service, NOW))
+        self.assertTrue(
+            any("not recorded" in line and experiment_id in line for line in logs.output),
+            msg=f"expected an explicit skip log, got: {logs.output}",
+        )
+
+    def test_fail_resume_records_failure_only_while_verifying(self) -> None:
+        from modules.experiment_service.resume import _fail_resume
+
+        experiment_id = self._park()
+        with self.service._conn:
+            self.service._conn.execute(
+                "UPDATE experiments SET status=? WHERE id=?", (STATUS_VERIFYING, experiment_id)
+            )
+
+        _fail_resume(self.service, experiment_id, NOW.isoformat(), "resume blew up")
+        row = self._row(experiment_id)
+        self.assertEqual(row["status"], STATUS_FAILED)
+        self.assertEqual(row["error"], "resume blew up")
+        self.assertEqual(row["ended_at"], NOW.isoformat())
+
+        # Already terminal: no overwrite, and the skip is logged explicitly.
+        with self.assertLogs("modules.experiment_service", level="WARNING") as logs:
+            _fail_resume(self.service, experiment_id, NOW.isoformat(), "second failure")
+        row = self._row(experiment_id)
+        self.assertEqual(row["status"], STATUS_FAILED)
+        self.assertEqual(row["error"], "resume blew up")
+        self.assertTrue(any("not recorded" in line for line in logs.output))
+
+    def test_fail_resume_db_error_is_logged_and_still_propagates(self) -> None:
+        experiment_id = self._park()
+        (self.worktree / "wip.py").write_text("wip\n", encoding="utf-8")
+
+        def boom(experiment_id, worktree_path, elog, **kwargs):
+            raise RuntimeError("verifier crashed")
+        self.service._verify = MagicMock(side_effect=boom)
+        original = self.service._force_status
+
+        def broken(*args, **kwargs):
+            raise sqlite3.OperationalError("database is locked")
+        self.service._force_status = broken
+        try:
+            with self.assertLogs("modules.experiment_service", level="WARNING") as logs:
+                with self.assertRaises(sqlite3.OperationalError):
+                    resume_interrupted(self.service, NOW)
+        finally:
+            self.service._force_status = original
+
+        self.assertTrue(
+            any("Could not record the resume failure" in line for line in logs.output),
+            msg=f"expected a failure-recording log, got: {logs.output}",
+        )
+        # The error propagated, so the row stays in its prior status; the
+        # claim still prevents a loop.
+        row = self._row(experiment_id)
+        self.assertEqual(row["status"], STATUS_VERIFYING)
+        self.assertEqual(row["resume_pending"], 0)
+        self.assertEqual(row["resume_count"], 1)
+        self.assertIsNone(resume_interrupted(self.service, NOW))
+
+    def test_worker_commits_become_staged_not_committed_for_adoption(self) -> None:
+        # #932: _stage_worktree resets the parked worktree to the base commit,
+        # so the adoption path receives a worktree whose implementation is
+        # staged but NOT committed on the branch.
+        experiment_id = self._park()
+        (self.worktree / "committed.py").write_text("z = 3\n", encoding="utf-8")
+        _git(self.worktree, "add", "-A")
+        _git(self.worktree, *_CID, "-m", "worker commit")
+        self.assertNotEqual(_git(self.worktree, "rev-parse", "HEAD"), self.base_sha)
+        seen: dict = {}
+
+        def verify(experiment_id, worktree_path, elog, **kwargs):
+            wt = Path(worktree_path)
+            seen["head"] = _git(wt, "rev-parse", "HEAD")
+            seen["staged"] = _git(wt, "diff", "--cached", "--name-only")
+            seen["porcelain"] = _git(wt, "status", "--porcelain", "--untracked-files=all")
+            self.service._force_status(
+                experiment_id, STATUS_SUCCEEDED, ended_at=NOW.isoformat(), error=None,
+            )
+            return self.service.get_experiment(experiment_id)
+        self.service._verify = MagicMock(side_effect=verify)
+
+        self.assertEqual(resume_interrupted(self.service, NOW), experiment_id)
+
+        # HEAD is back on the base commit: nothing is committed on the branch.
+        self.assertEqual(seen["head"], self.base_sha)
+        # The whole implementation is in the index, staged but not committed.
+        self.assertIn("committed.py", seen["staged"])
+        for line in seen["porcelain"].splitlines():
+            self.assertIn(line[0], "MA", msg=f"entry not staged: {line!r}")
+            self.assertEqual(line[1], " ", msg=f"entry has unstaged changes: {line!r}")
+        self.assertEqual(self._row(experiment_id)["status"], STATUS_SUCCEEDED)
 
 
 if __name__ == "__main__":
