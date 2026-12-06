@@ -14,6 +14,20 @@ input always gives the same report. Rows are plain dicts with ``started_at``,
 :func:`provider_cooldown` is the #753 policy: a "weekly limit" message, or a
 run under 10 s with empty implementation usage, cools that provider for an
 hour; when every provider in play is cooling, the start is skipped.
+
+#946 (part 2 of #755) adds three more policies, all registered in
+:data:`POLICIES`:
+
+- :func:`issue_loop_guard`: more than 3 no-change ends on the same issue
+  within 1 h skips that issue for 6 h.
+- :func:`same_gate_reason_x3` (#730): the same gate failure reason 3 times in
+  a row skips the next start that would hit that gate.
+- :func:`already_on_main_repeat`: an issue whose last end recorded
+  ``no_changes_cause=already_on_main`` is skipped.
+
+The row markers mirror the stored error formats of ``modules/no_changes_cause``
+and ``modules/timing_check`` as plain string constants: this module stays pure
+and never imports those (side-effecting) modules.
 """
 
 from __future__ import annotations
@@ -40,6 +54,28 @@ QUICK_EMPTY_COOLDOWN = timedelta(hours=1)
 MERGED_STATUSES = frozenset({"merged", "adopted"})
 
 _WEEKLY_LIMIT_RE = re.compile(r"weekly\s+limit", re.IGNORECASE)
+
+# #946: the stored markers, mirrored as constants to keep this module pure.
+# A "no-change end" is a run whose error carries the no-publishable text of
+# modules/no_changes_cause.NO_PUBLISHABLE, optionally tagged with a
+# ``no_changes_cause=<cause>`` token (#909). A gate failure is a ``failed``
+# run whose error starts with the timing-check prefix
+# (modules/timing_check.TIMING_SENSITIVE_PREFIX, #730); its reason is the
+# canonical flagged-test set, so the same failure with the ids in a different
+# order still counts as the same reason.
+NO_CHANGE_MARKER = "no publishable source/test/documentation changes"
+NO_CHANGES_CAUSE_TOKEN = "no_changes_cause="
+ALREADY_ON_MAIN_CAUSE = "already_on_main"
+GATE_FAILURE_PREFIX = "timing_sensitive: "
+
+# issue_loop_guard: more than LOOP_MAX no-change ends on one issue inside
+# LOOP_WINDOW skip that issue for LOOP_SKIP (#946).
+LOOP_WINDOW = timedelta(hours=1)
+LOOP_MAX_NO_CHANGE_ENDS = 3
+LOOP_SKIP = timedelta(hours=6)
+# same_gate_reason_x3: this many consecutive identical gate failure reasons in
+# the ended history skip the next start (#730, #946).
+GATE_STREAK = 3
 
 
 def _parse_time(value: Any) -> datetime | None:
@@ -109,6 +145,37 @@ def row_is_merged(row: Mapping[str, Any]) -> bool:
     return str(row.get("status") or "") in MERGED_STATUSES
 
 
+_RECORDED_CAUSE_RE = re.compile(re.escape(NO_CHANGES_CAUSE_TOKEN) + r"([a-z_]+)")
+
+
+def row_no_changes_cause(row: Mapping[str, Any]) -> str | None:
+    """The ``no_changes_cause=<cause>`` token in the row's error, if any (#909)."""
+    match = _RECORDED_CAUSE_RE.search(str(row.get("error") or ""))
+    return match.group(1) if match else None
+
+
+def row_is_no_change_end(row: Mapping[str, Any]) -> bool:
+    """True when the row ended with the no-publishable-changes outcome."""
+    return NO_CHANGE_MARKER in str(row.get("error") or "")
+
+
+def row_gate_failure_reason(row: Mapping[str, Any]) -> str | None:
+    """The canonical gate failure reason of a ``failed`` row, or None (#730).
+
+    Only ``failed`` rows count: a ``needs_review`` row keeps the timing prefix
+    but is a review, not a failure, and breaks the streak. The reason is the
+    sorted flagged-test id set, so the same failure with ids in a different
+    order is the same reason.
+    """
+    if str(row.get("status") or "") != "failed":
+        return None
+    error = str(row.get("error") or "")
+    if not error.startswith(GATE_FAILURE_PREFIX):
+        return None
+    ids = sorted(t.strip() for t in error[len(GATE_FAILURE_PREFIX):].split(",") if t.strip())
+    return json.dumps(ids)
+
+
 def _decision_reason(decision: Decision) -> str | None:
     """The skip reason, or ``None`` for allow. Anything not a skip is an allow."""
     if isinstance(decision, tuple) and len(decision) == 2 and decision[0] == "skip":
@@ -161,8 +228,97 @@ def provider_cooldown(history: Sequence[Mapping[str, Any]], row: Mapping[str, An
     return ALLOW
 
 
+def issue_loop_guard(history: Sequence[Mapping[str, Any]], row: Mapping[str, Any]) -> Decision:
+    """Skip an issue with more than 3 no-change ends within 1 h, for 6 h (#946).
+
+    The no-change ends of the candidate's issue that ended in the hour before
+    its start are counted; when there are more than :data:`LOOP_MAX_NO_CHANGE_ENDS`,
+    the issue is skipped until :data:`LOOP_SKIP` after the latest of those
+    ends. Other issues are never skipped by this policy.
+    """
+    now = row_started(row)
+    issue = row.get("issue")
+    if now is None or issue is None:
+        return ALLOW
+    ends = sorted(
+        ended
+        for r in history
+        if r.get("issue") == issue and row_is_no_change_end(r)
+        for ended in (row_ended(r),)
+        if ended is not None and ended <= now
+    )
+    recent = [ended for ended in ends if ended > now - LOOP_WINDOW]
+    if len(recent) <= LOOP_MAX_NO_CHANGE_ENDS:
+        return ALLOW
+    skip_until = recent[-1] + LOOP_SKIP
+    if now < skip_until:
+        return (
+            "skip",
+            f"issue_loop_guard: issue {issue} had {len(recent)} no-change ends "
+            f"within 1 h, skipped until {skip_until.isoformat()}",
+        )
+    return ALLOW
+
+
+def same_gate_reason_x3(history: Sequence[Mapping[str, Any]], row: Mapping[str, Any]) -> Decision:
+    """Skip the next start while one gate failure reason streaks 3 in a row (#730).
+
+    The ended history is walked in end order; the trailing streak of
+    consecutive ``failed`` rows with the *same* gate failure reason is counted
+    (any other end breaks the streak). With a streak of at least
+    :data:`GATE_STREAK` the candidate would hit the same gate, so it is
+    skipped. A skipped start never ends, so the streak holds until a real run
+    ends with something else.
+    """
+    streak_reason: str | None = None
+    streak = 0
+    for r in sorted(history, key=lambda r: (row_ended(r), row_started(r))):  # type: ignore[type-var]
+        reason = row_gate_failure_reason(r)
+        if reason is None or reason != streak_reason:
+            streak_reason = reason
+            streak = 1 if reason is not None else 0
+        else:
+            streak += 1
+    if streak_reason is not None and streak >= GATE_STREAK:
+        return (
+            "skip",
+            f"same_gate_reason_x3: gate failure {streak_reason} ended {streak} "
+            "times in a row",
+        )
+    return ALLOW
+
+
+def already_on_main_repeat(history: Sequence[Mapping[str, Any]], row: Mapping[str, Any]) -> Decision:
+    """Skip an issue whose last end recorded ``no_changes_cause=already_on_main``.
+
+    The latest ended history row of the candidate's issue decides: only when
+    that row carries the ``already_on_main`` cause is the issue skipped. An
+    issue with no ended history, or whose last end was anything else, runs.
+    """
+    issue = row.get("issue")
+    if issue is None:
+        return ALLOW
+    same_issue = [
+        r for r in history
+        if r.get("issue") == issue and row_ended(r) is not None
+    ]
+    if not same_issue:
+        return ALLOW
+    last = max(same_issue, key=lambda r: (row_ended(r), row_started(r)))  # type: ignore[type-var]
+    if row_no_changes_cause(last) == ALREADY_ON_MAIN_CAUSE:
+        return (
+            "skip",
+            f"already_on_main_repeat: issue {issue} last ended "
+            f"no_changes_cause={ALREADY_ON_MAIN_CAUSE}",
+        )
+    return ALLOW
+
+
 POLICIES: dict[str, Policy] = {
     "provider_cooldown": provider_cooldown,
+    "issue_loop_guard": issue_loop_guard,
+    "same_gate_reason_x3": same_gate_reason_x3,
+    "already_on_main_repeat": already_on_main_repeat,
 }
 
 
