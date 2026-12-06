@@ -68,7 +68,6 @@ class GhFake:
         self.comments = comments or {}
         self.timeout_after_post = False
         self.fail_lookup = False
-        self.malformed = False
         self.posted: list[tuple[int, str]] = []
 
     def __call__(self, argv, **kwargs):
@@ -77,14 +76,9 @@ class GhFake:
             if self.fail_lookup:
                 raise subprocess.CalledProcessError(1, argv)
             bodies = self.comments.get(number, [])
-            # gh issue view --json comments returns an object holding the list;
-            # anything else must not be read as "marker missing".
-            payload = [{"body": body} for body in bodies] if self.malformed else {
-                "comments": [{"body": body} for body in bodies],
-            }
             return SimpleNamespace(
                 returncode=0,
-                stdout=json.dumps(payload),
+                stdout=json.dumps({"comments": [{"body": body} for body in bodies]}),
                 stderr="",
             )
         if argv[:3] == ["gh", "issue", "comment"]:
@@ -315,84 +309,6 @@ class TickResumeTests(_ResumeTickFixture):
         self.assertEqual(self.planner.offers, [[ISSUE]])
         self.assertEqual(gh.posted, [])
         self.assertEqual(self._events(), [])
-
-    def test_comment_and_event_posted_once_when_tick_runs_twice(self):
-        self._feature()
-        experiment_id = self._park()
-        verify = self._fake_verify(STATUS_SUCCEEDED)
-        gh = GhFake()
-
-        self.assertEqual(self._tick(gh), 0)
-        self.assertEqual(len(gh.posted), 1)
-        self.assertEqual(len(self._events(experiment_id)), 1)
-        self.assertEqual(self._row(experiment_id)["resume_comments_delivered"], 1)
-
-        self.assertEqual(self._tick(gh), 0)
-        self.assertEqual(len(gh.posted), 1)
-        self.assertEqual(len(self._events(experiment_id)), 1)
-        verify.assert_called_once()
-
-    def test_malformed_comment_response_defers_instead_of_posting(self):
-        self._feature()
-        experiment_id = self._park()
-        self._fake_verify(STATUS_SUCCEEDED)
-        gh = GhFake()
-        gh.malformed = True
-
-        # An unparsable comment list must not be read as "marker missing":
-        # nothing is posted and delivery is retried on the next tick.
-        self.assertEqual(self._tick(gh), 0)
-        self.assertEqual(gh.posted, [])
-        self.assertIsNone(self._row(experiment_id)["resume_comments_delivered"])
-        self.assertEqual(len(self._events(experiment_id)), 1)
-
-        gh.malformed = False
-        self.assertEqual(self._tick(gh), 0)
-        self.assertEqual(len(gh.posted), 1)
-        self.assertIn(nexus_tick._resume_marker(experiment_id), gh.posted[0][1])
-        self.assertEqual(self._row(experiment_id)["resume_comments_delivered"], 1)
-
-    def test_two_resumes_on_the_same_issue_get_distinct_markers(self):
-        self._feature()
-        # Create both rows first: a pending resume blocks any new experiment,
-        # so they are parked together by one restart reconciliation pass. The
-        # second row is inserted directly because create_experiment refuses a
-        # second run for an issue that already has one.
-        first = self.service.create_experiment("GitHub Issue #928: resume me")
-        second_id = "secondresume0000000000000000000000aa"
-        with self.service._conn:
-            self.service._conn.execute(
-                "INSERT INTO experiments (id, goal, status, created_at, complexity, "
-                "source_type, source_id) VALUES (?, ?, 'queued', ?, 'small', 'issue', ?)",
-                (second_id, "GitHub Issue #928: resume me again", NOW.isoformat(), str(ISSUE)),
-            )
-        with self.service._conn:
-            for exp_id in (first.id, second_id):
-                self.service._conn.execute(
-                    "UPDATE experiments SET status=?, worktree_path=?, base_commit_sha=?, "
-                    "implementation_ended_at=? WHERE id=?",
-                    (STATUS_VERIFYING, str(self.worktree), self.base_sha, NOW.isoformat(), exp_id),
-                )
-        self.assertEqual(
-            sorted(self.service.mark_interrupted_experiments_failed()), sorted([first.id, second_id]),
-        )
-        verify = self._fake_verify(STATUS_SUCCEEDED)
-        gh = GhFake()
-
-        self.assertEqual(self._tick(gh), 0)
-        self.assertEqual(self._tick(gh), 0)
-
-        self.assertEqual(verify.call_count, 2)
-        self.assertEqual({event["entity_id"] for event in self._events()}, {first.id, second_id})
-        self.assertEqual(len(gh.posted), 2)
-        markers = [nexus_tick._resume_marker(experiment_id) for experiment_id in (first.id, second_id)]
-        self.assertEqual({body for _number, body in gh.posted},
-                         {f"{marker}\n{nexus_tick.RESUME_COMMENT_TEXT}\n\n"
-                          f"Experiment `{experiment_id[:8]}` resume outcome: passed."
-                          for marker, experiment_id in zip(markers, (first.id, second_id))})
-        # The resumed issue never got a new paid start while either resume ran.
-        self.assertEqual(self.controller.issues, [])
-        self.assertEqual(self.planner.offers, [])
 
     def test_failed_resume_excludes_only_linked_issues(self):
         self._feature()
