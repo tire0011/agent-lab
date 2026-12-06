@@ -1,58 +1,93 @@
-"""Resume a restart-interrupted run once, with zero coding-provider calls (#927).
-
-Part 1 (#926) parks a restart-interrupted run whose worktree holds finished
-implementation work as ``resume_pending=1``. This module verifies such a run
-exactly once by re-running the normal verifier on the parked worktree - no
-selection, planning or implementation worker is ever called. Not wired into
-the tick yet.
-"""
+"""Claim and verify one restart-interrupted experiment without a paid start."""
 
 from __future__ import annotations
 
+import json
 import logging
+import sqlite3
 import subprocess
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from modules import issue_approvals
+
 from .git_utils import _run_git
-from .models import STATUS_FAILED, STATUS_VERIFYING
+from .models import STATUS_FAILED, STATUS_VERIFYING, _row_to_experiment
+from .service_parts.retire import linked_issue_numbers
 from .text_utils import _utcnow_iso
 
 logger = logging.getLogger("modules.experiment_service")
 
-_CLAIM_COLUMNS = (
-    "id", "goal", "status", "worktree_path", "base_commit_sha",
-    "resume_pending", "resume_count",
-)
-
-
-def _claim_pending(service: Any) -> dict[str, Any] | None:
-    """Claim at most one parked row through one conditional UPDATE.
-
-    The UPDATE re-checks ``resume_pending=1 AND resume_count=0`` for the picked
-    id, so two ticks can never both claim the same row: the loser's UPDATE
-    matches zero rows. ``resume_count=1``/``resume_pending=0`` are committed
-    before any other work, so a crash during the resume can never loop.
-    Returns the claimed row, or None when nothing is pending. NULL counts as 0
-    for rows written before the columns existed.
-    """
+def _claim_pending(service: Any, now_iso: str, repository: str | None) -> dict[str, Any] | None:
+    """Check approval and record the one-time claim in the same transaction."""
     with service._lock, service._conn:
-        candidate = service._conn.execute(
-            f"SELECT {', '.join(_CLAIM_COLUMNS)} FROM experiments "
-            "WHERE COALESCE(resume_pending, 0)=1 AND COALESCE(resume_count, 0)=0 "
-            "ORDER BY created_at ASC, id ASC LIMIT 1",
-        ).fetchone()
-        if candidate is None:
-            return None
-        cursor = service._conn.execute(
-            "UPDATE experiments SET resume_count=1, resume_pending=0 "
-            "WHERE id=? AND COALESCE(resume_pending, 0)=1 AND COALESCE(resume_count, 0)=0",
-            (candidate["id"],),
+        service._conn.execute("BEGIN IMMEDIATE")
+        candidates = service._conn.execute(
+            "SELECT * FROM experiments WHERE resume_pending=1 AND COALESCE(resume_count, 0)=0 "
+            "AND status='interrupted' ORDER BY created_at, id"
+        ).fetchall()
+        for candidate in candidates:
+            issues = linked_issue_numbers(service._conn, _row_to_experiment(candidate))
+            if repository and any(
+                (approval := issue_approvals.get_approval(service._conn, repository, number))
+                and approval.status in (issue_approvals.STATUS_REVOKED, issue_approvals.STATUS_REJECTED)
+                for number in issues
+            ):
+                continue
+            service._conn.execute(
+                "UPDATE experiments SET resume_count=1, resume_pending=0, status=?, "
+                "error=NULL, ended_at=NULL, worker_pgid=NULL, resume_started_at=?, resume_issues_json=? "
+                "WHERE id=?",
+                (STATUS_VERIFYING, now_iso, json.dumps(issues), candidate["id"]),
+            )
+            return dict(candidate)
+    return None
+
+
+def protected_experiments(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    """Pending or claimed verification work that must not get a fresh start."""
+    try:
+        return conn.execute(
+            "SELECT * FROM experiments "
+            "WHERE (status='interrupted' AND resume_pending=1 AND COALESCE(resume_count, 0)=0) "
+            "OR (resume_started_at IS NOT NULL AND resume_finished_at IS NULL)"
+        ).fetchall()
+    except sqlite3.OperationalError as exc:
+        # Initiative can also inspect databases that predate experiment resumes.
+        if "no such table: experiments" not in str(exc) and "no such column" not in str(exc):
+            raise
+        return []
+
+
+def protected_issue_numbers(conn: sqlite3.Connection) -> set[int]:
+    """Resolve the issue links for pending or currently claimed verification."""
+    return {
+        number for row in protected_experiments(conn)
+        for number in linked_issue_numbers(conn, _row_to_experiment(row))
+    }
+
+
+def recover_abandoned_resumes(service: Any, now: datetime) -> set[int]:
+    """Finish claims left by a dead tick without retrying verification.
+
+    The caller holds the tick lock, so no tick can still own these claims.
+    """
+    with service._lock:
+        rows = service._conn.execute(
+            "SELECT id, resume_issues_json, worker_pgid FROM experiments "
+            "WHERE resume_started_at IS NOT NULL AND resume_finished_at IS NULL"
+        ).fetchall()
+    issues: set[int] = set()
+    for row in rows:
+        if row["worker_pgid"]:
+            service._stop_stalled_worker(row["id"], row["worker_pgid"])
+        service._transition(
+            row["id"], STATUS_VERIFYING, STATUS_FAILED, ended_at=now.isoformat(), worker_pgid=None,
+            error="resume_interrupted: initiative tick stopped during verification",
         )
-        if cursor.rowcount != 1:
-            return None  # another tick claimed the same row first
-        return dict(candidate)
+        issues.update(json.loads(row["resume_issues_json"]))
+    return issues
 
 
 class ResumePreparationError(RuntimeError):
@@ -74,6 +109,33 @@ def _git_step(args: list[str], worktree_path: str, timeout: int, elog: Any, what
     return proc
 
 
+def _check_worktree_root(worktree_path: str, elog: Any) -> None:
+    root = _git_step(
+        ["rev-parse", "--show-toplevel"], worktree_path, 30, elog,
+        "could not read worktree root",
+    ).stdout.strip()
+    if not root or Path(root).resolve() != Path(worktree_path).resolve():
+        raise ResumePreparationError("could not read worktree root: path is not a worktree root")
+
+
+def has_resumable_work(worktree_path: str | None, base_commit_sha: str | None) -> bool:
+    """Check for a completed implementation's changes against its original base."""
+    if not worktree_path or not base_commit_sha or not Path(worktree_path).is_dir():
+        return False
+    try:
+        def probe(*args: str) -> str:
+            return _git_step(list(args), worktree_path, 30, None, "restart worktree probe").stdout
+
+        _check_worktree_root(worktree_path, None)
+        return bool(
+            probe("diff", "--name-only", base_commit_sha, "--").strip()
+            or probe("ls-files", "--others", "--exclude-standard").strip()
+        )
+    except (ResumePreparationError, OSError):
+        logger.warning("Could not check restart worktree %s", worktree_path, exc_info=True)
+        return False
+
+
 def _stage_worktree(worktree_path: str, base_commit_sha: str | None, elog: Any) -> None:
     """Stage the whole implementation so the verifier sees all of it.
 
@@ -92,6 +154,7 @@ def _stage_worktree(worktree_path: str, base_commit_sha: str | None, elog: Any) 
         raise ResumePreparationError(
             "no base commit recorded; cannot verify against the original base"
         )
+    _check_worktree_root(worktree_path, elog)
     head = _git_step(["rev-parse", "HEAD"], worktree_path, 30, elog,
                      "could not read worktree HEAD").stdout.strip()
     if not head:
@@ -107,37 +170,19 @@ def _stage_worktree(worktree_path: str, base_commit_sha: str | None, elog: Any) 
 
 def _fail_resume(service: Any, experiment_id: str, now_iso: str, error: str) -> None:
     """Persist the terminal failure of a claimed resume (claim stays in place)."""
-    service._force_status(experiment_id, STATUS_FAILED, ended_at=now_iso, error=error)
+    if service.get_experiment(experiment_id).status == STATUS_VERIFYING:
+        service._force_status(experiment_id, STATUS_FAILED, ended_at=now_iso, error=error)
 
 
-def resume_interrupted(service: Any, now: datetime) -> str | None:
-    """Verify one ``resume_pending`` run once; no coding-provider call (#927).
-
-    Claims at most one row with ``resume_pending=1`` and ``resume_count=0``
-    through a single conditional UPDATE and marks it claimed (``resume_count=1``,
-    ``resume_pending=0``) before any other work, so a crash during the resume
-    never loops and two ticks cannot both claim it. The parked worktree is
-    staged whole (``git add -A``, untracked files included) and verified
-    against the ORIGINAL base commit - the row's ``base_commit_sha`` is left
-    untouched - so the diff, whitespace check and quality-gate paths cover the
-    whole implementation. A pass leaves the experiment ``succeeded`` with its
-    verified worktree, exactly what the existing adoption path consumes; a
-    failure is the normal needs_review/failed result and, the row no longer
-    being pending, now counts as an attempt.
-
-    Any exception after the claim (worktree preparation or the verifier
-    itself) is persisted as a terminal ``failed`` status with its error, so the
-    row never stays in its prior interrupted state. Only a failure to write
-    that status propagates; the persisted claim still prevents a loop.
-
-    Returns the claimed experiment id, or None when no run is pending. Not
-    wired into the tick yet.
-    """
-    claimed = _claim_pending(service)
+def resume_interrupted(
+    service: Any, now: datetime, *, repository: str | None = None,
+) -> str | None:
+    """Claim at most one interrupted run, and verify its original worktree once."""
+    now_iso = now.isoformat() if now is not None else _utcnow_iso()
+    claimed = _claim_pending(service, now_iso, repository)
     if claimed is None:
         return None
     experiment_id = str(claimed["id"])
-    now_iso = now.isoformat() if now is not None else _utcnow_iso()
     try:
         _resume_claimed(service, experiment_id, claimed)
     except Exception as exc:  # noqa: BLE001 - every failure must become terminal
@@ -161,8 +206,9 @@ def _resume_claimed(service: Any, experiment_id: str, claimed: dict[str, Any]) -
     _stage_worktree(str(worktree_path), claimed["base_commit_sha"], elog)
     # Keep the ORIGINAL base commit on the row: verification must measure the
     # whole implementation against it, not against whatever HEAD happens to be.
-    service._force_status(experiment_id, STATUS_VERIFYING, error=None, ended_at=None)
-    result = service._verify(experiment_id, str(worktree_path), elog)
+    if service.get_experiment(experiment_id).status != STATUS_VERIFYING:
+        return
+    result = service._verify(experiment_id, str(worktree_path), elog, allow_timing_model_calls=False)
     elog.info(
         "verifying", "resume_interrupted_finished",
         f"Resume of experiment {experiment_id} ended {result.status}",

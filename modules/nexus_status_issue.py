@@ -32,8 +32,28 @@ def _gh(repo_root: str) -> Gh:
     return run
 
 
+def resumed_passed_count(conn: sqlite3.Connection, now: datetime, days: int = 14) -> int:
+    """How many resumed-after-restart runs passed in the last *days* days (#928).
+
+    Each ``experiment_resumed`` activity event with outcome ``passed`` is one
+    paid start saved. Read-only; 0 when the activity log is missing.
+    """
+    cutoff = (now - timedelta(days=days)).isoformat()
+    try:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM activity_log "
+            "WHERE event = 'experiment_resumed' AND entity_type = 'experiment' "
+            "AND julianday(timestamp) BETWEEN julianday(?) AND julianday(?) "
+            "AND message = 'outcome=passed'",
+            (cutoff, now.isoformat()),
+        ).fetchone()
+    except sqlite3.Error:
+        return 0
+    return int(row[0]) if row else 0
+
+
 def render(conn: sqlite3.Connection, *, now: datetime, budget: int, spent: int,
-           paused: bool, busy: str | None) -> str:
+           paused: bool, busy: str | None, resumed: int = 0) -> str:
     lines = [f"_Updated by Nexus at {now.strftime('%Y-%m-%d %H:%M')} UTC, at most once an hour._", ""]
     if paused:
         state = "paused by the owner"
@@ -43,6 +63,10 @@ def render(conn: sqlite3.Connection, *, now: datetime, budget: int, spent: int,
         state = "idle, waiting for the next tick (every 15 min)"
     lines.append(f"**State:** {state}")
     lines.append(f"**Budget:** {spent} of {budget or 'unlimited'} paid starts used in the last 24h")
+    lines.append(
+        f"**Resumed after restart:** {resumed} passed in the last 14 days "
+        "(each is one paid start saved)"
+    )
     lines += ["", "**Recent experiments**", ""]
     try:
         rows = conn.execute(
@@ -65,7 +89,8 @@ def render(conn: sqlite3.Connection, *, now: datetime, budget: int, spent: int,
 
 
 def update(conn: sqlite3.Connection, repo_root: str, *, budget: int, spent: int, paused: bool,
-           busy: str | None, now: datetime | None = None, gh: Gh | None = None) -> bool:
+           busy: str | None, now: datetime | None = None, gh: Gh | None = None,
+           resumed: int = 0) -> bool:
     """Rewrite the status issue if it is older than an hour; never raises."""
     gh = gh or _gh(repo_root)
     now = now or datetime.now(timezone.utc)
@@ -73,7 +98,8 @@ def update(conn: sqlite3.Connection, repo_root: str, *, budget: int, spent: int,
         found = json.loads(gh(["issue", "list", "--state", "open", "--search", f'in:title "{STATUS_TITLE}"',
                                "--json", "number,title,updatedAt"]) or "[]")
         mine = [i for i in found if str(i.get("title")) == STATUS_TITLE]
-        body = render(conn, now=now, budget=budget, spent=spent, paused=paused, busy=busy)
+        body = render(conn, now=now, budget=budget, spent=spent, paused=paused, busy=busy,
+                      resumed=resumed)
         if not mine:
             gh(["issue", "create", "--title", STATUS_TITLE, "--body", body, "--label", "proposal"])
             try:
@@ -104,7 +130,8 @@ def update_for(service: Any, repo_root: str) -> None:
         paused = bool(service._paused())
         busy = service.busy_reason()
         conn = service._conn
+        resumed = resumed_passed_count(conn, datetime.now(timezone.utc))
     except Exception as exc:  # noqa: BLE001
         logger.warning("status issue: state unavailable: %s", exc)
         return
-    update(conn, repo_root, budget=budget, spent=spent, paused=paused, busy=busy)
+    update(conn, repo_root, budget=budget, spent=spent, paused=paused, busy=busy, resumed=resumed)

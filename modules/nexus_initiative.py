@@ -387,6 +387,10 @@ class NexusInitiativeService:
         self._exhausted_trust: dict[int, bool] = {}
         self._planner_called = False
         self._current_tick_id: str | None = None
+        # #928: issues whose restart-interrupted experiment the tick resumed
+        # before planning; no new experiment (paid start) for them this tick.
+        self.resumed_issue_numbers: set[int] = set()
+        self.before_planning: Callable[[], InitiativeDecision | None] | None = None
         if daily_budget is None:
             raw = os.environ.get("NEXUS_INITIATIVE_DAILY_BUDGET", str(_DEFAULT_DAILY_BUDGET))
             try:
@@ -469,7 +473,11 @@ class NexusInitiativeService:
             ]
             # No readable timestamp counts as active: skipping a tick is cheap,
             # starting work beside a real run is not.
-            if not stamps or max(stamps) >= cutoff:
+            claimed_resume = (
+                table == "experiments" and "resume_started_at" in keys
+                and row["resume_started_at"] and not row["resume_finished_at"]
+            )
+            if claimed_resume or not stamps or max(stamps) >= cutoff:
                 active += 1
             else:
                 abandoned += 1
@@ -747,7 +755,10 @@ class NexusInitiativeService:
             return []
         if record_skips:
             self._close_finished_splits({int(i["number"]) for i in issues if i.get("number") is not None})
+        from modules.experiment_service.resume import protected_issue_numbers
+
         linked, exhausted = self._issue_attempts()
+        resuming = self.resumed_issue_numbers | protected_issue_numbers(self._conn)
         looping = self._loop_guarded_issues()
         empty_diff = self._empty_diff_guarded_issues()
         reported = self._exhausted_reports()
@@ -776,6 +787,15 @@ class NexusInitiativeService:
                 self._open_proposal_titles.append(str(issue.get("title") or ""))
                 continue
             if number is None:
+                continue
+            if int(number) in resuming:
+                # #928: the tick resumed this issue's interrupted run before
+                # planning; no new paid start for the same issue while that
+                # resume is in progress.
+                logger.info(
+                    "initiative: issue #%s skipped: its interrupted run is pending or was resumed this tick",
+                    number,
+                )
                 continue
             if int(number) in empty_diff:
                 # #917: two empty-diff ends stop auto-retries of the issue and
@@ -2192,6 +2212,14 @@ class NexusInitiativeService:
                     self._record(decision, update=True)
             return decision
 
+        if self.before_planning is not None:
+            early = self.before_planning()
+            if early is not None:
+                if not early.tick_id:
+                    early.tick_id = tick_id
+                    self._record(early)
+                return early
+
         # Hand off maintenance after the busy and stale-service guards.
         # A completed pass can enter the normal adoption path on a later tick.
         self._reverify_parked()
@@ -2252,6 +2280,13 @@ class NexusInitiativeService:
         # when listed, re-verify at dispatch time so nothing unapproved is
         # ever handed to the controller.
         if chosen.kind == KIND_ISSUE:
+            from modules.experiment_service.resume import protected_issue_numbers
+
+            if int(chosen.ref) in protected_issue_numbers(self._conn):
+                return self._record(InitiativeDecision(
+                    "busy", candidate=chosen, detail="issue has an interrupted run to verify",
+                    tick_id=tick_id,
+                ))
             verdict = self._execution_allowed(chosen)
             if not verdict.allowed:
                 logger.info(

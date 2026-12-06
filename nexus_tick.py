@@ -9,6 +9,7 @@ built as ``api.py`` builds them.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import http.client
 import json
 import logging
@@ -444,6 +445,111 @@ def _issue_state(repo_root: str, number: int) -> str | None:
     return state if state in {"open", "closed"} else None
 
 
+# #928: marker key of the one comment posted on the issue of a resumed run,
+# and the comment text itself. The marker makes the post idempotent: a tick
+# that runs again never posts it twice.
+RESUME_COMMENT_TEXT = "resumed after restart, no new paid start"
+
+
+def _resume_marker(experiment_id: str) -> str:
+    return f"<!-- nexus-resumed-after-restart:{experiment_id} -->"
+
+
+def _issue_comment_has_marker(repo_root: str, number: int, marker: str) -> bool:
+    """Read GitHub's comment list or raise if absence cannot be confirmed."""
+    proc = subprocess.run(
+        ["gh", "issue", "view", str(number), "--json", "comments"],
+        cwd=repo_root, capture_output=True, text=True, timeout=60, check=True,
+    )
+    response = json.loads(proc.stdout)
+    comments = response.get("comments") if isinstance(response, dict) else None
+    if not isinstance(comments, list) or any(
+        not isinstance(comment, dict) or not isinstance(comment.get("body"), str)
+        for comment in comments
+    ):
+        raise ValueError("unexpected GitHub issue comments response")
+    return any(marker in comment["body"] for comment in comments)
+
+
+def _report_resumes(experiment_service, repo_root: str) -> None:
+    """Drain saved verdicts. The tick lock serializes marker checks and posts."""
+    from modules.experiment_service import STATUS_SUCCEEDED
+    from modules.run_store import insert_activity
+
+    conn = experiment_service._conn
+    with experiment_service._lock:
+        reports = conn.execute(
+            "SELECT id, resume_finished_at, resume_finished_status, resume_issues_json "
+            "FROM experiments WHERE resume_finished_at IS NOT NULL "
+            "AND COALESCE(resume_comments_delivered, 0)=0 ORDER BY resume_finished_at, id"
+        ).fetchall()
+    for report in reports:
+        experiment_id = report["id"]
+        status = report["resume_finished_status"]
+        outcome = "passed" if status == STATUS_SUCCEEDED else "failed"
+        try:
+            with experiment_service._lock, conn:
+                conn.execute("BEGIN IMMEDIATE")
+                exists = conn.execute(
+                    "SELECT 1 FROM activity_log WHERE entity_type='experiment' "
+                    "AND entity_id=? AND event='experiment_resumed' LIMIT 1",
+                    (experiment_id,),
+                ).fetchone()
+                if exists is None:
+                    insert_activity(
+                        conn, timestamp=report["resume_finished_at"], entity_type="experiment",
+                        entity_id=experiment_id, event="experiment_resumed",
+                        to_status=status, message=f"outcome={outcome}",
+                    )
+            marker = _resume_marker(experiment_id)
+            for number in json.loads(report["resume_issues_json"]):
+                if not _issue_comment_has_marker(repo_root, number, marker):
+                    _comment_on_issue(
+                        repo_root, number,
+                        f"{marker}\n{RESUME_COMMENT_TEXT}\n\n"
+                        f"Experiment `{experiment_id[:8]}` resume outcome: {outcome}.",
+                    )
+            with experiment_service._lock, conn:
+                conn.execute(
+                    "UPDATE experiments SET resume_comments_delivered=1 WHERE id=?",
+                    (experiment_id,),
+                )
+        except Exception as exc:  # noqa: BLE001 - next tick retries the durable report
+            logger.warning("resume report for %s could not be delivered: %s", experiment_id, exc)
+
+
+def _resume_before_planning(service):
+    """Run after the initiative gates and ahead of all controller dispatch."""
+    from modules.experiment_service.resume import resume_interrupted
+    from modules.nexus_initiative import InitiativeDecision
+
+    experiment_service = service.experiment_service
+    if experiment_service is not None:
+        now = datetime.now(timezone.utc)
+        try:
+            resumed_id = resume_interrupted(experiment_service, now, repository=service._repository)
+        except Exception as exc:  # noqa: BLE001 - a claim may already be durable
+            logger.warning("could not finish an interrupted experiment resume: %s", exc)
+            return InitiativeDecision("error", detail="interrupted experiment resume failed")
+        if resumed_id is not None:
+            with experiment_service._lock:
+                row = experiment_service._conn.execute(
+                    "SELECT resume_issues_json FROM experiments WHERE id=?", (resumed_id,),
+                ).fetchone()
+            service.resumed_issue_numbers.update(json.loads(row["resume_issues_json"]))
+            # A capability continuation can itself dispatch a new experiment.
+            # Give this resume priority, then let ordinary planning see other issues.
+            return None
+
+    if service.resumed_issue_numbers:
+        return None
+    if service.controller is not None:
+        continuation = service.resume_blocked_capability()
+        if continuation.decision in {"dispatched", "busy", "error"}:
+            return continuation
+    return None
+
+
 def _retire_parked_experiments(service, issue_state_reader) -> None:
     """Retire parked needs_review experiments whose issues are all closed (#897).
 
@@ -826,6 +932,23 @@ def main(argv: list[str] | None = None) -> int:
              "(no LLM controller is constructed)",
     )
     args = parser.parse_args(argv)
+    if args.dry_run or args.db_path == ":memory:":
+        return _run_tick(args)
+
+    # Keep overlapping ticks out of the resume, reporting and dispatch sequence.
+    # The kernel releases this lock if a tick exits between any of those steps.
+    db = Path(args.db_path).resolve()
+    db.parent.mkdir(parents=True, exist_ok=True)
+    with db.with_name(f"{db.name}.tick.lock").open("a") as tick_lock:
+        try:
+            fcntl.flock(tick_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            logger.info("another initiative tick holds the database tick lock")
+            return 0
+        return _run_tick(args)
+
+
+def _run_tick(args: argparse.Namespace) -> int:
     tick_start = datetime.now(timezone.utc)
     started_at = tick_start.isoformat()
     _events.clear()
@@ -850,25 +973,18 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
     service = _build_service(args)
-    if not args.dry_run:
-        # Before the busy check, so a hung experiment does not block this tick.
-        _sweep_stalled_experiments(service)
-        from modules import nexus_status_issue
-
-        nexus_status_issue.update_for(service, args.repo_root)
     try:
-        if not args.dry_run and service.controller is not None:
-            resume = service.resume_blocked_capability()
-            if resume.decision == "dispatched":
-                logger.info(
-                    "resumed blocked controller session %s",
-                    resume.candidate.ref if resume.candidate else "?",
-                )
-                return 0
-            # budget_exhausted goes on: tick() still adopts verified work (#538).
-            if resume.decision in {"busy", "error"}:
-                logger.info("capability resume not started (%s): %s", resume.decision, resume.detail)
-                return 0 if resume.decision != "error" else 1
+        if not args.dry_run:
+            if not args.integration_only:
+                service.before_planning = lambda: _resume_before_planning(service)
+                if isinstance(service, NexusInitiativeService):
+                    from modules.experiment_service.resume import recover_abandoned_resumes
+
+                    service.resumed_issue_numbers = recover_abandoned_resumes(
+                        service.experiment_service, tick_start,
+                    )
+            # Before the busy check, so a hung experiment does not block this tick.
+            _sweep_stalled_experiments(service)
 
         for entry in service.abandoned_work():
             logger.warning(
@@ -902,6 +1018,15 @@ def main(argv: list[str] | None = None) -> int:
             logger.info("no work started (%s): %s", decision.decision, decision.detail)
         return 0 if decision.decision != "error" else 1
     finally:
+        if not args.dry_run:
+            if not args.integration_only and isinstance(service, NexusInitiativeService):
+                try:
+                    _report_resumes(service.experiment_service, args.repo_root)
+                except sqlite3.Error:
+                    logger.exception("could not read pending resume reports")
+            from modules import nexus_status_issue
+
+            nexus_status_issue.update_for(service, args.repo_root)
         _wait_for_experiments(None if args.dry_run else service)
         if not args.dry_run:
             # Before the retention pass: a retired parked experiment loses its

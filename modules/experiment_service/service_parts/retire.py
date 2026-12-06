@@ -92,6 +92,26 @@ class RetirementResult:
     worktrees_removed_on_retry: list[str] = field(default_factory=list)
 
 
+def linked_issue_numbers(conn: sqlite3.Connection, experiment: Experiment) -> list[int]:
+    """Resolve stored issue links and explicit GitHub Issue references."""
+    numbers: set[int] = set()
+    for table in ("github_experiment_links", "github_issue_progress", "github_work_links"):
+        try:
+            rows = conn.execute(
+                f"SELECT issue_number FROM {table} WHERE experiment_id = ?",
+                (experiment.id,),
+            ).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such table" not in str(exc):
+                raise
+            continue
+        numbers.update(int(row[0]) for row in rows if row[0] is not None)
+    if experiment.source_type == "issue" and str(experiment.source_id).isdigit():
+        numbers.add(int(experiment.source_id))
+    numbers.update(int(match.group(1)) for match in _GOAL_ISSUE_RE.finditer(experiment.goal or ""))
+    return sorted(numbers)
+
+
 class RetirementMixin:
     """Retirement pass of :class:`ExperimentService` (#897)."""
 
@@ -214,26 +234,8 @@ class RetirementMixin:
 
     def _linked_issue_numbers(self, experiment: Experiment) -> list[int]:
         """Every GitHub issue linked to the experiment, deduplicated and sorted."""
-        numbers: set[int] = set()
-        for table in ("github_experiment_links", "github_issue_progress"):
-            try:
-                with self._lock:
-                    rows = self._conn.execute(
-                        f"SELECT issue_number FROM {table} WHERE experiment_id = ?",
-                        (experiment.id,),
-                    ).fetchall()
-            except sqlite3.OperationalError:
-                continue  # table not created in this database
-            numbers.update(int(row[0]) for row in rows)
-        if (
-            experiment.source_type == "issue"
-            and experiment.source_id is not None
-            and str(experiment.source_id).isdigit()
-        ):
-            numbers.add(int(experiment.source_id))
-        for match in _GOAL_ISSUE_RE.finditer(experiment.goal or ""):
-            numbers.add(int(match.group(1)))
-        return sorted(numbers)
+        with self._lock:
+            return linked_issue_numbers(self._conn, experiment)
 
     def _issue_state_cached(
         self,
