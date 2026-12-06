@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -34,8 +33,7 @@ class LlamaModelScriptTests(unittest.TestCase):
         self.conf = self.dir / "llama.env"
         self.conf.write_text("MODEL_DIR=%s\nMODEL=base.gguf\nCTX=16384\nTHREADS=2\nPARALLEL=1\nPORT=8080\n" % self.models)
         self.calls = self.dir / "calls.log"
-        self._fake("systemctl", f'echo "systemctl $*" >> {self.calls}\n'
-                                f'if [[ "$1" == show ]]; then echo {os.getpid()}; fi')
+        self._fake("systemctl", f'echo "systemctl $*" >> {self.calls}')
         self._fake("logger", "true")
         self._fake("curl", self._curl_script())
 
@@ -51,7 +49,7 @@ class LlamaModelScriptTests(unittest.TestCase):
             f'echo "curl $*" >> {self.calls}\n'
             'case "$*" in\n'
             '  *-fsIL*) printf "HTTP/2 200\\r\\ncontent-length: ${FAKE_SIZE:-100}\\r\\n";;\n'
-            f'  */health*) [[ -z "$FAKE_UNHEALTHY" ]] || grep -qx "MODEL=base.gguf" {self.conf};;\n'
+            '  */health*) [[ -z "$FAKE_UNHEALTHY" ]];;\n'
             '  *-o*) out=""; while [[ $# -gt 0 ]]; do [[ "$1" == -o ]] && out="$2"; shift; done; echo data > "$out";;\n'
             'esac'
         )
@@ -60,7 +58,7 @@ class LlamaModelScriptTests(unittest.TestCase):
         full = {
             **os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}",
             "NEXUS_LLAMA_CONF": str(self.conf), "NEXUS_LLAMA_MODEL_DIR": str(self.models),
-            "NEXUS_LLAMA_HEALTH_WAIT": "2", "NEXUS_LLAMA_STOCK_BIN": sys.executable, "NEXUS_LLAMA_SPARE_BYTES": "0", **env,
+            "NEXUS_LLAMA_HEALTH_WAIT": "2", "NEXUS_LLAMA_SPARE_BYTES": "0", **env,
         }
         return subprocess.run(["bash", str(SCRIPT), *args], env=full, capture_output=True, text=True)
 

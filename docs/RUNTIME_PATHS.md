@@ -58,14 +58,6 @@ SQLite database:
 /var/lib/nexus/agent.db
 ```
 
-Own llama.cpp build directory (agent-owned, #698) with the pinned source in
-`src/`, the cmake build in `build/`, and the resulting server binary at
-`build/bin/llama-server`:
-
-```text
-/var/lib/nexus/llama-build
-```
-
 Mailbox lock:
 
 ```text
