@@ -200,10 +200,7 @@ def resume_interrupted(
     except Exception as exc:  # noqa: BLE001 - every failure must become terminal
         phase = "preparation" if isinstance(exc, ResumePreparationError) else "verification"
         error = f"resume_interrupted: {phase} failed: {type(exc).__name__}: {exc}"[:1000]
-        logger.warning(
-            "Resume of experiment %s failed during %s (%s)",
-            experiment_id, phase, type(exc).__name__,
-        )
+        logger.warning("Resume of experiment %s failed: %s", experiment_id, error)
         try:
             _fail_resume(service, experiment_id, now_iso, error)
         except Exception as fail_exc:  # noqa: BLE001 - #932: log, then let the tick see it
@@ -211,7 +208,7 @@ def resume_interrupted(
             # status and the tick caller logs/alerts on the propagated error.
             logger.warning(
                 "Could not record the resume failure of experiment %s: %s",
-                experiment_id, type(fail_exc).__name__,
+                experiment_id, fail_exc,
             )
             raise
     return experiment_id

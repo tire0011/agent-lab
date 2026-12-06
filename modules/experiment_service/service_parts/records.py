@@ -1033,8 +1033,9 @@ class RecordsMixin:
         a cancelled row (unless the target is ``cancelled``) and a stalled
         row block the write; a budget stop only blocks via the status guard.
 
-        The stored error is used only to classify the guard. Diagnostics include
-        the status values and a fixed guard label.
+        The reason names the guard category and the current status only. The
+        stored error text is never included: it may carry subprocess output or
+        exception text with credentials (#935 review).
         """
         current_status = current[0] if current is not None else None
         current_error = current[1] if current is not None else None
