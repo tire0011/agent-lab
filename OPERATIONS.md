@@ -723,6 +723,39 @@ Success is `speedup.edit >= 1.4`, a negative result below 1.2; also compare
 `draft_acceptance_rate` (llama-server reports `draft_n`/`draft_n_accepted` for
 n-gram speculation too) and `memory.before`/`after`.
 
+### Own llama.cpp build as the server binary (#698)
+
+Nexus can run an own llama.cpp build instead of the stock
+`/usr/local/bin/llama-server`, tuned for this VM (`-march=native` via
+`GGML_NATIVE=ON`, OpenBLAS, CPU-only). The build lives in
+`/var/lib/nexus/llama-build` (owned by `agent`, no root-owned files) and is
+produced by:
+
+    bash scripts/build-own-llama-cpp.sh check                  # disk + build status
+    LLAMA_CPP_TAG=<pinned-release-tag> bash scripts/build-own-llama-cpp.sh
+
+The build needs the same disk floor as `nexus-llama-model` (12 GiB free) and
+takes a long time on 2 vCPU, so run it only while no experiment is active.
+Build dependencies come from `install_tool` (`build-essential`, `cmake`,
+`git`, `pkg-config`, `libopenblas-dev`).
+
+Switching the binary goes through the usual key, and only the stock binary or
+a file inside the build directory is accepted (symlinks are resolved, so a
+link cannot point outside):
+
+    sudo nexus-llama-model switch SERVER_BIN=/var/lib/nexus/llama-build/build/bin/llama-server
+    sudo nexus-llama-model switch SERVER_BIN=                  # back to stock
+    # or via the controller: llama_model_switch server_bin=...
+
+`SERVER_BIN` is persisted in `/etc/agent-lab/llama.env`; `nexus-llama-start`
+execs it after re-validating it and falls back to the stock binary with a
+warning if it is invalid, so a bad value can never keep llama-server down. A
+switch to a binary that does not start is rolled back like any other unhealthy
+switch. Measure stock vs own build on the same fixed hunk replays and
+`scripts/bench_local_speed.py` (prompt/generation tok/s, pass rate, wall time)
+and keep the own build only if it is clearly better; post the numbers as a
+comment on issue #698.
+
 ## Known limitations
 
 - External ChatGPT direct access to project HTTP endpoint was not reliable; do not depend on this path yet.

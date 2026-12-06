@@ -8,7 +8,13 @@
 #                                             SPEC_TYPE SPEC_DRAFT_N_MAX SPEC_DRAFT_N_MIN
 #                                             SPEC_NGRAM_MOD_N_MIN SPEC_NGRAM_MOD_N_MAX SPEC_NGRAM_MOD_N_MATCH
 #                                             SPEC_NGRAM_SIMPLE_SIZE_N SPEC_NGRAM_SIMPLE_SIZE_M
-#                                             SPEC_NGRAM_SIMPLE_MIN_HITS CTX THREADS PARALLEL PORT)
+#                                             SPEC_NGRAM_SIMPLE_MIN_HITS CTX THREADS PARALLEL PORT
+#                                             SERVER_BIN)
+#
+# SERVER_BIN (#698) selects the llama-server binary itself: empty (default) or
+# the stock binary, or an own build inside the build directory only. A switch
+# that leaves llama-server unhealthy - including a SERVER_BIN that does not
+# start - is rolled back to the previous configuration.
 #
 # Downloads come only from huggingface.co, only .gguf, within a size limit and
 # with disk space to spare. A switch that leaves llama-server unhealthy is
@@ -18,6 +24,10 @@ set -euo pipefail
 
 CONF="${NEXUS_LLAMA_CONF:-/etc/agent-lab/llama.env}"
 MODEL_DIR="${NEXUS_LLAMA_MODEL_DIR:-/opt/local-models}"
+# #698: own llama.cpp build lives here (owned by the agent user); SERVER_BIN
+# may only point to the stock binary or to a file inside this directory.
+BUILD_DIR="${NEXUS_LLAMA_BUILD_DIR:-/var/lib/nexus/llama-build}"
+STOCK_BIN="${NEXUS_LLAMA_STOCK_BIN:-/usr/local/bin/llama-server}"
 MAX_BYTES="${NEXUS_LLAMA_MAX_BYTES:-6442450944}"   # 6 GiB
 SPARE_BYTES="${NEXUS_LLAMA_SPARE_BYTES:-2147483648}" # keep 2 GiB free
 HEALTH_WAIT="${NEXUS_LLAMA_HEALTH_WAIT:-180}"
@@ -38,6 +48,20 @@ check_spec_type() {
 
 check_spec_number() { # key value max
     [[ "$2" =~ ^[0-9]+$ && "$2" -ge 1 && "$2" -le "$3" ]] || die "$1 must be 1-$3"
+}
+
+check_server_bin() { # value — empty means the stock binary (#698)
+    local value="$1" resolved stock_real build_real
+    [[ -z "$value" ]] && return 0
+    [[ "$value" == /* && "$value" != *..* ]] || die "SERVER_BIN must be an absolute path without '..'"
+    [[ -f "$value" && -x "$value" ]] || die "SERVER_BIN must be an existing executable file: $value"
+    # realpath resolves symlinks, so a link inside the build dir cannot
+    # smuggle in a binary from outside.
+    resolved="$(realpath "$value")"
+    stock_real="$(realpath -m "$STOCK_BIN")"
+    build_real="$(realpath -m "$BUILD_DIR")"
+    [[ "$resolved" == "$stock_real" || "$resolved" == "$build_real"/* ]] \
+        || die "SERVER_BIN must be $STOCK_BIN or a binary inside $BUILD_DIR"
 }
 
 conf_get() { grep -E "^$1=" "$CONF" 2>/dev/null | tail -1 | cut -d= -f2- || true; }
@@ -71,7 +95,7 @@ switch)
     shift
     [[ $# -ge 1 ]] || die "usage: switch KEY=VALUE ..."
     declare -A new
-    for key in MODEL_DIR MODEL DRAFT_MODEL DRAFT_MAX DRAFT_MIN "${SPEC_KEYS[@]}" CTX THREADS PARALLEL PORT; do
+    for key in MODEL_DIR MODEL DRAFT_MODEL DRAFT_MAX DRAFT_MIN "${SPEC_KEYS[@]}" CTX THREADS PARALLEL PORT SERVER_BIN; do
         new[$key]="$(conf_get "$key")"
     done
     new[MODEL_DIR]="${new[MODEL_DIR]:-$MODEL_DIR}"
@@ -90,6 +114,7 @@ switch)
             CTX) [[ "$value" =~ ^[0-9]+$ && "$value" -ge 512 && "$value" -le 65536 ]] || die "CTX must be 512-65536" ;;
             THREADS) [[ "$value" =~ ^[0-9]+$ && "$value" -ge 1 && "$value" -le "$(nproc)" ]] || die "THREADS must be 1-$(nproc)" ;;
             PARALLEL) [[ "$value" =~ ^[0-9]+$ && "$value" -ge 1 && "$value" -le 4 ]] || die "PARALLEL must be 1-4" ;;
+            SERVER_BIN) check_server_bin "$value" ;;
             *) die "unknown key $key" ;;
         esac
         new[$key]="$value"
@@ -97,7 +122,7 @@ switch)
     backup="$CONF.previous"
     [[ -f "$CONF" ]] && cp -p "$CONF" "$backup"
     tmpconf="$(mktemp)"
-    for key in MODEL_DIR MODEL DRAFT_MODEL DRAFT_MAX DRAFT_MIN "${SPEC_KEYS[@]}" CTX THREADS PARALLEL PORT; do
+    for key in MODEL_DIR MODEL DRAFT_MODEL DRAFT_MAX DRAFT_MIN "${SPEC_KEYS[@]}" CTX THREADS PARALLEL PORT SERVER_BIN; do
         [[ -n "${new[$key]}" ]] && echo "$key=${new[$key]}"
     done > "$tmpconf"
     install -m 0644 "$tmpconf" "$CONF"; rm -f "$tmpconf"

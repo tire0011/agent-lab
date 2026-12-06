@@ -9,10 +9,17 @@
 #   extra RAM (#865). SPEC_TYPE wins when both are set. Flag names are
 #   build-specific: current llama.cpp builds removed --draft-max/--draft-min
 #   in favour of --spec-draft-n-max/--spec-draft-n-min.
+#
+# SERVER_BIN (#698) picks the server binary itself: the stock llama-server, or
+# an own build inside the build directory. An invalid value is ignored with a
+# warning so a bad conf can never keep llama-server down; nexus-llama-model
+# validates the key before writing it.
 
 set -euo pipefail
 
 CONF="${NEXUS_LLAMA_CONF:-/etc/agent-lab/llama.env}"
+BUILD_DIR="${NEXUS_LLAMA_BUILD_DIR:-/var/lib/nexus/llama-build}"
+STOCK_BIN="${NEXUS_LLAMA_STOCK_BIN:-/usr/local/bin/llama-server}"
 MODEL_DIR="/opt/local-models"
 MODEL="qwen2.5-coder-7b-instruct-q4_k_m.gguf"
 DRAFT_MODEL=""
@@ -31,6 +38,7 @@ CTX="8192"
 THREADS="2"
 PARALLEL="1"
 PORT="8080"
+SERVER_BIN=""              # #698: empty = stock binary / LLAMA_SERVER_BIN
 
 if [[ -r "$CONF" ]]; then
     while IFS='=' read -r key value; do
@@ -53,6 +61,7 @@ if [[ -r "$CONF" ]]; then
             THREADS) THREADS="$value" ;;
             PARALLEL) PARALLEL="$value" ;;
             PORT) PORT="$value" ;;
+            SERVER_BIN) SERVER_BIN="$value" ;;
         esac
     done < <(grep -E '^[A-Z_]+=' "$CONF")
 fi
@@ -90,4 +99,16 @@ elif [[ -n "$DRAFT_MODEL" ]]; then
         echo "nexus-llama-start: draft model $MODEL_DIR/$DRAFT_MODEL not found, starting without speculative decoding" >&2
     fi
 fi
-exec "${LLAMA_SERVER_BIN:-$(command -v llama-server)}" "${args[@]}"
+# Server binary: a valid SERVER_BIN from the conf (#698) wins; anything else
+# falls back to the unit's LLAMA_SERVER_BIN, then to the stock binary in PATH.
+server_bin="${LLAMA_SERVER_BIN:-$(command -v llama-server)}"
+if [[ -n "$SERVER_BIN" ]]; then
+    resolved="$(realpath -m "$SERVER_BIN" 2>/dev/null || true)"
+    if [[ -n "$resolved" && -f "$resolved" && -x "$resolved" \
+          && ( "$resolved" == "$(realpath -m "$STOCK_BIN")" || "$resolved" == "$(realpath -m "$BUILD_DIR")"/* ) ]]; then
+        server_bin="$resolved"
+    else
+        echo "nexus-llama-start: ignoring invalid SERVER_BIN=$SERVER_BIN (must be $STOCK_BIN or inside $BUILD_DIR)" >&2
+    fi
+fi
+exec "$server_bin" "${args[@]}"
