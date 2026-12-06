@@ -739,19 +739,27 @@ takes a long time on 2 vCPU, so run it only while no experiment is active.
 Build dependencies come from `install_tool` (`build-essential`, `cmake`,
 `git`, `pkg-config`, `libopenblas-dev`).
 
-Switching the binary goes through the usual key, and only the stock binary or
-a file inside the build directory is accepted (symlinks are resolved, so a
-link cannot point outside):
+Each build fetches the exact upstream tag, checks out its commit in a fresh
+directory, and records the tag and commit after `llama-server --version`
+succeeds. The build prints the candidate's path. Older candidates remain
+available for rollback, and `check` lists published binaries without executing
+them.
 
-    sudo nexus-llama-model switch SERVER_BIN=/var/lib/nexus/llama-build/build/bin/llama-server
+Pass the printed path as `SERVER_BIN`. The switch and launcher accept the
+stock binary or a canonical path inside the build directory.
+
+    sudo nexus-llama-model switch SERVER_BIN=/var/lib/nexus/llama-build/candidate.XXXXXX/build/bin/llama-server
     sudo nexus-llama-model switch SERVER_BIN=                  # back to stock
     # or via the controller: llama_model_switch server_bin=...
 
-`SERVER_BIN` is persisted in `/etc/agent-lab/llama.env`; `nexus-llama-start`
-execs it after re-validating it and falls back to the stock binary with a
-warning if it is invalid, so a bad value can never keep llama-server down. A
-switch to a binary that does not start is rolled back like any other unhealthy
-switch. Measure stock vs own build on the same fixed hunk replays and
+The helper serializes switches and atomically replaces `/etc/agent-lab/llama.env`.
+It verifies both the health endpoint and the running executable. If a candidate
+fails to launch or become healthy, the helper restores the previous
+configuration and checks that its server is healthy. A subsequent switch first
+recovers any interrupted transaction recorded in `llama.env.pending` and exits
+with the recovery result. Retry the requested switch after recovery succeeds.
+
+Measure stock vs own build on the same fixed hunk replays and
 `scripts/bench_local_speed.py` (prompt/generation tok/s, pass rate, wall time)
 and keep the own build only if it is clearly better; post the numbers as a
 comment on issue #698.

@@ -16,7 +16,7 @@
 # is refused during an experiment anyway).
 #
 # After a successful build, switch with:
-#   llama_model_switch server_bin=/var/lib/nexus/llama-build/build/bin/llama-server
+#   llama_model_switch server_bin=<path printed by the build>
 # and measure against the stock binary (scripts/bench_local_speed.py, hunk
 # replay, scripts/local_model_bakeoff.py). Roll back with:
 #   llama_model_switch server_bin=
@@ -24,13 +24,9 @@
 set -euo pipefail
 
 BUILD_ROOT="${NEXUS_LLAMA_BUILD_DIR:-/var/lib/nexus/llama-build}"
-SRC_DIR="$BUILD_ROOT/src"
-BUILD_DIR="$BUILD_ROOT/build"
-SERVER_BIN_PATH="$BUILD_DIR/bin/llama-server"
 REPO_URL="${LLAMA_CPP_REPO:-https://github.com/ggml-org/llama.cpp.git}"
 # Same disk floor as the nexus-llama-model guardrails: 12 GiB free (#698).
 MIN_FREE_BYTES="${NEXUS_LLAMA_BUILD_MIN_FREE_BYTES:-12884901888}"
-TAG_FILE="$BUILD_ROOT/llama-cpp-tag"
 TAG_RE='^[A-Za-z0-9][A-Za-z0-9_.-]{0,60}$'
 
 log() { echo "[build-own-llama-cpp] $*"; }
@@ -50,38 +46,55 @@ check_disk() {
     echo "free_bytes=$free min_free_bytes=$MIN_FREE_BYTES"
 }
 
+check_root() {
+    local resolved
+    IFS= read -r -d '' resolved < <(realpath -mz -- "$BUILD_ROOT")
+    [[ "$resolved" == "$BUILD_ROOT" ]] || die "build root must be a canonical path"
+}
+
 case "${1:-build}" in
 check)
+    check_root
     echo "build_root=$BUILD_ROOT"
     check_disk
-    if [[ -f "$TAG_FILE" ]]; then echo "tag=$(cat "$TAG_FILE")"; else echo "tag=(none)"; fi
-    if [[ -x "$SERVER_BIN_PATH" ]]; then
-        echo "binary=present path=$SERVER_BIN_PATH"
-        "$SERVER_BIN_PATH" --version 2>&1 | head -1 || true
-    else
-        echo "binary=missing path=$SERVER_BIN_PATH"
-    fi
+    found=false
+    for release in "$BUILD_ROOT"/candidate.*/release; do
+        [[ -f "$release" && ! -L "$release" ]] || continue
+        path="${release%/*}/build/bin/llama-server"
+        IFS= read -r -d '' resolved < <(realpath -ez -- "$path") || continue
+        [[ "$resolved" == "$path" && -f "$path" && -x "$path" ]] || continue
+        printf 'binary=present path=%s\n' "$path"
+        found=true
+    done
+    "$found" || echo "binary=missing (no verified candidate)"
     ;;
 build)
     tag="${LLAMA_CPP_TAG:-}"
     [[ "$tag" =~ $TAG_RE ]] || die "set LLAMA_CPP_TAG to a pinned llama.cpp release tag (e.g. b6123)"
-    [[ "$(id -un)" != "root" ]] || die "run as the agent user, not root - the build dir must stay agent-owned"
+    [[ "$(id -u)" != 0 ]] || die "run as the agent user, not root"
     for tool in git cmake; do
         command -v "$tool" >/dev/null 2>&1 || die "$tool not found - install build dependencies via install_tool first"
     done
     pkg-config --exists openblas 2>/dev/null || ls /usr/lib/*/libopenblas* /usr/lib/libopenblas* >/dev/null 2>&1 \
         || die "OpenBLAS not found - install libopenblas-dev via install_tool first"
+    check_root
+    mkdir -p -- "$BUILD_ROOT"
+    exec 9>"$BUILD_ROOT/.build.lock"
+    flock -n 9 || die "another llama.cpp build is in progress"
     check_disk
-    mkdir -p "$BUILD_ROOT"
-    if [[ -d "$SRC_DIR/.git" ]]; then
-        log "updating existing checkout in $SRC_DIR to tag $tag"
-        git -C "$SRC_DIR" fetch --depth=1 origin "$tag"
-        git -C "$SRC_DIR" checkout -q "$tag"
-    else
-        log "cloning $REPO_URL tag $tag into $SRC_DIR"
-        git clone --depth=1 --branch "$tag" "$REPO_URL" "$SRC_DIR"
-    fi
-    echo "$tag" > "$TAG_FILE"
+
+    # Keep CMake's build directory at its final path for shared-library lookup.
+    # A release marker publishes the candidate only after verification.
+    candidate="$(mktemp -d "$BUILD_ROOT/candidate.XXXXXX")"
+    trap '[[ -f "$candidate/release" ]] || rm -rf -- "$candidate"' EXIT
+    trap 'exit 1' HUP INT TERM
+    SRC_DIR="$candidate/src"
+    BUILD_DIR="$candidate/build"
+    SERVER_BIN_PATH="$BUILD_DIR/bin/llama-server"
+    git init -q "$SRC_DIR"
+    git -C "$SRC_DIR" fetch --no-tags --depth=1 -- "$REPO_URL" "refs/tags/$tag:refs/tags/$tag"
+    commit="$(git -C "$SRC_DIR" rev-parse --verify "refs/tags/$tag^{commit}")"
+    git -C "$SRC_DIR" checkout -q --detach "$commit"
     log "configuring (GGML_NATIVE=ON = -march=native, OpenBLAS, CPU-only)"
     cmake -S "$SRC_DIR" -B "$BUILD_DIR" \
         -DGGML_NATIVE=ON \
@@ -91,9 +104,11 @@ build)
         -DCMAKE_BUILD_TYPE=Release
     log "building llama-server with $(nproc) jobs - this takes a long time on 2 vCPU"
     cmake --build "$BUILD_DIR" --config Release -j "$(nproc)" --target llama-server
-    [[ -x "$SERVER_BIN_PATH" ]] || die "build finished but $SERVER_BIN_PATH is missing"
+    [[ -f "$SERVER_BIN_PATH" && -x "$SERVER_BIN_PATH" ]] || die "missing executable: $SERVER_BIN_PATH"
+    timeout -k 1 15 "$SERVER_BIN_PATH" --version
+    printf 'tag=%s\ncommit=%s\n' "$tag" "$commit" > "$candidate/release.tmp"
+    mv -T -- "$candidate/release.tmp" "$candidate/release"
     log "built $SERVER_BIN_PATH"
-    "$SERVER_BIN_PATH" --version 2>&1 | head -1 || true
     log "next: llama_model_switch server_bin=$SERVER_BIN_PATH, then bench; rollback: llama_model_switch server_bin="
     ;;
 *)

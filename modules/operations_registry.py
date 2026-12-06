@@ -1211,7 +1211,8 @@ class OperationsRegistry:
             if text and not pattern.fullmatch(text):
                 raise OperationValidationError(f"llama_model_switch: ungültiger Wert für {key}.")
             pairs.append(f"{_LLAMA_SWITCH_KEYS[key]}={text}")
-        result = self._run_command([*LLAMA_MODEL_COMMAND, "switch", *pairs], timeout=300)
+        # Allow two bounded restarts and health windows, including rollback.
+        result = self._run_command([*LLAMA_MODEL_COMMAND, "switch", *pairs], timeout=600)
         result.operation = "llama_model_switch"
         return result
 

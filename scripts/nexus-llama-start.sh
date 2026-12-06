@@ -11,9 +11,8 @@
 #   in favour of --spec-draft-n-max/--spec-draft-n-min.
 #
 # SERVER_BIN (#698) picks the server binary itself: the stock llama-server, or
-# an own build inside the build directory. An invalid value is ignored with a
-# warning so a bad conf can never keep llama-server down; nexus-llama-model
-# validates the key before writing it.
+# an own build inside the build directory. An invalid explicit selection fails
+# startup so the switch can restore the previous configuration.
 
 set -euo pipefail
 
@@ -99,16 +98,24 @@ elif [[ -n "$DRAFT_MODEL" ]]; then
         echo "nexus-llama-start: draft model $MODEL_DIR/$DRAFT_MODEL not found, starting without speculative decoding" >&2
     fi
 fi
-# Server binary: a valid SERVER_BIN from the conf (#698) wins; anything else
-# falls back to the unit's LLAMA_SERVER_BIN, then to the stock binary in PATH.
-server_bin="${LLAMA_SERVER_BIN:-$(command -v llama-server)}"
-if [[ -n "$SERVER_BIN" ]]; then
-    resolved="$(realpath -m "$SERVER_BIN" 2>/dev/null || true)"
-    if [[ -n "$resolved" && -f "$resolved" && -x "$resolved" \
-          && ( "$resolved" == "$(realpath -m "$STOCK_BIN")" || "$resolved" == "$(realpath -m "$BUILD_DIR")"/* ) ]]; then
-        server_bin="$resolved"
-    else
-        echo "nexus-llama-start: ignoring invalid SERVER_BIN=$SERVER_BIN (must be $STOCK_BIN or inside $BUILD_DIR)" >&2
+# Keep the environment default when no explicit selection was made.
+if [[ -z "$SERVER_BIN" ]]; then
+    server_bin="${LLAMA_SERVER_BIN:-$(command -v llama-server)}"
+else
+    if [[ "$SERVER_BIN" =~ ^/[A-Za-z0-9_./-]{0,255}$ && "$SERVER_BIN" != *..* &&
+          -f "$SERVER_BIN" && -x "$SERVER_BIN" ]]; then
+        if [[ "$SERVER_BIN" == "$STOCK_BIN" ]]; then
+            exec "$SERVER_BIN" "${args[@]}"
+        fi
+        if [[ "$SERVER_BIN" == "$BUILD_DIR"/* ]] &&
+           { exec 8<"$SERVER_BIN"; } &&
+           IFS= read -r -d '' resolved < <(readlink -z -- /proc/self/fd/8) &&
+           [[ "$resolved" == "$SERVER_BIN" && -f /proc/self/fd/8 && -x /proc/self/fd/8 ]]; then
+            # Execute the file we checked even if the build path is changed.
+            exec -a "$SERVER_BIN" /proc/self/fd/8 "${args[@]}"
+        fi
     fi
+    echo "nexus-llama-start: invalid SERVER_BIN=$SERVER_BIN" >&2
+    exit 2
 fi
 exec "$server_bin" "${args[@]}"

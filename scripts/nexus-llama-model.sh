@@ -50,21 +50,74 @@ check_spec_number() { # key value max
     [[ "$2" =~ ^[0-9]+$ && "$2" -ge 1 && "$2" -le "$3" ]] || die "$1 must be 1-$3"
 }
 
-check_server_bin() { # value — empty means the stock binary (#698)
-    local value="$1" resolved stock_real build_real
+check_server_bin() {
+    local value="$1" resolved
     [[ -z "$value" ]] && return 0
-    [[ "$value" == /* && "$value" != *..* ]] || die "SERVER_BIN must be an absolute path without '..'"
+    [[ "$value" =~ ^/[A-Za-z0-9_./-]{0,255}$ && "$value" != *..* ]] \
+        || die "SERVER_BIN must be a single absolute path without '..'"
     [[ -f "$value" && -x "$value" ]] || die "SERVER_BIN must be an existing executable file: $value"
-    # realpath resolves symlinks, so a link inside the build dir cannot
-    # smuggle in a binary from outside.
-    resolved="$(realpath "$value")"
-    stock_real="$(realpath -m "$STOCK_BIN")"
-    build_real="$(realpath -m "$BUILD_DIR")"
-    [[ "$resolved" == "$stock_real" || "$resolved" == "$build_real"/* ]] \
-        || die "SERVER_BIN must be $STOCK_BIN or a binary inside $BUILD_DIR"
+    [[ "$value" == "$STOCK_BIN" ]] && return 0
+    IFS= read -r -d '' resolved < <(realpath -ez -- "$value") || die "cannot resolve SERVER_BIN"
+    # Require the canonical path to equal the supplied path, including the
+    # build root itself. Never trust a symlink in the agent-writable tree.
+    [[ "$value" == "$BUILD_DIR"/* && "$resolved" == "$value" ]] \
+        || die "SERVER_BIN must be $STOCK_BIN or a canonical path inside $BUILD_DIR"
 }
 
 conf_get() { grep -E "^$1=" "$CONF" 2>/dev/null | tail -1 | cut -d= -f2- || true; }
+
+restart_and_verify() {
+    local port="$1" binary="$2" identity="$3" remaining pid running
+    timeout -k 1 95 systemctl restart llama-server || return 1
+    local deadline=$((SECONDS + HEALTH_WAIT))
+    while (( (remaining = deadline - SECONDS) > 0 )); do
+        if curl -q --noproxy '*' -fs --max-time "$((remaining < 2 ? remaining : 2))" \
+            "http://127.0.0.1:$port/health" >/dev/null 2>&1 &&
+            pid="$(timeout -k 1 2 systemctl show -p MainPID --value llama-server)" &&
+            [[ "$pid" =~ ^[1-9][0-9]*$ ]] &&
+            running="$(stat -Lc '%d:%i' "/proc/$pid/exe" 2>/dev/null)" &&
+            [[ "$running" == "$identity" && -x "$binary" ]]; then
+            return 0
+        fi
+        (( SECONDS < deadline )) && sleep 1
+    done
+    return 1
+}
+
+rollback() {
+    local port binary identity
+    # Keep the journal until recovery is verified, even if recovery itself
+    # is interrupted. Copy then rename so readers always see a whole file.
+    if [[ -d "$pending" ]]; then
+        rm -f -- "$CONF" || return 1
+    else
+        cp -p -- "$pending" "$tmpconf" &&
+            mv -fT -- "$tmpconf" "$CONF" || return 1
+    fi
+    port="$(conf_get PORT)"
+    binary="$(conf_get SERVER_BIN)"
+    binary="${binary:-$STOCK_BIN}"
+    identity="$(stat -Lc '%d:%i' -- "$binary")" || return 1
+    restart_and_verify "${port:-8080}" "$binary" "$identity" &&
+        rm -d -- "$pending"
+}
+
+finish_switch() {
+    local status=$?
+    trap - EXIT
+    trap '' HUP INT TERM
+    if [[ -e "$pending" ]]; then
+        if rollback; then
+            echo "rolled back: previous llama-server verified healthy" >&2
+            status=4
+        else
+            echo "rollback incomplete: previous llama-server recovery could not be verified" >&2
+            status=5
+        fi
+    fi
+    rm -f -- "$tmpconf"
+    exit "$status"
+}
 
 case "${1:-}" in
 list)
@@ -94,12 +147,23 @@ download)
 switch)
     shift
     [[ $# -ge 1 ]] || die "usage: switch KEY=VALUE ..."
+    exec 9>"$CONF.lock"
+    flock -n 9 || die "another llama-server switch is in progress"
+    pending="$CONF.pending"
+    tmpconf="$(mktemp "${CONF}.tmp.XXXXXX")"
+    trap finish_switch EXIT
+    trap 'exit 1' HUP INT TERM
+    # An uncatchable interruption leaves the journal for the next switch.
+    if [[ -e "$pending" ]]; then
+        exit 4
+    fi
     declare -A new
     for key in MODEL_DIR MODEL DRAFT_MODEL DRAFT_MAX DRAFT_MIN "${SPEC_KEYS[@]}" CTX THREADS PARALLEL PORT SERVER_BIN; do
         new[$key]="$(conf_get "$key")"
     done
     new[MODEL_DIR]="${new[MODEL_DIR]:-$MODEL_DIR}"
     for pair in "$@"; do
+        [[ "$pair" == *=* ]] || die "expected KEY=VALUE"
         key="${pair%%=*}"; value="${pair#*=}"
         case "$key" in
             MODEL) [[ "$value" =~ $NAME_RE && -f "$MODEL_DIR/$value" ]] || die "MODEL must be a downloaded .gguf in $MODEL_DIR" ;;
@@ -114,35 +178,31 @@ switch)
             CTX) [[ "$value" =~ ^[0-9]+$ && "$value" -ge 512 && "$value" -le 65536 ]] || die "CTX must be 512-65536" ;;
             THREADS) [[ "$value" =~ ^[0-9]+$ && "$value" -ge 1 && "$value" -le "$(nproc)" ]] || die "THREADS must be 1-$(nproc)" ;;
             PARALLEL) [[ "$value" =~ ^[0-9]+$ && "$value" -ge 1 && "$value" -le 4 ]] || die "PARALLEL must be 1-4" ;;
-            SERVER_BIN) check_server_bin "$value" ;;
+            SERVER_BIN) ;; # Validate the final effective selection below.
             *) die "unknown key $key" ;;
         esac
         new[$key]="$value"
     done
-    backup="$CONF.previous"
-    [[ -f "$CONF" ]] && cp -p "$CONF" "$backup"
-    tmpconf="$(mktemp)"
+    check_server_bin "${new[SERVER_BIN]}"
+    binary="${new[SERVER_BIN]:-$STOCK_BIN}"
+    identity="$(stat -Lc '%d:%i' -- "$binary")"
     for key in MODEL_DIR MODEL DRAFT_MODEL DRAFT_MAX DRAFT_MIN "${SPEC_KEYS[@]}" CTX THREADS PARALLEL PORT SERVER_BIN; do
-        [[ -n "${new[$key]}" ]] && echo "$key=${new[$key]}"
-    done > "$tmpconf"
-    install -m 0644 "$tmpconf" "$CONF"; rm -f "$tmpconf"
-    port="${new[PORT]:-8080}"
-    systemctl restart llama-server
-    for _ in $(seq 1 "$HEALTH_WAIT"); do
-        if curl -fs "http://127.0.0.1:$port/health" >/dev/null 2>&1; then
-            log "switched: $*"
-            echo "switched: $*"
-            exit 0
+        if [[ -n "${new[$key]}" ]]; then
+            printf '%s=%s\n' "$key" "${new[$key]}"
         fi
-        sleep 1
-    done
-    if [[ -f "$backup" ]]; then
-        cp -p "$backup" "$CONF"
-        systemctl restart llama-server
+    done > "$tmpconf"
+    chmod 0644 "$tmpconf"
+    if [[ -e "$CONF" ]]; then
+        ln -- "$CONF" "$pending"
+    else
+        # An empty journal directory records that the launcher used defaults.
+        mkdir -- "$pending"
     fi
-    log "switch rolled back, llama-server not healthy: $*"
-    echo "rolled back: llama-server did not become healthy with: $*" >&2
-    exit 4
+    mv -fT -- "$tmpconf" "$CONF"
+    restart_and_verify "${new[PORT]:-8080}" "$binary" "$identity" || exit 4
+    rm -d -- "$pending"
+    log "switched: $*"
+    echo "switched: $*"
     ;;
 *)
     die "usage: list | download <owner/repo> <file.gguf> | switch KEY=VALUE ..."
