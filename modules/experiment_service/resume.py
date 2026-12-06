@@ -145,6 +145,7 @@ def _stage_worktree(worktree_path: str, base_commit_sha: str | None, elog: Any) 
     HEAD) cover the whole implementation. Afterwards every uncommitted change
     - including untracked files - is staged with one ``git add -A`` (#927
     review finding: a snapshot that drops them would verify an empty diff).
+    Adoption can then validate the staged diff and commit the verified content.
 
     Every failing step - including ``git rev-parse``, ``git reset``, ``git
     status`` and a partial/failed ``git add -A`` - raises
@@ -169,9 +170,15 @@ def _stage_worktree(worktree_path: str, base_commit_sha: str | None, elog: Any) 
 
 
 def _fail_resume(service: Any, experiment_id: str, now_iso: str, error: str) -> None:
-    """Persist the terminal failure of a claimed resume (claim stays in place)."""
-    if service.get_experiment(experiment_id).status == STATUS_VERIFYING:
-        service._force_status(experiment_id, STATUS_FAILED, ended_at=now_iso, error=error)
+    """Record the failure only while the claim still owns the verifying status."""
+    if not service._force_status(
+        experiment_id, STATUS_FAILED, expected_status=STATUS_VERIFYING, ended_at=now_iso, error=error,
+    ):
+        logger.warning(
+            "Resume failure of experiment %s not recorded: row is no longer eligible "
+            "for the verifying-to-failed transition",
+            experiment_id,
+        )
 
 
 def resume_interrupted(
@@ -189,7 +196,16 @@ def resume_interrupted(
         phase = "preparation" if isinstance(exc, ResumePreparationError) else "verification"
         error = f"resume_interrupted: {phase} failed: {type(exc).__name__}: {exc}"[:1000]
         logger.warning("Resume of experiment %s failed: %s", experiment_id, error)
-        _fail_resume(service, experiment_id, now_iso, error)
+        try:
+            _fail_resume(service, experiment_id, now_iso, error)
+        except Exception as fail_exc:  # noqa: BLE001 - #932: log, then let the tick see it
+            # The claim still prevents a loop; the row stays in its prior
+            # status and the tick caller logs/alerts on the propagated error.
+            logger.warning(
+                "Could not record the resume failure of experiment %s: %s",
+                experiment_id, fail_exc,
+            )
+            raise
     return experiment_id
 
 

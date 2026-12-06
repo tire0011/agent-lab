@@ -528,8 +528,8 @@ def _resume_before_planning(service):
         now = datetime.now(timezone.utc)
         try:
             resumed_id = resume_interrupted(experiment_service, now, repository=service._repository)
-        except Exception as exc:  # noqa: BLE001 - a claim may already be durable
-            logger.warning("could not finish an interrupted experiment resume: %s", exc)
+        except Exception:  # noqa: BLE001 - a claim may already be durable
+            logger.exception("could not finish an interrupted experiment resume")
             return InitiativeDecision("error", detail="interrupted experiment resume failed")
         if resumed_id is not None:
             with experiment_service._lock:

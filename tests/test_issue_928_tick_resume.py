@@ -14,13 +14,14 @@ import sqlite3
 import subprocess
 import tempfile
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import nexus_tick
+from modules.experiment_adoption_service import ExperimentAdoptionService
 from modules.experiment_service.resume import resume_interrupted
 from modules import nexus_status_issue
 from modules.experiment_service import (
@@ -490,11 +491,31 @@ class TickResumeTests(_ResumeTickFixture):
     def test_failed_status_write_keeps_claim_busy_and_recovers_on_the_next_tick(self):
         self._feature()
         experiment_id = self._park()
-        verify = self._fake_verify(STATUS_SUCCEEDED)
         gh = GhFake()
+        self.service._conn.execute("PRAGMA busy_timeout = 0")
 
-        with patch.object(self.service, "_force_status", side_effect=sqlite3.OperationalError("locked")):
-            self.assertEqual(self._tick(gh), 1)
+        with closing(sqlite3.connect(self.db_path)) as writer:
+            def crash_verifier(*args, **kwargs):
+                writer.execute("BEGIN IMMEDIATE")
+                raise RuntimeError("verifier crashed")
+
+            force_status = self.service._force_status
+
+            def release_lock_after_write_attempt(*args, **kwargs):
+                try:
+                    return force_status(*args, **kwargs)
+                finally:
+                    writer.rollback()
+
+            verify = MagicMock(side_effect=crash_verifier)
+            self.service._verify = verify
+            with (
+                patch.object(self.service, "_force_status", side_effect=release_lock_after_write_attempt),
+                self.assertLogs("nexus_tick", level="ERROR") as logs,
+            ):
+                self.assertEqual(self._tick(gh), 1)
+        self.assertIn("could not finish an interrupted experiment resume", logs.output[0])
+        self.assertIn("sqlite3.OperationalError: database is locked", logs.output[0])
         self.assertEqual(self._row(experiment_id)["status"], STATUS_VERIFYING)
         self.assertEqual(self._row(experiment_id)["resume_count"], 1)
         self.assertEqual(self.service.mark_interrupted_experiments_failed(), [])
@@ -578,14 +599,26 @@ class TickResumeTests(_ResumeTickFixture):
         self.assertEqual(gh.posted, [])
 
     def test_crash_during_preparation_does_not_retry_it(self):
+        from modules.experiment_service import resume
+
         self._feature()
+        _git(self.worktree, "add", "-A")
+        _git(self.worktree, *_CID, "-m", "worker commit")
         experiment_id = self._park()
         verify = self._fake_verify(STATUS_SUCCEEDED)
         gh = GhFake()
+        git_step = resume._git_step
 
-        with patch("modules.experiment_service.resume._stage_worktree", side_effect=KeyboardInterrupt):
+        def interrupt_before_add(args, *rest):
+            if args[0] == "add":
+                raise KeyboardInterrupt
+            return git_step(args, *rest)
+
+        with patch.object(resume, "_git_step", side_effect=interrupt_before_add):
             with self.assertRaises(KeyboardInterrupt):
                 self._tick(gh)
+        self.assertEqual(_git(self.worktree, "rev-parse", "HEAD"), self.base_sha)
+        self.assertEqual(_git(self.worktree, "status", "--short"), "?? feature.py")
         self.assertEqual(self._row(experiment_id)["status"], STATUS_VERIFYING)
         self.assertEqual(self._events(experiment_id), [])
 
@@ -593,6 +626,43 @@ class TickResumeTests(_ResumeTickFixture):
         self.assertEqual([e["message"] for e in self._events(experiment_id)], ["outcome=failed"])
         verify.assert_not_called()
         self.assertEqual(self.controller.issues, [])
+
+    def test_tick_resume_leaves_staged_worker_changes_ready_for_adoption(self):
+        self._feature()
+        _git(self.worktree, "add", "-A")
+        _git(self.worktree, *_CID, "-m", "worker commit")
+        worker_tree = _git(self.worktree, "rev-parse", "HEAD^{tree}")
+        experiment_id = self._park()
+
+        def verify(experiment_id, worktree_path, elog, **kwargs):
+            stat, _, diff_issue = self.service._verification_diff(worktree_path, elog)
+            self.assertFalse(diff_issue)
+            self.service._force_status(
+                experiment_id, STATUS_SUCCEEDED, ended_at=NOW.isoformat(),
+                git_status=_git(self.worktree, "status", "--short"),
+                diff_stat=stat,
+                quality_evaluation_json=json.dumps(
+                    {"outcome": "pass", "changed_files": ["feature.py"]}
+                ),
+            )
+            return self.service.get_experiment(experiment_id)
+
+        self.service._verify = MagicMock(side_effect=verify)
+        gh = GhFake()
+        self.assertEqual(self._tick(gh), 0)
+        self.assertEqual(self._tick(gh), 0)
+        self.service._verify.assert_called_once()
+        self.assertEqual(_git(self.worktree, "rev-parse", "HEAD"), self.base_sha)
+        self.assertEqual(_git(self.worktree, "status", "--short"), "A  feature.py")
+
+        adoption = ExperimentAdoptionService(
+            experiment_service=self.service, db_path=self.db_path, repo_root=self.repo_root,
+        )
+        self.addCleanup(adoption.close)
+        validation = adoption._validate_startable(experiment_id, persist_review=False)
+        self.assertEqual(validation["actual_files"], ["feature.py"])
+        self.assertIsNone(validation["committed_commit_sha"])
+        self.assertEqual(validation["snapshot"]["tree_sha"], worker_tree)
 
     def test_restart_parks_committed_work_and_retention_keeps_it_pending(self):
         self._feature()
