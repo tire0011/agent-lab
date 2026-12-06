@@ -74,6 +74,7 @@ class CleanupMixin:
             rows = self._conn.execute(
                 "SELECT id, ended_at, worktree_path FROM experiments "
                 f"WHERE status IN ({', '.join('?' * len(_TERMINAL_STATUSES))}) "
+                "AND COALESCE(resume_pending, 0) = 0 "
                 "AND worktree_path IS NOT NULL AND worktree_path != ''",
                 _TERMINAL_STATUSES,
             ).fetchall()
@@ -103,6 +104,7 @@ class CleanupMixin:
             # candidates were listed.
             still_expired = self._conn.execute(
                 f"SELECT 1 FROM experiments e WHERE e.id = ? AND e.status IN ({terminal}) "
+                "AND COALESCE(e.resume_pending, 0) = 0 "
                 "AND NOT EXISTS (SELECT 1 FROM experiment_adoptions a "
                 f"WHERE a.experiment_id = e.id AND a.status NOT IN ({finished}))",
                 (experiment_id, *_TERMINAL_STATUSES, *_ADOPTION_TERMINAL_STATUSES),

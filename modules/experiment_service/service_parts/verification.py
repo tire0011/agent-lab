@@ -502,6 +502,7 @@ class VerificationMixin:
         self, experiment_id: str, worktree_path: str, head_diff: str,
         elog: ExperimentLogger, *, watchdog: WatchdogConfig | None = None,
         github_work_tracking: Any | None = None,
+        allow_model_calls: bool = True,
     ) -> tuple[str, str] | None:
         """Slow-machine check (#689): rerun the affected tests with clock drift.
 
@@ -622,7 +623,7 @@ class VerificationMixin:
                 )
                 # #711: only drift-only regressions reach here (no host failures,
                 # no known base drift), so a local fix may still save the run.
-                if drift_env is not None and timing_local_repair_enabled():
+                if allow_model_calls and drift_env is not None and timing_local_repair_enabled():
                     repair = self._timing_local_repair(
                         experiment_id, worktree_path, drift_only, drift_env, drift_tails,
                         tests, elog, watchdog=watchdog, host_failures=fails_without_drift,
@@ -646,7 +647,7 @@ class VerificationMixin:
         else:
             tails = dict(drift_tails)
         error = f"timing check failed closed: {result}"
-        if control is not None and fails_without_drift and tails:
+        if allow_model_calls and control is not None and fails_without_drift and tails:
             error = self._triage_timing_failures(
                 experiment_id, worktree_path, tails, sorted(paths), error, elog,
             )
@@ -1442,6 +1443,7 @@ class VerificationMixin:
         repair_iteration: int = 0,
         soft_findings_to_reviewer: bool | None = None,
         abort_on_test_stall: bool = False,
+        allow_timing_model_calls: bool = True,
     ) -> Experiment:
         if elog is None:
             elog = self.get_experiment_logger(experiment_id)
@@ -1769,6 +1771,8 @@ class VerificationMixin:
             elog.info("verifying", "tests_passed", "Verification tests passed")
             try:
                 options = {"watchdog": self._get_test_watchdog_config()} if abort_on_test_stall else {}
+                if not allow_timing_model_calls:
+                    options["allow_model_calls"] = False
                 getattr(self, "_timing_local_repairs", {}).pop(experiment_id, None)
                 timing_failure = self._run_timing_check(
                     experiment_id, worktree_path, full_diff, elog,

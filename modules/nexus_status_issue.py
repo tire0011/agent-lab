@@ -42,9 +42,10 @@ def resumed_passed_count(conn: sqlite3.Connection, now: datetime, days: int = 14
     try:
         row = conn.execute(
             "SELECT COUNT(*) FROM activity_log "
-            "WHERE event = 'experiment_resumed' AND timestamp >= ? "
-            "AND (to_status = 'succeeded' OR message LIKE '%outcome=passed%')",
-            (cutoff,),
+            "WHERE event = 'experiment_resumed' AND entity_type = 'experiment' "
+            "AND julianday(timestamp) BETWEEN julianday(?) AND julianday(?) "
+            "AND message = 'outcome=passed'",
+            (cutoff, now.isoformat()),
         ).fetchone()
     except sqlite3.Error:
         return 0

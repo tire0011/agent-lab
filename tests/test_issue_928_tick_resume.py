@@ -14,24 +14,31 @@ import sqlite3
 import subprocess
 import tempfile
 import unittest
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import nexus_tick
+from modules.experiment_service.resume import resume_interrupted
 from modules import nexus_status_issue
 from modules.experiment_service import (
+    STATUS_FAILED,
+    STATUS_IMPLEMENTING,
     STATUS_INTERRUPTED,
     STATUS_SUCCEEDED,
+    STATUS_VERIFYING,
+    ExperimentAlreadyActiveError,
     ExperimentService,
 )
-from modules.nexus_initiative import KIND_ISSUE, NexusInitiativeService
+from modules.nexus_initiative import InitiativeDecision, NexusInitiativeService
 from modules.nexus_planner import PlanChoice
 
 NOW = datetime(2026, 12, 6, 12, 0, 0, tzinfo=timezone.utc)
 ISSUE = 928
 TEST_REPOSITORY = "tire0011/agent-lab"
+_RUN = subprocess.run
 _CID = ("-c", "user.name=T", "-c", "user.email=t@t", "commit", "-q")
 
 
@@ -59,21 +66,29 @@ class GhFake:
 
     def __init__(self, comments: dict[int, list[str]] | None = None):
         self.comments = comments or {}
+        self.timeout_after_post = False
+        self.fail_lookup = False
         self.posted: list[tuple[int, str]] = []
 
     def __call__(self, argv, **kwargs):
         if argv[:3] == ["gh", "issue", "view"]:
             number = int(argv[3])
+            if self.fail_lookup:
+                raise subprocess.CalledProcessError(1, argv)
             bodies = self.comments.get(number, [])
             return SimpleNamespace(
                 returncode=0,
-                stdout=json.dumps([{"body": body} for body in bodies]),
+                stdout=json.dumps({"comments": [{"body": body} for body in bodies]}),
                 stderr="",
             )
         if argv[:3] == ["gh", "issue", "comment"]:
-            self.posted.append((int(argv[3]), argv[argv.index("--body") + 1]))
+            number, body = int(argv[3]), argv[argv.index("--body") + 1]
+            self.posted.append((number, body))
+            self.comments.setdefault(number, []).append(body)
+            if self.timeout_after_post:
+                raise subprocess.TimeoutExpired(argv, 60)
             return SimpleNamespace(returncode=0, stdout="", stderr="")
-        return SimpleNamespace(returncode=0, stdout="[]", stderr="")
+        return _RUN(argv, **kwargs)
 
 
 class RecordingController:
@@ -176,7 +191,12 @@ class _ResumeTickFixture(unittest.TestCase):
         def seeded_lister():
             issues = issue_lister() if issue_lister is not None else [base_issue]
             for issue in issues:
-                if issue.get("number") is not None:
+                from modules import issue_approvals
+
+                number = issue.get("number")
+                if number is not None and not issue_approvals.get_approval(
+                    self.service._conn, TEST_REPOSITORY, number,
+                ):
                     _approve_issue(self.db_path, issue)
             return issues
 
@@ -188,21 +208,37 @@ class _ResumeTickFixture(unittest.TestCase):
             issue_lister=seeded_lister,
             idea_lister=lambda: [],
             planner=self.planner,
+            reflection_sweep=lambda **kwargs: None,
+            lessons_sweep=lambda **kwargs: None,
             repository=TEST_REPOSITORY,
             daily_budget=5,
         )
 
-    def _park(self) -> str:
-        """One experiment row parked as interrupted/resume_pending for issue #928."""
-        exp = self.service.create_experiment(f"GitHub Issue #{ISSUE}: resume me")
+    def _park(self, goal=None, *, status=STATUS_VERIFYING, finished=True, worktree=None) -> str:
+        exp = self.service.create_experiment(goal or f"GitHub Issue #{ISSUE}: resume me")
         with self.service._conn:
             self.service._conn.execute(
-                "UPDATE experiments SET status=?, error=?, worktree_path=?, "
-                "base_commit_sha=?, resume_pending=1, resume_count=0 WHERE id=?",
-                (STATUS_INTERRUPTED, "interrupted by service restart",
-                 str(self.worktree), self.base_sha, exp.id),
+                "UPDATE experiments SET status=?, worktree_path=?, base_commit_sha=?, "
+                "implementation_ended_at=? WHERE id=?",
+                (status, str(worktree or self.worktree), self.base_sha,
+                 NOW.isoformat() if finished else None, exp.id),
             )
+        self.assertIn(exp.id, self.service.mark_interrupted_experiments_failed())
         return exp.id
+
+    def _feature(self):
+        (self.worktree / "feature.py").write_text("x = 1\n", encoding="utf-8")
+
+    def _row(self, experiment_id):
+        return self.service._conn.execute(
+            "SELECT * FROM experiments WHERE id=?", (experiment_id,)
+        ).fetchone()
+
+    def _events(self, experiment_id=None):
+        return [
+            event for event in self.service.list_activity(experiment_id=experiment_id)
+            if event["event"] == "experiment_resumed"
+        ]
 
     def _fake_verify(self, status: str) -> MagicMock:
         def verify(experiment_id, worktree_path, elog, **kwargs):
@@ -214,143 +250,291 @@ class _ResumeTickFixture(unittest.TestCase):
         self.service._verify = MagicMock(side_effect=verify)
         return self.service._verify
 
-    def _resume_and_tick(self, gh: GhFake):
-        with patch("nexus_tick.subprocess.run", new=gh):
-            resumed = nexus_tick._resume_interrupted(self.initiative, self.repo_root)
-            self.initiative.resumed_issue_numbers = resumed
-            decision = self.initiative.tick()
-        return resumed, decision
+    def _tick(self, gh, *args):
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(nexus_tick, "_build_service", return_value=self.initiative))
+            stack.enter_context(patch.object(self.initiative, "close"))
+            stack.enter_context(patch.object(nexus_tick.subprocess, "run", new=gh))
+            for name in (
+                "_reconcile_stale_claims", "_wait_for_experiments", "_retire_parked_experiments",
+                "_cleanup_expired_worktrees", "_prune_test_tmp", "_prune_old_logs", "_update_clis",
+                "_weekly_review", "_outlook", "_shadow_replay", "_notify",
+            ):
+                stack.enter_context(patch.object(nexus_tick, name))
+            for name in ("_health_check", "_stall_alarm"):
+                stack.enter_context(patch.object(nexus_tick, name, return_value=None))
+            stack.enter_context(patch("modules.main_guard.guard_main", return_value=None))
+            stack.enter_context(patch("modules.nexus_status_issue.update_for"))
+            return nexus_tick.main(["--db-path", self.db_path, "--repo-root", self.repo_root, *args])
 
 
 class TickResumeTests(_ResumeTickFixture):
-    def test_pending_row_is_resumed_and_no_new_paid_start_for_that_issue(self):
+    def setUp(self):
+        super().setUp()
+        self.capability = MagicMock(return_value=InitiativeDecision("idle"))
+        self.initiative.resume_blocked_capability = self.capability
+
+    def test_restart_produces_a_resume_and_tick_prioritizes_it_over_paid_work(self):
+        self._feature()
         experiment_id = self._park()
-        (self.worktree / "feature.py").write_text("x = 1\n", encoding="utf-8")
+        self.assertEqual(self._row(experiment_id)["status"], STATUS_INTERRUPTED)
+        self.assertEqual(self._row(experiment_id)["resume_pending"], 1)
+        self.assertEqual(self.service.mark_interrupted_experiments_failed(), [])
+        verify = self._fake_verify(STATUS_SUCCEEDED)
+        self.capability.return_value = InitiativeDecision("dispatched")
+        gh = GhFake()
+
+        with patch("modules.experiment_service.resume.resume_interrupted",
+                   wraps=resume_interrupted) as resume:
+            self.assertEqual(self._tick(gh), 0)
+            resume.assert_called_once()
+
+        verify.assert_called_once()
+        self.capability.assert_not_called()
+        self.assertEqual(self.planner.offers, [])
+        self.assertEqual(self.controller.issues, [])
+        event, = self._events(experiment_id)
+        self.assertEqual(event["message"], "outcome=passed")
+        self.assertEqual(event["to_status"], STATUS_SUCCEEDED)
+        (number, body), = gh.posted
+        self.assertEqual(number, ISSUE)
+        self.assertIn(nexus_tick._resume_marker(experiment_id), body)
+        self.assertIn("resumed after restart, no new paid start", body)
+
+    def test_no_pending_work_plans_and_dispatches_as_before(self):
+        gh = GhFake()
+        self.assertEqual(self._tick(gh), 0)
+        self.capability.assert_called_once()
+        self.assertEqual(self.controller.issues, [ISSUE])
+        self.assertEqual(self.planner.offers, [[ISSUE]])
+        self.assertEqual(gh.posted, [])
+        self.assertEqual(self._events(), [])
+
+    def test_failed_resume_excludes_only_linked_issues(self):
+        self._feature()
+        experiment_id = self._park(f"GitHub Issue #{ISSUE}: requires #929")
+        self._fake_verify("needs_review")
+        for number in (ISSUE, 929, 930):
+            _approve_issue(self.db_path, _issue(number))
+        self.initiative._issue_lister = lambda: [_issue(ISSUE), _issue(929), _issue(930)]
+        with self.service._conn:
+            self.service._conn.execute(
+                "CREATE TABLE github_issue_progress (experiment_id TEXT, issue_number INTEGER)"
+            )
+            self.service._conn.execute(
+                "INSERT INTO github_issue_progress VALUES (?, 930)", (experiment_id,),
+            )
+        gh = GhFake()
+        self.assertEqual(self._tick(gh), 0)
+        self.assertEqual(self.planner.offers, [[929]])
+        self.assertEqual(self.controller.issues, [929])
+        self.assertEqual([number for number, _ in gh.posted], [ISSUE, 930])
+        self.assertEqual([e["message"] for e in self._events(experiment_id)], ["outcome=failed"])
+
+    def test_second_tick_reconciles_accepted_comment_after_timeout(self):
+        self._feature()
+        experiment_id = self._park()
+        verify = self._fake_verify(STATUS_SUCCEEDED)
+        gh = GhFake()
+        gh.timeout_after_post = True
+
+        self.assertEqual(self._tick(gh), 0)
+        self.assertEqual(len(gh.posted), 1)
+        self.assertIsNone(self._row(experiment_id)["resume_comments_delivered"])
+        self.assertEqual(self._tick(gh), 0)
+
+        self.assertEqual(self._row(experiment_id)["resume_comments_delivered"], 1)
+        self.assertEqual(len(gh.posted), 1)
+        self.assertEqual(len(self._events(experiment_id)), 1)
+        verify.assert_called_once()
+
+    def test_lookup_failure_defers_comment_and_other_run_marker_does_not_match(self):
+        self._feature()
+        experiment_id = self._park()
+        self._fake_verify(STATUS_SUCCEEDED)
+        gh = GhFake({ISSUE: [nexus_tick._resume_marker("another-experiment")]})
+        gh.fail_lookup = True
+        self.assertEqual(self._tick(gh), 0)
+        self.assertEqual(gh.posted, [])
+        self.assertIsNone(self._row(experiment_id)["resume_comments_delivered"])
+
+        gh.fail_lookup = False
+        self.assertEqual(self._tick(gh), 0)
+        self.assertEqual(len(gh.posted), 1)
+        self.assertIn(nexus_tick._resume_marker(experiment_id), gh.posted[0][1])
+
+    def test_activity_insert_failure_retries_reporting_without_verification(self):
+        from modules.run_store import insert_activity
+
+        self._feature()
+        experiment_id = self._park()
         verify = self._fake_verify(STATUS_SUCCEEDED)
         gh = GhFake()
 
-        resumed, decision = self._resume_and_tick(gh)
+        def fail_resume_event(conn, **kwargs):
+            if kwargs["event"] == "experiment_resumed":
+                raise sqlite3.OperationalError("activity insert failed")
+            return insert_activity(conn, **kwargs)
 
-        # The parked run was resumed (verified, zero coding-provider calls).
+        with patch("modules.run_store.insert_activity", side_effect=fail_resume_event):
+            self.assertEqual(self._tick(gh), 0)
+        self.assertEqual(self._events(experiment_id), [])
+        self.assertEqual(gh.posted, [])
+        self.assertEqual(self._row(experiment_id)["resume_finished_status"], STATUS_SUCCEEDED)
+
+        self.assertEqual(self._tick(gh), 0)
+        self.assertEqual(len(self._events(experiment_id)), 1)
+        self.assertEqual(len(gh.posted), 1)
         verify.assert_called_once()
-        self.assertEqual(resumed, {ISSUE})
-        self.assertEqual(self.service.get_experiment(experiment_id).status, STATUS_SUCCEEDED)
-        # The tick planned no new paid start for the same issue: the planner
-        # was never even offered it and nothing was dispatched.
-        self.assertEqual(self.planner.offers, [])
-        self.assertEqual(self.controller.issues, [])
-        self.assertNotEqual(decision.decision, "dispatched")
-        # The outcome was logged as an activity event.
-        events = [e for e in self.service.list_activity(experiment_id=experiment_id)
-                  if e["event"] == "experiment_resumed"]
-        self.assertEqual(len(events), 1)
-        self.assertEqual(events[0]["message"], "outcome=passed")
-        self.assertEqual(events[0]["to_status"], STATUS_SUCCEEDED)
-        # One marker-keyed comment went to the issue.
-        self.assertEqual(len(gh.posted), 1)
-        number, body = gh.posted[0]
-        self.assertEqual(number, ISSUE)
-        self.assertIn(nexus_tick.RESUME_MARKER, body)
-        self.assertIn("resumed after restart, no new paid start", body)
 
-    def test_failed_resume_logs_outcome_failed_and_still_blocks_the_issue(self):
+    def test_crash_after_terminal_verdict_recovers_that_verdict(self):
+        from modules.experiment_service.resume import resume_interrupted
+
+        self._feature()
         experiment_id = self._park()
-        (self.worktree / "broken.py").write_text("boom\n", encoding="utf-8")
-        self._fake_verify("needs_review")
+        verify = self._fake_verify(STATUS_SUCCEEDED)
+        # Simulate the process disappearing before any reporting code executes.
+        self.assertEqual(resume_interrupted(self.service, NOW), experiment_id)
+        self.assertEqual(self._events(experiment_id), [])
+
+        gh = GhFake()
+        self.assertEqual(self._tick(gh), 0)
+        self.assertEqual(len(gh.posted), 1)
+        self.assertEqual([e["message"] for e in self._events(experiment_id)], ["outcome=passed"])
+        verify.assert_called_once()
+
+    def test_failed_status_write_keeps_claim_busy_and_recovers_on_the_next_tick(self):
+        self._feature()
+        experiment_id = self._park()
+        verify = self._fake_verify(STATUS_SUCCEEDED)
         gh = GhFake()
 
-        resumed, decision = self._resume_and_tick(gh)
-
-        self.assertEqual(resumed, {ISSUE})
+        with patch.object(self.service, "_force_status", side_effect=sqlite3.OperationalError("locked")):
+            self.assertEqual(self._tick(gh), 1)
+        self.assertEqual(self._row(experiment_id)["status"], STATUS_VERIFYING)
+        self.assertEqual(self._row(experiment_id)["resume_count"], 1)
+        self.assertEqual(self.service.mark_interrupted_experiments_failed(), [])
         self.assertEqual(self.controller.issues, [])
-        events = [e for e in self.service.list_activity(experiment_id=experiment_id)
-                  if e["event"] == "experiment_resumed"]
-        self.assertEqual(len(events), 1)
-        self.assertEqual(events[0]["message"], "outcome=failed")
+        self.capability.assert_not_called()
+
+        self.assertEqual(self._tick(gh), 0)
+        self.assertEqual(self._row(experiment_id)["status"], STATUS_FAILED)
+        self.assertEqual([e["message"] for e in self._events(experiment_id)], ["outcome=failed"])
         self.assertEqual(len(gh.posted), 1)
+        self.assertEqual(self.controller.issues, [])
+        verify.assert_called_once()
 
-    def test_tick_without_pending_rows_behaves_as_today(self):
-        gh = GhFake()
+    def test_overlapping_tick_cannot_start_work_once_claim_is_committed(self):
+        from modules.experiment_service import resume
 
-        resumed, decision = self._resume_and_tick(gh)
-
-        # Nothing was resumed, nothing was commented, and the approved issue
-        # is planned and dispatched exactly as before.
-        self.assertEqual(resumed, set())
-        self.assertEqual(gh.posted, [])
-        self.assertEqual(decision.decision, "dispatched")
-        self.assertEqual(decision.candidate.kind, KIND_ISSUE)
-        self.assertEqual(self.controller.issues, [ISSUE])
-        self.assertEqual(self.planner.offers, [[ISSUE]])
-        events = [e for e in self.service.list_activity()
-                  if e["event"] == "experiment_resumed"]
-        self.assertEqual(events, [])
-
-    def test_comment_is_posted_once_even_when_the_tick_runs_twice(self):
+        self._feature()
         experiment_id = self._park()
-        (self.worktree / "feature.py").write_text("x = 1\n", encoding="utf-8")
         self._fake_verify(STATUS_SUCCEEDED)
         gh = GhFake()
+        original = resume._stage_worktree
+        other_initiative = self._initiative_service()
+        self.addCleanup(other_initiative.close)
 
-        with patch("nexus_tick.subprocess.run", new=gh):
-            first = nexus_tick._resume_interrupted(self.initiative, self.repo_root)
-            second = nexus_tick._resume_interrupted(self.initiative, self.repo_root)
+        def overlap(*args):
+            self.assertEqual(self._row(experiment_id)["resume_pending"], 0)
+            self.assertEqual(self._row(experiment_id)["status"], STATUS_VERIFYING)
+            self.assertIsNotNone(other_initiative.busy_reason())
+            with self.assertRaises(ExperimentAlreadyActiveError):
+                self.service.create_experiment("competing experiment", source_type="issue", source_id=str(ISSUE))
+            with patch.object(nexus_tick, "_run_tick") as second_tick:
+                self.assertEqual(nexus_tick.main([
+                    "--db-path", self.db_path, "--repo-root", self.repo_root,
+                ]), 0)
+                second_tick.assert_not_called()
+            return original(*args)
 
-        self.assertEqual(first, {ISSUE})
-        # The row was claimed once; the second tick resumes nothing.
-        self.assertEqual(second, set())
+        with patch.object(resume, "_stage_worktree", side_effect=overlap) as stage:
+            self.assertEqual(self._tick(gh), 0)
+            stage.assert_called_once()
+        self.assertEqual(self.controller.issues, [])
         self.assertEqual(len(gh.posted), 1)
-        self.assertIn(nexus_tick.RESUME_MARKER, gh.posted[0][1])
-        events = [e for e in self.service.list_activity(experiment_id=experiment_id)
-                  if e["event"] == "experiment_resumed"]
-        self.assertEqual(len(events), 1)
+        self.assertEqual(self._row(experiment_id)["status"], STATUS_SUCCEEDED)
 
-    def test_existing_marker_comment_is_not_posted_again(self):
-        self._park()
-        (self.worktree / "feature.py").write_text("x = 1\n", encoding="utf-8")
-        self._fake_verify(STATUS_SUCCEEDED)
-        gh = GhFake(comments={ISSUE: [f"{nexus_tick.RESUME_MARKER}\nold comment"]})
+    def test_pause_stale_service_and_integration_only_leave_claim_unused(self):
+        self._feature()
+        experiment_id = self._park()
+        verify = self._fake_verify(STATUS_SUCCEEDED)
+        gh = GhFake()
 
-        with patch("nexus_tick.subprocess.run", new=gh):
-            resumed = nexus_tick._resume_interrupted(self.initiative, self.repo_root)
-
-        self.assertEqual(resumed, {ISSUE})
+        with patch.object(self.initiative, "_paused", return_value=True):
+            self.assertEqual(self._tick(gh), 0)
+        with patch.object(self.initiative, "_stale_service_revisions", return_value=("old", "new")):
+            self.assertEqual(self._tick(gh), 0)
+        with patch.object(self.initiative, "controller", None):
+            self.initiative.before_planning = None
+            self.assertEqual(self._tick(gh, "--integration-only"), 0)
+        verify.assert_not_called()
+        self.capability.assert_not_called()
+        self.assertEqual(self._row(experiment_id)["resume_pending"], 1)
         self.assertEqual(gh.posted, [])
 
-    def test_main_calls_resume_once_before_planning(self):
-        service = SimpleNamespace(
-            controller=None,
-            experiment_service=None,
-            resumed_issue_numbers=None,
-            abandoned_work=lambda: [],
-            close=lambda: None,
+    def test_explicit_revocation_or_rejection_leaves_claim_unused(self):
+        from modules import issue_approvals
+
+        self._feature()
+        experiment_id = self._park()
+        verify = self._fake_verify(STATUS_SUCCEEDED)
+        gh = GhFake()
+
+        for status in ("revoked", "rejected"):
+            with self.subTest(status=status):
+                issue_approvals.record_decision(
+                    self.service._conn, repository=TEST_REPOSITORY, issue_number=ISSUE,
+                    status=status, content_hash="",
+                )
+                self.assertEqual(self._tick(gh), 0)
+                self.assertEqual(self._row(experiment_id)["resume_pending"], 1)
+        verify.assert_not_called()
+        self.assertEqual(self.controller.issues, [])
+        self.assertEqual(gh.posted, [])
+
+    def test_crash_during_preparation_does_not_retry_it(self):
+        self._feature()
+        experiment_id = self._park()
+        verify = self._fake_verify(STATUS_SUCCEEDED)
+        gh = GhFake()
+
+        with patch("modules.experiment_service.resume._stage_worktree", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self._tick(gh)
+        self.assertEqual(self._row(experiment_id)["status"], STATUS_VERIFYING)
+        self.assertEqual(self._events(experiment_id), [])
+
+        self.assertEqual(self._tick(gh), 0)
+        self.assertEqual([e["message"] for e in self._events(experiment_id)], ["outcome=failed"])
+        verify.assert_not_called()
+        self.assertEqual(self.controller.issues, [])
+
+    def test_restart_parks_committed_work_and_retention_keeps_it_pending(self):
+        self._feature()
+        _git(self.worktree, "add", "-A")
+        _git(self.worktree, *_CID, "-m", "worker commit")
+        experiment_id = self._park()
+
+        self.assertEqual(self._row(experiment_id)["resume_pending"], 1)
+        self.service.worktrees_root = str(self.root)
+        cleanup = self.service.cleanup_expired_worktrees(
+            1, now=datetime.now(timezone.utc) + timedelta(days=1),
         )
-        seen: dict = {}
+        self.assertEqual(cleanup.removed, [])
+        self.assertEqual(cleanup.errors, {})
+        self.assertTrue(self.worktree.is_dir())
 
-        def recording_tick():
-            seen["resumed_at_tick"] = service.resumed_issue_numbers
-            return SimpleNamespace(acted=False, candidate=None, decision="idle", detail="")
-
-        service.tick = recording_tick
-        with patch.object(nexus_tick, "_build_service", return_value=service), \
-                patch.object(nexus_tick, "_resume_interrupted",
-                             return_value={ISSUE}) as resume_mock, \
-                patch.object(nexus_tick, "_reconcile_stale_claims"), \
-                patch("modules.main_guard.guard_main", return_value=None), \
-                patch("modules.nexus_status_issue.update_for"), \
-                patch.object(nexus_tick, "_prune_test_tmp"), \
-                patch.object(nexus_tick, "_prune_old_logs"), \
-                patch.object(nexus_tick, "_update_clis"):
-            rc = nexus_tick.main([
-                "--db-path", str(self.root / "agent.db"),
-                "--repo-root", self.repo_root,
-                "--integration-only",
-            ])
-
-        self.assertEqual(rc, 0)
-        resume_mock.assert_called_once_with(service, self.repo_root)
-        # The resumed issues were handed to the service before tick() ran.
-        self.assertEqual(seen["resumed_at_tick"], {ISSUE})
+    def test_restart_does_not_park_unfinished_or_empty_work(self):
+        empty = self._park("empty verification")
+        self._feature()
+        unfinished = self._park("unfinished verification", finished=False)
+        retry = self._park("implementing again", status=STATUS_IMPLEMENTING)
+        nested_dir = self.worktree / "plain"
+        nested_dir.mkdir()
+        nested = self._park("not a worktree", worktree=nested_dir)
+        for experiment_id in (empty, unfinished, retry, nested):
+            self.assertEqual(self._row(experiment_id)["resume_pending"], 0)
 
 
 class ResumedCountStatusTests(unittest.TestCase):

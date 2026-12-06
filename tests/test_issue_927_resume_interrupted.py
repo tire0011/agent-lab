@@ -90,13 +90,13 @@ class _ResumeFixture(unittest.TestCase):
         _git(root, "clone", "-q", str(self.base), str(self.worktree))
 
     def _park(self, *, worktree: str | None = "default", base: object = "default",
-              resume_pending: int = 1) -> str:
+              resume_pending: int = 1, issue_number: int = 927) -> str:
         """Create one experiment row parked as interrupted/resume_pending."""
         if worktree == "default":
             worktree = str(self.worktree)
         if base == "default":
             base = self.base_sha
-        exp = self.service.create_experiment("GitHub Issue #927: resume test")
+        exp = self.service.create_experiment(f"GitHub Issue #{issue_number}: resume test")
         with self.service._conn:
             self.service._conn.execute(
                 "UPDATE experiments SET status=?, error=?, worktree_path=?, "
@@ -241,7 +241,8 @@ class ResumeInterruptedTests(_ResumeFixture):
         self.assertEqual(row["resume_pending"], 0)
         self.assertEqual(row["resume_count"], 1)
         self.assertIsNone(resume_interrupted(self.service, NOW))
-        self.service._verify.assert_not_called()
+        self.assertEqual(row["status"], STATUS_VERIFYING)
+        self.service._verify.assert_called_once()
 
     def test_two_ticks_cannot_both_claim_one_row(self) -> None:
         experiment_id = self._park()
@@ -265,7 +266,7 @@ class ResumeInterruptedTests(_ResumeFixture):
 
     def test_claim_picks_at_most_one_of_several_pending_rows(self) -> None:
         first = self._park()
-        second = self._park()
+        second = self._park(issue_number=928)
         self._fake_verify(STATUS_SUCCEEDED)
 
         claimed = resume_interrupted(self.service, NOW)
@@ -407,7 +408,7 @@ class ResumePreparationFailureTests(_ResumeFixture):
         experiment_id = self._park(worktree=str(plain))
         self._fake_verify(STATUS_SUCCEEDED)
         self.assertEqual(resume_interrupted(self.service, NOW), experiment_id)
-        self._assert_terminal_failure(experiment_id, "could not read worktree HEAD")
+        self._assert_terminal_failure(experiment_id, "could not read worktree root")
 
 
 if __name__ == "__main__":

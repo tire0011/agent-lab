@@ -382,7 +382,24 @@ def init_db(db_path: str = DEFAULT_DB_PATH) -> sqlite3.Connection:
             ON local_localizations(created_at DESC, id DESC);
         """
     )
-    _migrate_experiments_columns(conn)
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        _migrate_experiments_columns(conn)
+        # Save the first terminal verdict in the same transaction as verification.
+        # Reporting may run after a crash or after another lifecycle transition.
+        conn.execute("""
+            CREATE TRIGGER IF NOT EXISTS experiment_resume_verdict
+            AFTER UPDATE OF status ON experiments
+            WHEN OLD.resume_started_at IS NOT NULL AND OLD.resume_finished_at IS NULL
+              AND NEW.status IN ('succeeded', 'failed', 'needs_review', 'timed_out',
+                                 'cancelled', 'interrupted', 'rejected', 'retired')
+            BEGIN
+                UPDATE experiments
+                SET resume_finished_status = NEW.status,
+                    resume_finished_at = COALESCE(NEW.ended_at, NEW.resume_started_at)
+                WHERE id = NEW.id;
+            END
+        """)
     _migrate_experiment_reflections_columns(conn)
     _migrate_codex_tasks_columns(conn)
     _migrate_mailbox_messages_task_body(conn)
@@ -568,6 +585,11 @@ _EXPERIMENTS_ADDITIVE_COLUMNS = [
     # often resume_interrupted() already claimed the row (at most once).
     ("resume_pending", "INTEGER"),
     ("resume_count", "INTEGER"),
+    ("resume_started_at", "TEXT"),
+    ("resume_finished_at", "TEXT"),
+    ("resume_finished_status", "TEXT"),
+    ("resume_issues_json", "TEXT"),
+    ("resume_comments_delivered", "INTEGER"),
 ]
 
 # Same additive treatment for ``codex_tasks``: the table predates the second

@@ -312,6 +312,13 @@ class RecordsMixin:
         experiment_id = uuid.uuid4().hex
         created_at = _utcnow_iso()
 
+        from ..resume import protected_experiments
+        from .retire import linked_issue_numbers
+
+        source_issue = (
+            int(normalized_source_id) if normalized_source_type == "issue"
+            and normalized_source_id and normalized_source_id.isdigit() else issue_number
+        )
         with self._lock:
             # BEGIN IMMEDIATE reserves the writer before the SELECT: a deferred transaction would
             # start only at the INSERT, letting two instances both pass the check before either
@@ -339,6 +346,10 @@ class RecordsMixin:
                     )
                     if active is not None:
                         raise ExperimentAlreadyActiveError(active["id"], active["status"])
+                if source_issue is not None:
+                    for row in protected_experiments(self._conn):
+                        if source_issue in linked_issue_numbers(self._conn, _row_to_experiment(row)):
+                            raise ExperimentAlreadyActiveError(row["id"], row["status"])
                 self._conn.execute(
                     """
                     INSERT INTO experiments
@@ -1083,8 +1094,8 @@ class RecordsMixin:
 
         An experiment runs in a daemon thread of the ``agent-api`` process, so a restart
         kills it mid-flight and leaves its row active forever. Called once at process
-        startup, before any new experiment runs. Never resumes the work: moving to a
-        terminal status is what lets the waiting Nexus session resume and decide.
+        startup, before any new experiment runs. Park completed implementation
+        work for the initiative tick to verify once.
         Implementation/verification become ``interrupted`` (legacy ``selecting`` becomes
         ``failed``); worktrees are deliberately retained for inspection or retry.
 
@@ -1092,19 +1103,34 @@ class RecordsMixin:
         """
         with self._lock:
             rows = self._conn.execute(
-                "SELECT id, status FROM experiments WHERE status IN (?, ?, ?)",
+                "SELECT id, status, implementation_ended_at, worktree_path, base_commit_sha, "
+                "resume_count FROM experiments WHERE status IN (?, ?, ?) "
+                "AND resume_started_at IS NULL",
                 (STATUS_SELECTING, STATUS_IMPLEMENTING, STATUS_VERIFYING),
             ).fetchall()
+        from ..resume import has_resumable_work
+
         marked: list[str] = []
         for row in rows:
             # Conditional per row: a status that moved on in between is left alone.
             terminal_status = (
                 STATUS_FAILED if row["status"] == STATUS_SELECTING else STATUS_INTERRUPTED
             )
+            # Only the successful implementation-to-verification transition
+            # establishes that the paid worker finished. A retry in implementing
+            # may still carry an earlier implementation_ended_at.
+            pending = (
+                row["status"] == STATUS_VERIFYING
+                and not row["resume_count"]
+                and bool(row["implementation_ended_at"])
+                and has_resumable_work(row["worktree_path"], row["base_commit_sha"])
+            )
             if self._transition(
                 row["id"], row["status"], terminal_status,
                 ended_at=_utcnow_iso(),
                 error=_INTERRUPTED_BY_RESTART_ERROR,
+                resume_pending=int(pending),
+                worker_pgid=None,
             ):
                 # Clearing the registry also makes in-process startup reconciliation safe and prevents
                 # stale cancellation targets.
