@@ -104,3 +104,24 @@ def record_free_tier_format_failure(db_path: str, experiment_id: str, provider: 
             )
     finally:
         conn.close()
+
+
+def free_tier_format_failure_recorded(db_path: str, experiment_id: str) -> bool:
+    """Whether this experiment already recorded a free-tier format failure.
+
+    #938 part 2 uses this to allow at most one format handoff per experiment.
+    A missing database or table (nothing recorded yet) counts as False.
+    """
+    if not os.path.exists(str(db_path)):
+        return False
+    conn = sqlite3.connect(str(db_path))
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM free_tier_format_failures WHERE experiment_id = ? LIMIT 1",
+            (str(experiment_id),),
+        ).fetchone()
+    except sqlite3.Error:
+        return False
+    finally:
+        conn.close()
+    return row is not None

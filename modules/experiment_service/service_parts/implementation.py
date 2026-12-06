@@ -19,17 +19,25 @@ from modules.central_logging import ExperimentLogger, read_log_entries
 from modules.implementation_dispatch import run_dispatch
 from modules.no_changes_cause import (
     ANSWERED_WITHOUT_EDIT,
+    EDIT_FORMAT,
     NO_PUBLISHABLE,
     OTHER,
     classify,
 )
 from modules.codex_worker import CodexResult
 from modules.coding_provider import (
+    PROVIDER_LOCAL,
+    available_providers,
     build_worker,
     is_provider_overload,
     note_provider_limit,
     other_provider,
     provider_of,
+)
+from modules.free_tier_handoff import (
+    free_tier_format_failure_recorded,
+    free_tier_handoff_target,
+    record_free_tier_format_failure,
 )
 from modules.coding_worker import agent_watchdog_limits
 from modules.experiment_handover import model_written_tests_block, with_model_written_tests
@@ -59,7 +67,7 @@ from ..prompts import (
     _build_repair_implementation_prompt,
 )
 from ..text_utils import _truncate_text, _utcnow_iso
-from modules.redaction import sanitized_reason
+from modules.redaction import redact, sanitized_reason
 
 logger = logging.getLogger(__name__)
 
@@ -595,6 +603,22 @@ class ImplementationMixin:
             return self.get_experiment(experiment_id)
 
         if implementation_result.error:
+            # #938: a clean free-tier patch rejection is handed over once to a
+            # free/local coder in the same experiment instead of ending here.
+            handoff_result = self._free_tier_format_handoff_implementation(
+                experiment_id, worktree_path, elog,
+                implementation_result=implementation_result,
+                implementation_prompt=implementation_prompt,
+                implementation_provider=implementation_provider,
+                implementation_task_id=implementation_task_id,
+                github_work_tracking=github_work_tracking,
+            )
+            if handoff_result is not None:
+                # The handoff already verified; the #917 retry never stacks on it.
+                return self._repair_failed_verification(
+                    experiment_id, worktree_path, elog, handoff_result,
+                    github_work_tracking=github_work_tracking,
+                )
             checkpoint_error = self._checkpoint_interrupted_work(
                 experiment_id, worktree_path, github_work_tracking, elog
             )
@@ -865,6 +889,10 @@ class ImplementationMixin:
         cause = self._empty_diff_cause(experiment_id, error)
         if cause not in (ANSWERED_WITHOUT_EDIT, OTHER):
             return None
+        if free_tier_format_failure_recorded(self.db_path, experiment_id):
+            # #938: a free-tier format handoff already reran this experiment once;
+            # the #917 retry never stacks on top of it.
+            return None
         previous_message = str(getattr(previous_result, "final_message", "") or "")
         elog.warning(
             "implementation", "empty_diff_retry",
@@ -940,6 +968,151 @@ class ImplementationMixin:
         elog.info(
             "verifying", "verification_started",
             "Starting verification phase after the empty-diff retry (git diff + tests)",
+        )
+        return self._verify(
+            experiment_id, worktree_path, elog,
+            github_work_tracking=github_work_tracking,
+        )
+
+    def _free_tier_handoff_candidates(self) -> list[str]:
+        """The free/local providers that could take over a failed run (#938)."""
+        return [PROVIDER_LOCAL, *available_providers(db_path=self.db_path)]
+
+    def _worktree_is_clean(self, worktree_path: str, elog: ExperimentLogger) -> bool:
+        """``git status --porcelain`` is empty: no half-applied patch to untangle."""
+        proc = _run_git(
+            ["status", "--porcelain"], cwd=worktree_path, timeout=30,
+            elog=elog, phase="implementation",
+        )
+        return proc.returncode == 0 and not proc.stdout.strip()
+
+    def _free_tier_format_handoff_implementation(
+        self, experiment_id: str, worktree_path: str, elog: ExperimentLogger, *,
+        implementation_result: Any, implementation_prompt: str,
+        implementation_provider: str | None, implementation_task_id: str,
+        github_work_tracking: Any | None = None,
+    ) -> Experiment | None:
+        """#938: rerun the implementation once on a free/local coder after a
+        clean free-tier patch rejection.
+
+        When the failed implementation's recorded no-changes cause is
+        ``edit_format`` and :func:`free_tier_handoff_target` picks a free/local
+        provider (clean worktree, not ended from outside), the implementation is
+        re-dispatched once within the same experiment with stage
+        ``free_tier_handoff``. The failed coder's answer is not passed on; the
+        task only gets a one-line note. Returns the verification result of the
+        handoff run, a terminal experiment when the handoff run itself ended, or
+        None when no handoff applies. At most one handoff per experiment, and it
+        never stacks with the #917 empty-diff retry.
+        """
+        if not implementation_result.error or implementation_result.timed_out:
+            return None
+        if self._ended_from_outside(experiment_id):
+            return None
+        cause = self._empty_diff_cause(experiment_id, implementation_result.error)
+        if cause != EDIT_FORMAT:
+            return None
+        if free_tier_format_failure_recorded(self.db_path, experiment_id):
+            return None
+        target = free_tier_handoff_target(
+            implementation_provider or "",
+            implementation_result.error,
+            self._worktree_is_clean(worktree_path, elog),
+            self._ended_from_outside(experiment_id),
+            self._free_tier_handoff_candidates(),
+        )
+        if target is None:
+            return None
+        record_free_tier_format_failure(
+            self.db_path, experiment_id, implementation_provider or ""
+        )
+        redacted_answer = redact(str(getattr(implementation_result, "final_message", "") or ""))
+        elog.warning(
+            "implementation", "implementation_provider_fallback",
+            f"{implementation_provider} failed on output format; implementation "
+            f"runs once more on {target} (#938)",
+            provider=target,
+            reason="free_tier_format_failure",
+            paid_fallback_used=False,
+            previous_final_message=redacted_answer[:300],
+        )
+        note = "\n\nA free coder failed on output format; its answer is not used."
+        self._force_status(experiment_id, STATUS_IMPLEMENTING)
+        if target == PROVIDER_LOCAL:
+            worker = GuardedWorker(self.local_worker_factory(worktree_path), self.repo_root)
+        else:
+            worker = GuardedWorker(build_worker(target, db_path=self.db_path), self.repo_root)
+        self._force_status(
+            experiment_id, STATUS_IMPLEMENTING,
+            implementation_provider=target,
+        )
+        elog.info(
+            "implementation", "implementation_provider_selected",
+            f"Free-tier format handoff runs on coding agent {target}",
+            provider=target,
+        )
+        stall_seconds, max_seconds = agent_watchdog_limits()
+        live_usage, live_state = self._live_worker_usage_callback(experiment_id, elog)
+        handoff_result: CodexResult = run_dispatch(
+            self.db_path, experiment_id, worker, stage="free_tier_handoff", section_chars=0,
+            task=implementation_prompt + note,
+            working_dir=worktree_path,
+            sandbox="workspace-write",
+            timeout_seconds=max_seconds,
+            stall_seconds=stall_seconds,
+            experiment_logger=elog,
+            phase="implementation",
+            on_process=lambda process: self._track_process(experiment_id, process),
+            on_live_usage=live_usage,
+        )
+        handoff_usage_json = self._usage_after_run(
+            experiment_id, handoff_result, live_state, elog
+        )
+        if self._ended_from_outside(experiment_id):
+            return self.get_experiment(experiment_id)
+        if handoff_result.timed_out:
+            checkpoint_error = self._checkpoint_interrupted_work(
+                experiment_id, worktree_path, github_work_tracking, elog
+            )
+            self._force_status(
+                experiment_id, STATUS_TIMED_OUT,
+                ended_at=_utcnow_iso(),
+                implementation_ended_at=_utcnow_iso(),
+                implementation_task_id=implementation_task_id,
+                implementation_runtime_ms=handoff_result.runtime_ms,
+                implementation_usage_json=handoff_usage_json,
+                error="implementation phase timed out"
+                + (f" ({handoff_result.error})" if handoff_result.error else "")
+                + checkpoint_error,
+            )
+            return self.get_experiment(experiment_id)
+        if handoff_result.error:
+            checkpoint_error = self._checkpoint_interrupted_work(
+                experiment_id, worktree_path, github_work_tracking, elog
+            )
+            self._force_status(
+                experiment_id, STATUS_FAILED,
+                ended_at=_utcnow_iso(),
+                implementation_ended_at=_utcnow_iso(),
+                implementation_task_id=implementation_task_id,
+                implementation_runtime_ms=handoff_result.runtime_ms,
+                implementation_usage_json=handoff_usage_json,
+                error=handoff_result.error + checkpoint_error,
+            )
+            return self.get_experiment(experiment_id)
+        self._transition(
+            experiment_id, STATUS_IMPLEMENTING, STATUS_VERIFYING,
+            implementation_ended_at=_utcnow_iso(),
+            implementation_task_id=implementation_task_id,
+            implementation_runtime_ms=handoff_result.runtime_ms,
+            implementation_usage_json=handoff_usage_json,
+        )
+        _report_issue_progress(github_work_tracking, experiment_id, "verifying")
+        if self._ended_from_outside(experiment_id):
+            return self.get_experiment(experiment_id)
+        elog.info(
+            "verifying", "verification_started",
+            "Starting verification phase after the free-tier format handoff (git diff + tests)",
         )
         return self._verify(
             experiment_id, worktree_path, elog,
