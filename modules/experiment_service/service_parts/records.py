@@ -1008,25 +1008,60 @@ class RecordsMixin:
                 exc_info=True,
             )
 
+    @staticmethod
+    def _report_skip(
+        skip_reasons: list[str] | None, experiment_id: str, status: str, reason: str,
+    ) -> None:
+        """Record why a guarded ``_force_status`` write was skipped (#935)."""
+        if skip_reasons is not None:
+            skip_reasons.append(reason)
+        logger.warning(
+            "experiment %s: status force to %s skipped: %s", experiment_id, status, reason,
+        )
+
     def _force_status(
         self, experiment_id: str, status: str, *, expected_status: str | None = None,
-        **fields: Any,
+        skip_reasons: list[str] | None = None, **fields: Any,
     ) -> bool:
-        """Set status for bookkeeping and report whether the row was updated."""
+        """Set status for bookkeeping and report whether the row was updated.
+
+        When a guard blocks the write, the reason (which guard, and the current
+        status) is logged and - if ``skip_reasons`` is given - appended to that
+        list, so callers can surface it (#935).
+        """
         with self._lock, self._conn:
-            if expected_status is not None:
+            if expected_status is not None and not self._conn.in_transaction:
                 # Hold the SQLite write lock across the eligibility read and update.
+                # If the shared connection already has an open (implicit)
+                # transaction, it cannot be started again; the surrounding
+                # ``with self._conn`` still commits/rolls back atomically.
                 self._conn.execute("BEGIN IMMEDIATE")
             current = self._conn.execute(
                 "SELECT status, error FROM experiments WHERE id = ?", (experiment_id,)
             ).fetchone()
             if expected_status is not None and (current is None or current[0] != expected_status):
+                current_status = current[0] if current is not None else None
+                current_error = str(current[1])[:200] if current is not None and current[1] else None
+                self._report_skip(
+                    skip_reasons, experiment_id, status,
+                    f"status guard: expected {expected_status!r}, current status {current_status!r}"
+                    + (f", current error {current_error!r}" if current_error else ""),
+                )
                 return False
             if current is not None and current[0] == STATUS_CANCELLED and status != STATUS_CANCELLED:
+                self._report_skip(
+                    skip_reasons, experiment_id, status,
+                    f"cancelled guard: current status is {STATUS_CANCELLED!r}",
+                )
                 return False
             # The pipeline thread of a stalled experiment may still wake up once its worker is
             # stopped; the stall verdict stands (#400).
             if current is not None and _is_stalled(current[0], current[1]):
+                self._report_skip(
+                    skip_reasons, experiment_id, status,
+                    f"stalled guard: current status is {current[0]!r} "
+                    f"with error {str(current[1])[:200]!r}",
+                )
                 return False
             # #909 (part 2): every new 'no publishable changes' run records its
             # classified cause in the error text and as one log event. Already

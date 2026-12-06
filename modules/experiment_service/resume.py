@@ -171,13 +171,18 @@ def _stage_worktree(worktree_path: str, base_commit_sha: str | None, elog: Any) 
 
 def _fail_resume(service: Any, experiment_id: str, now_iso: str, error: str) -> None:
     """Record the failure only while the claim still owns the verifying status."""
+    skip_reasons: list[str] = []
     if not service._force_status(
-        experiment_id, STATUS_FAILED, expected_status=STATUS_VERIFYING, ended_at=now_iso, error=error,
+        experiment_id, STATUS_FAILED, expected_status=STATUS_VERIFYING, ended_at=now_iso,
+        error=error, skip_reasons=skip_reasons,
     ):
+        reason = skip_reasons[0] if skip_reasons else (
+            "row is no longer eligible for the verifying-to-failed transition"
+        )
         logger.warning(
-            "Resume failure of experiment %s not recorded: row is no longer eligible "
-            "for the verifying-to-failed transition",
+            "Resume failure of experiment %s not recorded: %s",
             experiment_id,
+            reason,
         )
 
 
