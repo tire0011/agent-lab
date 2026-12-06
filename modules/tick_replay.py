@@ -18,6 +18,7 @@ hour; when every provider in play is cooling, the start is skipped.
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 from dataclasses import dataclass, field
@@ -172,7 +173,9 @@ class Report:
     ``actual_starts`` are the finished rows that started in ``[start, end)``;
     ``simulated_starts`` the ones no policy skipped; ``saved`` the difference.
     ``lost_merges`` counts the skipped rows that ended merged. ``skips`` holds
-    the first :data:`FIRST_SKIPS` skips with their reason.
+    the first :data:`FIRST_SKIPS` skips as ``{"row": <copy of the input row>,
+    "reason": <first skip reason>, "reasons": [<all skip reasons>],
+    "merged": bool}``.
     """
 
     actual_starts: int
@@ -192,8 +195,13 @@ def replay(
 
     Rows are walked in ``started_at`` order. For each start, *history* is the
     rows that had ended by then (including rows before *start*), oldest end
-    first. The first skipping policy names the reason; every skip counts as
-    ``saved`` and, when the row ended merged, as a ``lost_merges`` too.
+    first. Every policy is asked for every start. A row any policy skips
+    counts once as ``saved`` and, when it ended merged, once under
+    ``lost_merges``. Its skip record keeps a copy of the full row, the reason
+    of the first skipping policy (in policy order) and all skip reasons.
+
+    A policy that raises propagates the error: there is no state outside this
+    call, so a failed replay leaves nothing behind and can simply be rerun.
     """
     chosen = list(policies.values()) if isinstance(policies, Mapping) else list(policies)
     start_at = _parse_time(start)
@@ -214,28 +222,29 @@ def replay(
         actual += 1
         started = row_started(row)
         history = [r for r in by_end if row_ended(r) <= started]  # type: ignore[operator]
-        reason = None
+        # Ask every policy; each skipping policy contributes its reason in
+        # policy order, so the first one is the deterministic report reason.
+        # Each call gets its own copies: a policy that mutates its input cannot
+        # change the caller's rows or what the next policy sees.
+        reasons = []
         for policy in chosen:
-            skip = _decision_reason(policy(history, row))
-            if skip is not None:
-                reason = skip
-                break
-        if reason is None:
+            reason = _decision_reason(policy([dict(r) for r in history], dict(row)))
+            if reason is not None:
+                reasons.append(reason)
+        if not reasons:
             simulated += 1
             continue
-        saved += 1
-        if row_is_merged(row):
+        saved += 1  # once per row, however many policies skipped it
+        merged = row_is_merged(row)
+        if merged:
             lost += 1
         if len(skips) < FIRST_SKIPS:
             skips.append(
                 {
-                    "started_at": started.isoformat(),  # type: ignore[union-attr]
-                    "ended_at": row_ended(row).isoformat(),  # type: ignore[union-attr]
-                    "issue": row.get("issue"),
-                    "provider": row.get("provider"),
-                    "status": row.get("status"),
-                    "merged": row_is_merged(row),
-                    "reason": reason,
+                    "row": copy.deepcopy(dict(row)),
+                    "reason": reasons[0],
+                    "reasons": reasons,
+                    "merged": merged,
                 }
             )
     return Report(
