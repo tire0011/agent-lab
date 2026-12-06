@@ -723,6 +723,47 @@ Success is `speedup.edit >= 1.4`, a negative result below 1.2; also compare
 `draft_acceptance_rate` (llama-server reports `draft_n`/`draft_n_accepted` for
 n-gram speculation too) and `memory.before`/`after`.
 
+### Own llama.cpp build as the server binary (#698)
+
+Nexus can run an own llama.cpp build instead of the stock
+`/usr/local/bin/llama-server`, tuned for this VM (`-march=native` via
+`GGML_NATIVE=ON`, OpenBLAS, CPU-only). The build lives in
+`/var/lib/nexus/llama-build` (owned by `agent`, no root-owned files) and is
+produced by:
+
+    bash scripts/build-own-llama-cpp.sh check                  # disk + build status
+    LLAMA_CPP_TAG=<pinned-release-tag> bash scripts/build-own-llama-cpp.sh
+
+The build needs the same disk floor as `nexus-llama-model` (12 GiB free) and
+takes a long time on 2 vCPU, so run it only while no experiment is active.
+Build dependencies come from `install_tool` (`build-essential`, `cmake`,
+`git`, `pkg-config`, `libopenblas-dev`).
+
+Each build fetches the exact upstream tag, checks out its commit in a fresh
+directory, and records the tag and commit after `llama-server --version`
+succeeds. The build prints the candidate's path. Older candidates remain
+available for rollback, and `check` lists published binaries without executing
+them.
+
+Pass the printed path as `SERVER_BIN`. The switch and launcher accept the
+stock binary or a canonical path inside the build directory.
+
+    sudo nexus-llama-model switch SERVER_BIN=/var/lib/nexus/llama-build/candidate.XXXXXX/build/bin/llama-server
+    sudo nexus-llama-model switch SERVER_BIN=                  # back to stock
+    # or via the controller: llama_model_switch server_bin=...
+
+The helper serializes switches and atomically replaces `/etc/agent-lab/llama.env`.
+It verifies both the health endpoint and the running executable. If a candidate
+fails to launch or become healthy, the helper restores the previous
+configuration and checks that its server is healthy. A subsequent switch first
+recovers any interrupted transaction recorded in `llama.env.pending` and exits
+with the recovery result. Retry the requested switch after recovery succeeds.
+
+Measure stock vs own build on the same fixed hunk replays and
+`scripts/bench_local_speed.py` (prompt/generation tok/s, pass rate, wall time)
+and keep the own build only if it is clearly better; post the numbers as a
+comment on issue #698.
+
 ## Known limitations
 
 - External ChatGPT direct access to project HTTP endpoint was not reliable; do not depend on this path yet.

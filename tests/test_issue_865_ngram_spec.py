@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shlex
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -129,7 +130,8 @@ class _ModelScriptHarness(unittest.TestCase):
         self.conf = self.dir / "llama.env"
         self.conf.write_text(BASE_CONF.format(models=self.models))
         self.calls = self.dir / "calls.log"
-        self._fake("systemctl", f'echo "systemctl $*" >> {self.calls}')
+        self._fake("systemctl", f'echo "systemctl $*" >> {self.calls}\n'
+                                f'if [[ "$1" == show ]]; then echo {os.getpid()}; fi')
         self._fake("logger", "true")
         self._fake("curl", (
             f'echo "curl $*" >> {self.calls}\n'
@@ -147,7 +149,7 @@ class _ModelScriptHarness(unittest.TestCase):
         full = {
             **os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}",
             "NEXUS_LLAMA_CONF": str(self.conf), "NEXUS_LLAMA_MODEL_DIR": str(self.models),
-            "NEXUS_LLAMA_HEALTH_WAIT": "2", **env,
+            "NEXUS_LLAMA_HEALTH_WAIT": "2", "NEXUS_LLAMA_STOCK_BIN": sys.executable, **env,
         }
         return subprocess.run(["bash", str(MODEL_SCRIPT), *args], env=full,
                               capture_output=True, text=True)

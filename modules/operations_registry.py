@@ -46,7 +46,13 @@ _LLAMA_SWITCH_KEYS = {"model": "MODEL", "draft_model": "DRAFT_MODEL", "draft_max
                       "spec_ngram_mod_n_max": "SPEC_NGRAM_MOD_N_MAX", "spec_ngram_mod_n_match": "SPEC_NGRAM_MOD_N_MATCH",
                       "spec_ngram_simple_size_n": "SPEC_NGRAM_SIMPLE_SIZE_N",
                       "spec_ngram_simple_size_m": "SPEC_NGRAM_SIMPLE_SIZE_M",
-                      "spec_ngram_simple_min_hits": "SPEC_NGRAM_SIMPLE_MIN_HITS"}
+                      "spec_ngram_simple_min_hits": "SPEC_NGRAM_SIMPLE_MIN_HITS",
+                      "server_bin": "SERVER_BIN"}
+# SERVER_BIN (#698) is an absolute path, so it may contain slashes; the other
+# switch values never may.
+_LLAMA_SWITCH_PATH_KEYS = {"server_bin"}
+_LLAMA_SWITCH_VALUE_RE = re.compile(r"[A-Za-z0-9_.,-]{0,124}")
+_LLAMA_SWITCH_PATH_RE = re.compile(r"/[A-Za-z0-9_./-]{0,255}")
 _PACKAGE_NAME = re.compile(r"^[a-z0-9][a-z0-9+.-]{1,62}$")
 MACHINE_REBOOT_COMMAND = ("sudo", "-n", "systemd-run", "--collect", "--on-active=60", "systemctl", "reboot")
 # Experiment statuses that a reboot would interrupt. Queued work has not
@@ -418,8 +424,9 @@ class OperationsRegistry:
                     OperationArgSpec("ctx", "integer", "Kontextgröße in Tokens (512-65536)."),
                     OperationArgSpec("threads", "integer", "CPU-Threads."),
                     OperationArgSpec("parallel", "integer", "Parallele Slots (1-4)."),
+                    OperationArgSpec("server_bin", "string", "Anderer llama-server-Binary (#698): leer = Stock-Binary, sonst nur /usr/local/bin/llama-server oder ein Binary im Build-Verzeichnis /var/lib/nexus/llama-build."),
                 ],
-                ["llama", "local model", "model", "switch", "draft", "speculative", "context", "threads", "config"],
+                ["llama", "local model", "model", "switch", "draft", "speculative", "context", "threads", "config", "server", "binary", "build"],
                 mutates_state=True,
                 controller_allowed=True,
             ),
@@ -1200,10 +1207,12 @@ class OperationsRegistry:
         pairs = []
         for key, value in args.items():
             text = "" if value is None else str(value)
-            if not re.fullmatch(r"[A-Za-z0-9_.,-]{0,124}", text):
+            pattern = _LLAMA_SWITCH_PATH_RE if key in _LLAMA_SWITCH_PATH_KEYS else _LLAMA_SWITCH_VALUE_RE
+            if text and not pattern.fullmatch(text):
                 raise OperationValidationError(f"llama_model_switch: ungültiger Wert für {key}.")
             pairs.append(f"{_LLAMA_SWITCH_KEYS[key]}={text}")
-        result = self._run_command([*LLAMA_MODEL_COMMAND, "switch", *pairs], timeout=300)
+        # Allow two bounded restarts and health windows, including rollback.
+        result = self._run_command([*LLAMA_MODEL_COMMAND, "switch", *pairs], timeout=600)
         result.operation = "llama_model_switch"
         return result
 
