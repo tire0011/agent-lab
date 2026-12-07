@@ -1549,11 +1549,7 @@ class NexusInitiativeService:
             cooled = coding_provider.provider_cooldowns(db_path=self.db_path)
             if not cooled:
                 return None
-            pinned = coding_provider.pinned_provider()
-            usable = (
-                [pinned] if pinned is not None
-                else coding_provider.available_providers() or coding_provider.allowed_providers()
-            )
+            usable = coding_provider.usable_providers()
         except Exception as exc:  # noqa: BLE001 - unknown cooldowns must not stop the tick
             logger.warning("initiative: cannot read provider cooldowns: %s", exc)
             return None

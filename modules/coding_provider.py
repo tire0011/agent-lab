@@ -22,20 +22,19 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
-from modules.claude_worker import ClaudeWorker
-from modules.claude_worker import PROVIDER as PROVIDER_CLAUDE
-from modules.claude_worker import _default_claude_bin
-from modules.codex_worker import _DEFAULT_CODEX_BIN, CodexWorker
-from modules.codex_worker import PROVIDER as PROVIDER_CODEX
-from modules.local_coding_worker import (
-    LocalCodingWorker, PROVIDER as PROVIDER_LOCAL, task_split_enabled, test_first_enabled,
-    local_samples, sample_temperatures,
-)
-from modules.mistral_worker import PROVIDER as PROVIDER_MISTRAL, MistralWorker, coding_model
-from modules.vibe_worker import VibeWorker, vibe_available
+from modules import model_registry
 from modules.run_store import DEFAULT_DB_PATH, init_db
 
 logger = logging.getLogger("modules.coding_provider")
+
+PROVIDER_CODEX = "codex"
+PROVIDER_CLAUDE = "claude"
+PROVIDER_MISTRAL = "mistral"
+PROVIDER_LOCAL = "local"
+
+_DEFAULT_CODEX_BIN = os.environ.get("AGENT_CODEX_BIN", "/home/agent/.local/bin/codex")
+ENV_VIBE_BIN = "AGENT_VIBE_BIN"
+_MISTRAL_API_HOST = "api.mistral.ai"
 
 KNOWN_PROVIDERS: tuple[str, ...] = (PROVIDER_CODEX, PROVIDER_CLAUDE, PROVIDER_MISTRAL)
 EXTERNAL_PROVIDERS: tuple[str, ...] = KNOWN_PROVIDERS
@@ -51,6 +50,54 @@ class UnknownProviderError(ValueError):
 
 def _normalize(value: str) -> str:
     return value.strip().lower()
+
+
+def _default_claude_bin() -> str:
+    """Path to the ``claude`` executable.
+
+    ``AGENT_CLAUDE_BIN`` wins; otherwise the CLI is looked up on ``PATH``
+    (it is installed per-user on the VM, so there is no single fixed
+    location), falling back to the agent user's local bin directory.
+    """
+    configured = os.environ.get("AGENT_CLAUDE_BIN")
+    if configured:
+        return configured
+    found = shutil.which("claude")
+    if found:
+        return found
+    return "/home/agent/.local/bin/claude"
+
+
+#: Where `uv tool install mistral-vibe` puts the CLI for the service user. The
+#: services run with the default PATH, which does not include it (2026-11-21:
+#: Mistral silently fell back to the API worker).
+_SERVICE_USER_VIBE = "/home/agent/.local/bin/vibe"
+
+
+def default_vibe_bin() -> str:
+    """``AGENT_VIBE_BIN`` wins; then ``vibe`` on PATH; then the service user's
+    local bin directory (like ``claude_worker._default_claude_bin``)."""
+    configured = os.environ.get(ENV_VIBE_BIN)
+    if configured:
+        return configured
+    return shutil.which("vibe") or _SERVICE_USER_VIBE
+
+
+def vibe_available() -> bool:
+    return shutil.which(default_vibe_bin()) is not None
+
+
+def coding_model(models: list[model_registry.ModelSpec] | None = None) -> model_registry.ModelSpec | None:
+    """The first available Mistral coding-role registry model, cheapest first;
+    ``None`` when no Mistral model has its API key set. Only ``api.mistral.ai``
+    endpoints count, so another vendor's coding model never runs under this
+    provider's name."""
+    pool = models if models is not None else model_registry.load_models()
+    found = [
+        spec for spec in model_registry.candidates(pool, role="coding")
+        if _MISTRAL_API_HOST in spec.base_url
+    ]
+    return found[0] if found else None
 
 
 def provider_binary(provider: str) -> str:
@@ -138,6 +185,14 @@ def pinned_provider() -> str | None:
         )
         return None
     return provider
+
+
+def usable_providers() -> list[str]:
+    """Providers considered by the tick before applying cooldowns."""
+    pinned = pinned_provider()
+    if pinned is not None:
+        return [pinned]
+    return available_providers() or allowed_providers()
 
 
 #: One-shot pin for the next selection, set by the initiative tick when it
@@ -495,16 +550,29 @@ def build_worker(provider: str, *, db_path: str | None = None, **kwargs: Any) ->
     worker class (e.g. max_output_bytes, the Claude model)."""
     provider = _normalize(provider)
     if provider == PROVIDER_CODEX:
+        from modules.codex_worker import CodexWorker
+
         return CodexWorker(db_path=db_path, **kwargs)
     if provider == PROVIDER_CLAUDE:
+        from modules.claude_worker import ClaudeWorker
+
         return ClaudeWorker(db_path=db_path, **kwargs)
     if provider == PROVIDER_MISTRAL:
         # The Vibe CLI bills the Vibe Code subscription; the API worker needs
         # credit in the separate API workspace (HTTP 402 on 2026-11-20).
         if vibe_available():
+            from modules.vibe_worker import VibeWorker
+
             return VibeWorker(db_path=db_path, **kwargs)
+        from modules.mistral_worker import MistralWorker
+
         return MistralWorker(db_path=db_path, **kwargs)
     if provider == PROVIDER_LOCAL:
+        from modules.local_coding_worker import (
+            LocalCodingWorker, local_samples, sample_temperatures, task_split_enabled,
+            test_first_enabled,
+        )
+
         # #598: split into small subtasks first unless LOCAL_TASK_SPLIT turns it off.
         kwargs.setdefault("split_tasks", task_split_enabled())
         kwargs.setdefault("test_first", test_first_enabled())

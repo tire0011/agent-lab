@@ -24,6 +24,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from modules.coding_provider import PROVIDER_CODEX as PROVIDER, _DEFAULT_CODEX_BIN
 from modules.worker_audit import audit_run
 from modules.coding_worker import (
     SANDBOX_MODES,
@@ -37,12 +38,6 @@ from modules.coding_worker import (
     watchdog_error,
 )
 
-#: This worker's provider name as recorded on every :class:`WorkerResult`.
-PROVIDER = "codex"
-
-_DEFAULT_CODEX_BIN: str = os.environ.get(
-    "AGENT_CODEX_BIN", "/home/agent/.local/bin/codex"
-)
 _DEFAULT_MAX_OUTPUT_BYTES: int = 64 * 1024
 _DEFAULT_TIMEOUT_SECONDS: int = 120
 _DEFAULT_SANDBOX: str = "read-only"

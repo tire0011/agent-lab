@@ -124,12 +124,12 @@ class DefaultBinaryTests(unittest.TestCase):
 
     def test_falls_back_to_path_lookup(self):
         with patch.dict(os.environ, {}, clear=True), \
-                patch("modules.claude_worker.shutil.which", return_value="/usr/bin/claude"):
+                patch("modules.coding_provider.shutil.which", return_value="/usr/bin/claude"):
             self.assertEqual(_default_claude_bin(), "/usr/bin/claude")
 
     def test_falls_back_to_agent_local_bin(self):
         with patch.dict(os.environ, {}, clear=True), \
-                patch("modules.claude_worker.shutil.which", return_value=None):
+                patch("modules.coding_provider.shutil.which", return_value=None):
             self.assertEqual(_default_claude_bin(), "/home/agent/.local/bin/claude")
 
 

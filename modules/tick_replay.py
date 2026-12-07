@@ -7,13 +7,16 @@ A start any policy skips would not have been paid for, so it counts as
 ``lost_merges``, so a policy that blocks good work shows up.
 
 The module is pure: no clock reads, no DB, no subprocess, no network. The same
-input always gives the same report. Rows are plain dicts with ``started_at``,
+input always gives the same report. Rows are mappings with ``started_at``,
 ``ended_at``, ``issue``, ``provider``, ``status``, ``error``, ``diff_text``,
 ``implementation_usage_json`` and ``duration`` (ISO strings or datetimes).
 
 :func:`provider_cooldown` is the #753 policy: a "weekly limit" message, or a
 run under 10 s with empty implementation usage, cools that provider for an
-hour; when every provider in play is cooling, the start is skipped.
+hour; when every provider in play is cooling, the start is skipped. Providers
+in play come from the supplied eligible provider list (#950), so a provider
+that has never run still counts. Without a list, replay infers providers from
+the history and candidate.
 
 #946 (part 2 of #755) adds three more policies, all registered in
 :data:`POLICIES`:
@@ -38,6 +41,7 @@ replay and the live switch-off detection classify gate failures identically.
 from __future__ import annotations
 
 import copy
+import inspect
 import json
 import re
 from dataclasses import dataclass, field
@@ -47,6 +51,7 @@ from typing import Any, Callable, Iterable, Mapping, Sequence, Union
 from modules.gate_signature import timing_failure_signature
 
 Decision = Union[str, tuple[str, str]]
+# A policy may also accept a ``providers`` keyword (#950).
 Policy = Callable[[Sequence[Mapping[str, Any]], Mapping[str, Any]], Decision]
 
 ALLOW = "allow"
@@ -96,6 +101,15 @@ LOOP_SKIP = timedelta(hours=6)
 # same_gate_reason_x3: this many consecutive identical gate failure reasons in
 # the ended history skip the next start (#730, #946).
 GATE_STREAK = 3
+
+
+def _accepts_providers(policy: Policy) -> bool:
+    """Check that the policy accepts providers alongside the two row arguments."""
+    try:
+        inspect.signature(policy).bind(None, None, providers=())
+    except (TypeError, ValueError):
+        return False
+    return True
 
 
 def _parse_time(value: Any) -> datetime | None:
@@ -254,22 +268,31 @@ def _cooled_until(history: Sequence[Mapping[str, Any]]) -> dict[str, datetime]:
     return until
 
 
-def provider_cooldown(history: Sequence[Mapping[str, Any]], row: Mapping[str, Any]) -> Decision:
-    """Skip when every provider in play is cooling down (#753).
+def provider_cooldown(
+    history: Sequence[Mapping[str, Any]],
+    row: Mapping[str, Any],
+    providers: Iterable[str] | None = None,
+) -> Decision:
+    """Skip when every provider in play is cooling down (#753, #950).
 
     A "weekly limit" message cools the provider for an hour; a run under 10 s
     with empty implementation usage cools it for an hour as well. Providers in
-    play are the candidate's and those seen in *history*. If only some are
-    cooling, the tick would start another one: still allowed.
+    play come from *providers* when supplied. A provider with no prior runs
+    has no cooldown. Without *providers*, infer eligibility from the history
+    and the candidate.
     """
     now = row_started(row)
     if now is None:
         return ALLOW
-    providers = {str(row["provider"])} if row.get("provider") else set()
-    providers |= {str(r["provider"]) for r in history if r.get("provider")}
+    if providers is None:
+        in_play = {str(r["provider"]) for r in history if r.get("provider")}
+        if row.get("provider"):
+            in_play.add(str(row["provider"]))
+    else:
+        in_play = {str(p) for p in providers if p}
     cooled = {p: t for p, t in _cooled_until(history).items() if t > now}
-    if providers and all(p in cooled for p in providers):
-        resets = ", ".join(f"{p} until {cooled[p].isoformat()}" for p in sorted(providers))
+    if in_play and all(p in cooled for p in in_play):
+        resets = ", ".join(f"{p} until {cooled[p].isoformat()}" for p in sorted(in_play))
         return ("skip", f"providers_cooling_down: {resets}")
     return ALLOW
 
@@ -411,6 +434,7 @@ def replay(
     policies: Iterable[Policy] | Mapping[str, Policy],
     start: Any = None,
     end: Any = None,
+    providers: Iterable[str] | None = None,
 ) -> Report:
     """Replay the finished experiments that started in ``[start, end)``.
 
@@ -421,10 +445,22 @@ def replay(
     ``lost_merges``. Its skip record keeps a copy of the full row, the reason
     of the first skipping policy (in policy order) and all skip reasons.
 
+    Every policy call gets its own deep copies of the history and the candidate
+    row (#950): a policy that mutates its input cannot change the caller's
+    rows or what the next policy sees.
+
+    When supplied, *providers* is forwarded as an immutable tuple to policies
+    that accept the keyword alongside the two row arguments. Otherwise the
+    usual two-argument call preserves each policy's defaults.
+
     A policy that raises propagates the error: there is no state outside this
     call, so a failed replay leaves nothing behind and can simply be rerun.
     """
     chosen = list(policies.values()) if isinstance(policies, Mapping) else list(policies)
+    provider_list = tuple(str(p) for p in providers if p) if providers is not None else None
+    forward_providers = [
+        provider_list is not None and _accepts_providers(policy) for policy in chosen
+    ]
     start_at = _parse_time(start)
     end_at = _parse_time(end)
     finished = [r for r in rows if row_started(r) is not None and row_ended(r) is not None]
@@ -445,11 +481,14 @@ def replay(
         history = [r for r in by_end if row_ended(r) <= started]  # type: ignore[operator]
         # Ask every policy; each skipping policy contributes its reason in
         # policy order, so the first one is the deterministic report reason.
-        # Each call gets its own copies: a policy that mutates its input cannot
-        # change the caller's rows or what the next policy sees.
+        # Each call gets its own deep copies: a policy that mutates its input
+        # cannot change the caller's rows or what the next policy sees (#950).
         reasons = []
-        for policy in chosen:
-            reason = _decision_reason(policy([dict(r) for r in history], dict(row)))
+        for policy, forward in zip(chosen, forward_providers):
+            history_copy = copy.deepcopy([dict(r) for r in history])
+            row_copy = copy.deepcopy(dict(row))
+            kwargs = {"providers": provider_list} if forward else {}
+            reason = _decision_reason(policy(history_copy, row_copy, **kwargs))
             if reason is not None:
                 reasons.append(reason)
         if not reasons:

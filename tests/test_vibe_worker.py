@@ -148,15 +148,15 @@ class StreamingProgressTests(unittest.TestCase):
 
 class BinaryLookupTests(unittest.TestCase):
     def test_falls_back_to_the_service_users_local_bin_when_not_on_path(self):
-        from modules import vibe_worker
+        from modules import coding_provider, vibe_worker
         with tempfile.TemporaryDirectory() as tmp:
             fake = Path(tmp) / "vibe"
             fake.write_text("#!/bin/sh\n", encoding="utf-8")
             fake.chmod(0o755)
             env = {k: v for k, v in os.environ.items() if k != "AGENT_VIBE_BIN"}
             with mock.patch.dict(os.environ, env, clear=True), \
-                    mock.patch.object(vibe_worker, "_SERVICE_USER_VIBE", str(fake)), \
-                    mock.patch("modules.vibe_worker.shutil.which",
+                    mock.patch.object(coding_provider, "_SERVICE_USER_VIBE", str(fake)), \
+                    mock.patch("modules.coding_provider.shutil.which",
                                side_effect=lambda name: str(fake) if name == str(fake) else None):
                 self.assertEqual(vibe_worker.default_vibe_bin(), str(fake))
                 self.assertTrue(vibe_worker.vibe_available())
