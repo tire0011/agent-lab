@@ -150,6 +150,7 @@ DECISION_PAUSED = "paused"
 WAITING_MARKER = "<!-- nexus-waiting-for-answer -->"
 DECISION_NO_WORK = "dispatch_no_work"
 DECISION_WAITING_ON_ISSUE = "waiting_on_issue"
+DECISION_CLOSED_AS_DONE = "closed_as_done"
 _MAX_NO_WORK_PICKS = 2
 # Reasons only _check_goal_policy produces. A rejection with one of them is
 # known in advance from the goal text, so retrying the same text is pointless.
@@ -2562,15 +2563,28 @@ class NexusInitiativeService:
             return  # work started (or an already active experiment)
         number = int(candidate.ref)
         try:
-            if action == "clarification":
-                lines = [str(getattr(outcome, "message", "") or "").strip()]
-                lines += [f"- {item}" for item in getattr(outcome, "required_inputs", None) or []]
-                question = "\n".join(line for line in lines if line) or "Nexus needs more information."
+            message = str(getattr(outcome, "message", "") or "").strip()
+            inputs = [str(i).strip() for i in getattr(outcome, "required_inputs", None) or [] if str(i).strip()]
+            # 2026-12-07: #699 got an empty question ("Nexus needs more
+            # information."). Only a real question (a "?" or named inputs) goes
+            # onto the issue; anything else counts as a pick without work.
+            if action == "clarification" and (inputs or "?" in message):
+                question = "\n".join([message] * bool(message) + [f"- {item}" for item in inputs])
                 self._wait_on_issue(
                     number, candidate,
                     "Nexus has a question and does not work on this issue until it is "
                     f"answered here:\n\n{question}",
                 )
+                return
+            # 2026-12-07: #856, #891, #914 were answered as done twice but stayed
+            # open. A final answer on an issue closes it, with the answer.
+            if action == "answer" and self._issue_closer is not None:
+                done = message or str(getattr(outcome, "reason", "") or "").strip() or "done"
+                self._issue_closer(number, f"Nexus considers this issue done:\n\n{done[:3000]}")
+                self._record(InitiativeDecision(
+                    DECISION_CLOSED_AS_DONE, candidate=candidate, detail=done[:500],
+                    tick_id=uuid.uuid4().hex,
+                ))
                 return
             reason = str(getattr(outcome, "reason", "") or action)[:300]
             self._record(InitiativeDecision(

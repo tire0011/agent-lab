@@ -199,7 +199,7 @@ def _close_issue(repo_root: str, number: int, text: str) -> None:
     # The VM's gh has no `issue close --comment`: comment first, then close.
     _gh(repo_root, ["issue", "comment", str(number), "--body", text])
     _gh(repo_root, ["issue", "close", str(number)])
-    _events.append(f"Closed split issue #{number}: {text}")
+    _events.append(f"Closed issue #{number}: {text[:300]}")
 
 
 def _count_open_proposals(repo_root: str) -> int:

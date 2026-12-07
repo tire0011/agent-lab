@@ -42,11 +42,12 @@ class WaitingOnAnswerTests(unittest.TestCase):
         self.comments: list[tuple[int, str]] = []
         self.issue = _issue()
 
-    def _tick(self, outcomes):
+    def _tick(self, outcomes, **extra):
         self.fx.controller = ScriptedController(outcomes)
         svc = self.fx.service(
             issue_lister=lambda: [dict(self.issue)],
             issue_commenter=lambda number, text: self.comments.append((number, text)),
+            **extra,
         )
         self.addCleanup(svc.close)
         return svc, svc.tick()
@@ -90,6 +91,28 @@ class WaitingOnAnswerTests(unittest.TestCase):
         self.assertIn("picked this issue 2 times without starting work", self.comments[0][1])
         self.assertTrue(self.comments[0][1].startswith(WAITING_MARKER))
         self.assertEqual(self._decisions(DECISION_WAITING_ON_ISSUE), 1)
+
+    def test_a_final_answer_closes_the_issue_with_the_answer(self):
+        """2026-12-07: #856, #891, #914 were answered as done twice but stayed open."""
+        closed: list[tuple[int, str]] = []
+        answer = SimpleNamespace(action="answer", reason="", message="Already fixed on main by #912.")
+        self._tick([answer], issue_closer=lambda n, t: closed.append((n, t)))
+        self.assertEqual(len(closed), 1)
+        self.assertEqual(closed[0][0], 707)
+        self.assertIn("Already fixed on main by #912.", closed[0][1])
+        self.assertEqual(self.comments, [])
+        self.assertEqual(self._decisions(DECISION_NO_WORK), 0)
+
+    def test_an_empty_question_is_not_posted_but_counted(self):
+        """2026-12-07: #699 got "Nexus needs more information." with no question."""
+        empty = SimpleNamespace(action="clarification", message="I need one more piece of information.",
+                                required_inputs=[], reason="")
+        self._tick([empty])
+        self.assertEqual(self.comments, [])
+        self.assertEqual(self._decisions(DECISION_NO_WORK), 1)
+        self._tick([empty])
+        self.assertEqual(len(self.comments), 1)
+        self.assertIn("picked this issue 2 times without starting work", self.comments[0][1])
 
     def test_starting_work_is_not_counted(self):
         for _ in range(3):
