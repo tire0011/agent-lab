@@ -723,6 +723,26 @@ Success is `speedup.edit >= 1.4`, a negative result below 1.2; also compare
 `draft_acceptance_rate` (llama-server reports `draft_n`/`draft_n_accepted` for
 n-gram speculation too) and `memory.before`/`after`.
 
+### OS tuning around llama-server (#699)
+
+`nexus-llama-model tune` is a fixed allowlist of reversible OS settings; it
+touches nothing outside the list and loads no kernel modules:
+
+    sudo nexus-llama-model tune MLOCK=1                  # --mlock via llama.env + LimitMEMLOCK drop-in
+    sudo nexus-llama-model tune THP=madvise              # /sys/kernel/mm/transparent_hugepage/enabled
+    sudo nexus-llama-model tune NICE=-5                  # systemd drop-in Nice=
+    sudo nexus-llama-model tune SWAPPINESS=10            # /proc/sys/vm/swappiness
+    sudo nexus-llama-model list                          # shows the applied values under "OS tuning (#699)"
+
+Accepted values: `MLOCK=0|1`, `THP=never|madvise|always`, `NICE=-5..0`,
+`SWAPPINESS=1..60`; anything else is refused. Prior values are preserved, and
+if llama-server is not healthy after the change the whole previous state
+(conf, drop-in, THP, swappiness) is restored automatically. `MLOCK` and `NICE`
+make the unit restart llama-server; `THP` and `SWAPPINESS` apply live without a
+restart. Applied values are persisted in `/etc/agent-lab/llama-tune.state`.
+Measure each setting on its own with `scripts/bench_local_speed.py` and keep
+only what is clearly better.
+
 ## Known limitations
 
 - External ChatGPT direct access to project HTTP endpoint was not reliable; do not depend on this path yet.
