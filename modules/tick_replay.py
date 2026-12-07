@@ -36,6 +36,14 @@ and never imports those (side-effecting) modules. The one exception is
 ``modules/gate_signature``, a side-effect-free helper holding the #730
 gate-failure signature rules, shared with ``modules/gate_self_repair`` so the
 replay and the live switch-off detection classify gate failures identically.
+
+#955 (review follow-up for #950) changed the isolation copies in
+:func:`replay`: each policy gets one deep copy of the full history per replay
+and a fresh prefix slice per candidate, instead of a full deep copy per policy
+per candidate, cutting the copying cost from O(policies x candidates x
+history) to O(policies x rows + candidates x history) cheap list slices. The
+#950 contract is unchanged: a policy that mutates its input still cannot change
+the caller's rows or what another policy sees.
 """
 
 from __future__ import annotations
@@ -44,6 +52,7 @@ import copy
 import inspect
 import json
 import re
+from bisect import bisect_right
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterable, Mapping, Sequence, Union
@@ -445,9 +454,17 @@ def replay(
     ``lost_merges``. Its skip record keeps a copy of the full row, the reason
     of the first skipping policy (in policy order) and all skip reasons.
 
-    Every policy call gets its own deep copies of the history and the candidate
-    row (#950): a policy that mutates its input cannot change the caller's
-    rows or what the next policy sees.
+    Isolation copies (#950, scaled down in #955): each policy gets one deep
+    copy of the full history per replay (its *master*) plus a deep copy of the
+    candidate row per call. Per candidate the policy is handed a fresh prefix
+    slice of its master - ``by_end`` is end-ordered, so the rows ended by the
+    candidate's start are a prefix of it. That is O(policies x rows) deep
+    copies instead of the O(policies x candidates x history) of #950, which
+    matters when the CLI runs over much larger databases. A policy that
+    mutates its input still cannot change the caller's rows or what another
+    policy sees (#950); only its own later candidate views share the mutated
+    master rows, so a mutating policy can at worst corrupt its own later
+    decisions, deterministically.
 
     When supplied, *providers* is forwarded as an immutable tuple to policies
     that accept the keyword alongside the two row arguments. Otherwise the
@@ -465,6 +482,7 @@ def replay(
     end_at = _parse_time(end)
     finished = [r for r in rows if row_started(r) is not None and row_ended(r) is not None]
     by_end = sorted(finished, key=lambda r: (row_ended(r), row_started(r)))  # type: ignore[arg-type]
+    end_times = [row_ended(r) for r in by_end]  # type: ignore[misc]
     candidates = sorted(
         (
             r for r in finished
@@ -473,22 +491,29 @@ def replay(
         ),
         key=lambda r: (row_started(r), row_ended(r)),  # type: ignore[arg-type]
     )
+    # #955: one deep copy of the full history per policy (its master), not one
+    # per policy per candidate. The caller's rows are never handed out.
+    base_history = [dict(r) for r in by_end]
+    masters = [copy.deepcopy(base_history) for _ in chosen]
     actual = simulated = saved = lost = 0
     skips: list[dict[str, Any]] = []
     for row in candidates:
         actual += 1
         started = row_started(row)
-        history = [r for r in by_end if row_ended(r) <= started]  # type: ignore[operator]
+        # by_end is end-ordered, so the rows that ended by `started` are the
+        # prefix of length bisect_right(end_times, started).
+        history_len = bisect_right(end_times, started)  # type: ignore[arg-type]
         # Ask every policy; each skipping policy contributes its reason in
         # policy order, so the first one is the deterministic report reason.
-        # Each call gets its own deep copies: a policy that mutates its input
+        # Each call gets a fresh prefix slice of the policy's master and its
+        # own deep copy of the candidate row: a policy that mutates its input
         # cannot change the caller's rows or what the next policy sees (#950).
         reasons = []
-        for policy, forward in zip(chosen, forward_providers):
-            history_copy = copy.deepcopy([dict(r) for r in history])
+        for policy, master, forward in zip(chosen, masters, forward_providers):
+            history_view = master[:history_len]
             row_copy = copy.deepcopy(dict(row))
             kwargs = {"providers": provider_list} if forward else {}
-            reason = _decision_reason(policy(history_copy, row_copy, **kwargs))
+            reason = _decision_reason(policy(history_view, row_copy, **kwargs))
             if reason is not None:
                 reasons.append(reason)
         if not reasons:
