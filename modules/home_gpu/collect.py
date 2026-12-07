@@ -655,6 +655,17 @@ _LIST_COLUMNS = (
 )
 
 
+def _read_only_uri(db_path: Path | str) -> str:
+    """A ``mode=ro`` SQLite URI for *db_path* that survives ``?`` and ``#``.
+
+    ``Path.as_uri()`` percent-encodes the path, so a database file whose name
+    contains URI metacharacters still opens as one path; a plain
+    ``f"file:{db_path}?mode=ro"`` would cut the name at the first ``?`` or
+    ``#`` and fail to open.
+    """
+    return Path(db_path).resolve().as_uri() + "?mode=ro"
+
+
 def list_jobs(db_path: Path | str, limit: int = LIST_DEFAULT_LIMIT) -> list[dict[str, Any]]:
     """The ``home_gpu_jobs`` rows, newest first, as plain dicts (#814).
 
@@ -668,7 +679,7 @@ def list_jobs(db_path: Path | str, limit: int = LIST_DEFAULT_LIMIT) -> list[dict
         limit = LIST_DEFAULT_LIMIT
     limit = max(LIST_MIN_LIMIT, min(LIST_MAX_LIMIT, limit))
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        conn = sqlite3.connect(_read_only_uri(db_path), uri=True)
     except sqlite3.Error:
         return []
     try:

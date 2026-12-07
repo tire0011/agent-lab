@@ -67,7 +67,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from modules.home_gpu import jobs
-from modules.home_gpu.collect import _ensure_schema, _tx
+from modules.home_gpu.collect import _ensure_schema, _read_only_uri, _tx
 from modules.local_model_rates import LocalModelRates
 
 logger = logging.getLogger(__name__)
@@ -708,7 +708,7 @@ def home_gpu_status(
         "vm_window": vm_window_info(now),
     }
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        conn = sqlite3.connect(_read_only_uri(db_path), uri=True)
     except sqlite3.Error:
         info["available"] = False
         return info

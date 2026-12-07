@@ -718,6 +718,32 @@ def test_home_gpu_status_on_a_missing_database(tmp_path, monkeypatch):
     assert info["vm_window"]["spec"] == "0-6"
 
 
+def test_home_gpu_status_with_uri_metacharacters_in_the_path(tmp_path, monkeypatch):
+    # '?' and '#' in the database path must not truncate the mode=ro URI.
+    monkeypatch.setenv("NEXUS_HOME_GPU", "1")
+    monkeypatch.setenv("LOCAL_MODEL_RATES_PATH", str(tmp_path / "rates.json"))
+    weird_dir = tmp_path / "weird?dir#1"
+    weird_dir.mkdir()
+    db_path = weird_dir / "agent#2?.db"
+    conn = init_db(str(db_path))
+    try:
+        _insert_job(conn, "hg-a", status="answered", submitted_at=hours_ago(3),
+                    answered_at=hours_ago(1), deadline=iso(NOW + timedelta(hours=5)),
+                    completion_tokens=52, seconds=20.0)
+        conn.commit()
+    finally:
+        conn.close()
+
+    info = home_gpu_status(db_path, now=NOW)
+    assert info["enabled"] is True
+    assert info["available"] is True
+    assert info["pc_off"] is False
+    assert info["savings"]["answered_jobs"] == 1
+
+    missing = weird_dir / "missing#3?.db"
+    assert home_gpu_status(missing, now=NOW)["available"] is False
+
+
 def test_build_status_and_the_status_endpoint_show_home_gpu(db, tmp_path, monkeypatch):
     monkeypatch.setenv("NEXUS_HOME_GPU", "1")
     monkeypatch.setenv("LOCAL_MODEL_RATES_PATH", str(tmp_path / "rates.json"))
