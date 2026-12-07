@@ -156,7 +156,9 @@ class TickReplayCliTests(unittest.TestCase):
         expected = dataclasses.asdict(
             replay(self.rows, [POLICIES[name] for name in sorted(POLICIES)],
                    datetime(2026, 11, 6, tzinfo=timezone.utc),
-                   datetime(2026, 12, 6, tzinfo=timezone.utc))
+                   datetime(2026, 12, 6, tzinfo=timezone.utc),
+                   # #950: the CLI passes the configured provider list in.
+                   providers=tick_replay_cli.configured_providers())
         )
         self.assertEqual(json.loads(result.stdout), expected)
 
@@ -224,7 +226,8 @@ class TickReplayCliTests(unittest.TestCase):
         expected = dataclasses.asdict(
             replay(self.rows, [POLICIES["provider_cooldown"], POLICIES["issue_loop_guard"]],
                    datetime(2026, 11, 6, tzinfo=timezone.utc),
-                   datetime(2026, 12, 6, tzinfo=timezone.utc))
+                   datetime(2026, 12, 6, tzinfo=timezone.utc),
+                   providers=tick_replay_cli.configured_providers())
         )
         self.assertEqual(json.loads(result.stdout), expected)
 

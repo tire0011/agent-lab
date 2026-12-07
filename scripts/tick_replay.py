@@ -3,7 +3,8 @@
 Usage::
 
     python scripts/tick_replay.py --since 2026-11-06 [--until 2026-12-06] \
-        --policy provider_cooldown,issue_loop_guard [--json] [--db PATH]
+        --policy provider_cooldown,issue_loop_guard [--providers codex,claude] \
+        [--json] [--db PATH]
 
 The script opens the run_store SQLite database read-only (``mode=ro``, never
 created, never written) and maps every finished experiment (terminal status
@@ -18,6 +19,13 @@ It then calls :func:`modules.tick_replay.replay` over those rows and prints the
 report: actual vs simulated paid starts in ``[--since, --until)``, saved
 starts, lost merges and the first 5 skips. ``--json`` prints the same report as
 JSON (``dataclasses.asdict`` of the :class:`~modules.tick_replay.Report`).
+
+The configured provider list is passed to the replay (#950) so a policy like
+``provider_cooldown`` counts a configured provider that has never run:
+``--providers`` sets it explicitly, and by default it is the live system's
+configuration - the ``AGENT_CODING_PROVIDER`` pin if set, else the
+``AGENT_CODING_PROVIDERS`` allow list (all known providers when unset), the
+same list ``modules/nexus_initiative`` treats as usable.
 
 An unknown ``--policy`` name, or an empty policy list (``--policy ""`` or
 ``--policy ",,"``), exits with code 2 and lists the valid names.
@@ -158,6 +166,28 @@ def parse_policy_names(value: str) -> list[str]:
     return [name.strip() for name in value.split(",") if name.strip()]
 
 
+def parse_providers(value: str) -> list[str]:
+    """Split the ``--providers`` value at commas, dropping blank entries."""
+    return [name.strip() for name in value.split(",") if name.strip()]
+
+
+def configured_providers() -> list[str]:
+    """The configured provider list of the live tick (#950): the pinned
+    provider when ``AGENT_CODING_PROVIDER`` is set, else the
+    ``AGENT_CODING_PROVIDERS`` allow list (all known providers when unset).
+
+    Mirrors ``modules/nexus_initiative._providers_cooling_down`` so the replay
+    counts the same providers as in play. Imported lazily to keep this script
+    importable without the worker modules.
+    """
+    from modules import coding_provider
+
+    pinned = coding_provider.pinned_provider()
+    if pinned is not None:
+        return [pinned]
+    return coding_provider.allowed_providers()
+
+
 def select_policies(names: Sequence[str]) -> list[str]:
     """Resolve the comma-separated ``--policy`` names, in given order.
 
@@ -183,11 +213,13 @@ def format_text(
     since: datetime,
     until: datetime | None,
     policies: Sequence[str],
+    providers: Sequence[str] | None = None,
 ) -> str:
     window = f"{since.isoformat()} .. {(until.isoformat() if until else 'open')}"
     lines = [
         f"window: {window}",
         f"policies: {','.join(policies)}",
+        f"providers: {','.join(providers) if providers else 'none'}",
         f"actual starts: {report.actual_starts}",
         f"simulated starts: {report.simulated_starts}",
         f"saved starts: {report.saved}",
@@ -241,6 +273,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="comma-separated policy names (valid: " + ", ".join(sorted(POLICIES)) + ")",
     )
     parser.add_argument(
+        "--providers",
+        default=None,
+        metavar="a,b",
+        help="comma-separated configured provider list counted by provider_cooldown "
+             "(#950); default: the AGENT_CODING_PROVIDER pin or the "
+             "AGENT_CODING_PROVIDERS allow list",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         help="print the report as JSON instead of text",
@@ -260,16 +300,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (FileNotFoundError, sqlite3.Error) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_ERROR
+    # #950: pass the configured provider list in, so a configured provider
+    # that has never run is counted by provider_cooldown.
+    providers = (
+        parse_providers(args.providers)
+        if args.providers is not None
+        else configured_providers()
+    )
     report = replay(
         rows,
         [POLICIES[name] for name in policies],
         start=args.since,
         end=args.until,
+        providers=providers,
     )
     if args.json:
         print(json.dumps(dataclasses.asdict(report), indent=2))
     else:
-        print(format_text(report, since=args.since, until=args.until, policies=policies))
+        print(format_text(report, since=args.since, until=args.until,
+                          policies=policies, providers=providers))
     return EXIT_OK
 
 
