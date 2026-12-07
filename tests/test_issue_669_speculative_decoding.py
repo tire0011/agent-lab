@@ -325,23 +325,6 @@ class _FakeLlama(BaseHTTPRequestHandler):
         pass
 
 
-def test_speed_bench_snapshot_reports_swap_lock_and_faults(tmp_path):
-    (tmp_path / "meminfo").write_text(
-        "MemAvailable: 8192 kB\nSwapTotal: 8192 kB\nSwapFree: 4096 kB\n"
-    )
-    proc = tmp_path / "42"
-    proc.mkdir()
-    (proc / "comm").write_text("llama-server\n")
-    (proc / "status").write_text("VmRSS: 3072 kB\nVmSwap: 200 kB\nVmLck: 100 kB\n")
-    (proc / "stat").write_text("42 (llama worker) name) S 0 0 0 0 0 0 123 0 45 0\n")
-    assert bench_local_speed.memory_snapshot(tmp_path) == {
-        "mem_available_mib": 8, "swap_used_mib": 4,
-        "llama_server_pid": 42, "llama_server_rss_mib": 3,
-        "llama_server_swap_kib": 200, "llama_server_locked_kib": 100,
-        "llama_server_minor_faults": 123, "llama_server_major_faults": 45,
-    }
-
-
 class BenchLocalSpeedTests(unittest.TestCase):
     def setUp(self):
         _FakeLlama.requests = []

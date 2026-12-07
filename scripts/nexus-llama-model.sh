@@ -23,15 +23,6 @@
 
 set -euo pipefail
 
-# The sudo entry point always uses the installed paths and system binaries.
-# Direct invocations can use fixtures for unprivileged repository tests.
-if [[ -n "${SUDO_UID:-}" || "$0" == /usr/local/sbin/nexus-llama-model ]]; then
-    export PATH=/usr/sbin:/usr/bin:/sbin:/bin
-    unset TMPDIR NEXUS_LLAMA_CONF NEXUS_LLAMA_MODEL_DIR NEXUS_LLAMA_MAX_BYTES \
-        NEXUS_LLAMA_SPARE_BYTES NEXUS_LLAMA_HEALTH_WAIT NEXUS_LLAMA_TUNE_STATE \
-        NEXUS_LLAMA_DROPIN_DIR NEXUS_LLAMA_THP_PATH NEXUS_LLAMA_SWAPPINESS_PATH
-fi
-
 CONF="${NEXUS_LLAMA_CONF:-/etc/agent-lab/llama.env}"
 MODEL_DIR="${NEXUS_LLAMA_MODEL_DIR:-/opt/local-models}"
 MAX_BYTES="${NEXUS_LLAMA_MAX_BYTES:-6442450944}"   # 6 GiB
@@ -64,70 +55,45 @@ check_spec_number() { # key value max
 
 conf_get() { grep -E "^$1=" "$CONF" 2>/dev/null | tail -1 | cut -d= -f2- || true; }
 
-# Serialize configuration changes, including their health checks and rollback.
-lock_config() {
-    exec 9>"$CONF.lock"
-    flock -x 9
+# conf_set KEY VALUE - rewrite the conf without KEY, then append KEY=VALUE
+# (empty VALUE removes the key). Atomic via install, like switch does.
+conf_set() {
+    local key="$1" value="$2" tmp
+    tmp="$(mktemp)"
+    if [[ -f "$CONF" ]]; then grep -vE "^$key=" "$CONF" > "$tmp" || true; fi
+    if [[ -n "$value" ]]; then echo "$key=$value" >> "$tmp"; fi
+    install -m 0644 "$tmp" "$CONF"
+    rm -f "$tmp"
 }
 
-thp_current() {
-    sed -nE 's/.*\[(never|madvise|always)\].*/\1/p' "$THP_PATH"
+# Current OS values for the tune allowlist (#699); empty when unreadable.
+thp_current() { sed -n 's/.*\[\([a-z]*\)\].*/\1/p' "$THP_PATH" 2>/dev/null || true; }
+swappiness_current() { tr -d '[:space:]' < "$SWAPPINESS_PATH" 2>/dev/null || true; }
+nice_current() {
+    local v
+    v="$(systemctl show llama-server --property=Nice --value 2>/dev/null | tail -1 | tr -d '[:space:]')" || v=""
+    if [[ -z "$v" ]]; then v=0; fi
+    echo "$v"
 }
 
-wait_healthy() {
-    local port="$1" attempt
-    for ((attempt=0; attempt<HEALTH_WAIT; attempt++)); do
-        if curl -q -fs --max-time 1 --noproxy '*' "http://127.0.0.1:$port/health" >/dev/null 2>&1; then
-            return 0
-        fi
-        sleep 1
-    done
-    return 1
-}
-
-restore_file() {
-    local backup="$1" target="$2"
-    if [[ -f "$backup" ]]; then
-        cp -p "$backup" "$target"
+# apply_dropin NICE MLOCK - write the systemd drop-in carrying the CPU
+# priority and, for --mlock, the memlock limit llama-server needs to actually
+# lock the model. A drop-in with no settings is removed again.
+apply_dropin() {
+    local nice="$1" mlock="$2" tmp
+    tmp="$(mktemp)"
+    echo "[Service]" > "$tmp"
+    # Nice=0 is the systemd default; writing it would only add noise.
+    if [[ -n "$nice" && "$nice" != "0" ]]; then echo "Nice=$nice" >> "$tmp"; fi
+    if [[ "$mlock" == "1" ]]; then echo "LimitMEMLOCK=infinity" >> "$tmp"; fi
+    if [[ "$(wc -l < "$tmp")" -gt 1 ]]; then
+        install -d -m 0755 "$DROPIN_DIR"
+        install -m 0644 "$tmp" "$DROPIN"
     else
-        rm -f "$target"
+        rm -f "$DROPIN"
     fi
-}
-
-rollback_tune() {
-    local status="$1" failed=0
-    trap - EXIT
-    trap '' HUP INT TERM
-    if (( status != 0 )); then
-        if (( conf_touched )); then
-            restore_file "$snapshot/conf" "$CONF" || failed=1
-        fi
-        if (( dropin_touched )); then
-            restore_file "$snapshot/dropin" "$DROPIN" || failed=1
-            if (( ! dropin_dir_existed )); then rmdir "$DROPIN_DIR" 2>/dev/null || true; fi
-            systemctl daemon-reload || failed=1
-        fi
-        if (( thp_touched )); then
-            printf '%s\n' "$old_thp" > "$THP_PATH" || failed=1
-        fi
-        if (( swap_touched )); then
-            printf '%s\n' "$old_swap" > "$SWAPPINESS_PATH" || failed=1
-        fi
-        if (( restart_attempted )); then
-            { systemctl restart llama-server && wait_healthy "$port"; } || failed=1
-        fi
-        if (( failed )); then
-            echo "rollback incomplete: $failure (snapshot retained at $snapshot)" >&2
-            log "tune rollback incomplete: $failure"
-            exit 5
-        fi
-        echo "rolled back: $failure" >&2
-        log "tune rolled back: $failure"
-        status=4
-    fi
-    if [[ -n "$state_tmp" ]]; then rm -f "$state_tmp"; fi
-    rm -rf "$snapshot"
-    exit "$status"
+    rm -f "$tmp"
+    systemctl daemon-reload 2>/dev/null || true
 }
 
 case "${1:-}" in
@@ -138,7 +104,6 @@ list)
     sed 's/^/  /' "$CONF" 2>/dev/null || echo "  (none)"
     if [[ -f "$TUNE_STATE" ]]; then
         echo "OS tuning (#699):"
-        echo "  (last successful requests)"
         sed 's/^/  /' "$TUNE_STATE"
     fi
     ;;
@@ -163,14 +128,12 @@ download)
 switch)
     shift
     [[ $# -ge 1 ]] || die "usage: switch KEY=VALUE ..."
-    lock_config
     declare -A new
-    for key in MODEL_DIR MODEL DRAFT_MODEL DRAFT_MAX DRAFT_MIN "${SPEC_KEYS[@]}" CTX THREADS PARALLEL PORT MLOCK; do
+    for key in MODEL_DIR MODEL DRAFT_MODEL DRAFT_MAX DRAFT_MIN "${SPEC_KEYS[@]}" CTX THREADS PARALLEL PORT; do
         new[$key]="$(conf_get "$key")"
     done
     new[MODEL_DIR]="${new[MODEL_DIR]:-$MODEL_DIR}"
     for pair in "$@"; do
-        [[ "$pair" == *=* ]] || die "expected KEY=VALUE"
         key="${pair%%=*}"; value="${pair#*=}"
         case "$key" in
             MODEL) [[ "$value" =~ $NAME_RE && -f "$MODEL_DIR/$value" ]] || die "MODEL must be a downloaded .gguf in $MODEL_DIR" ;;
@@ -189,22 +152,26 @@ switch)
         esac
         new[$key]="$value"
     done
-    snapshot="$(mktemp -d)"
-    trap 'rm -rf "$snapshot"' EXIT
-    if [[ -f "$CONF" ]]; then cp -p "$CONF" "$snapshot/conf"; fi
-    for key in MODEL_DIR MODEL DRAFT_MODEL DRAFT_MAX DRAFT_MIN "${SPEC_KEYS[@]}" CTX THREADS PARALLEL PORT MLOCK; do
-        if [[ -n "${new[$key]}" ]]; then echo "$key=${new[$key]}"; fi
-    done > "$snapshot/new-conf"
-    install -m 0644 "$snapshot/new-conf" "$CONF"
+    backup="$CONF.previous"
+    [[ -f "$CONF" ]] && cp -p "$CONF" "$backup"
+    tmpconf="$(mktemp)"
+    for key in MODEL_DIR MODEL DRAFT_MODEL DRAFT_MAX DRAFT_MIN "${SPEC_KEYS[@]}" CTX THREADS PARALLEL PORT; do
+        [[ -n "${new[$key]}" ]] && echo "$key=${new[$key]}"
+    done > "$tmpconf"
+    install -m 0644 "$tmpconf" "$CONF"; rm -f "$tmpconf"
     port="${new[PORT]:-8080}"
-    if systemctl restart llama-server && wait_healthy "$port"; then
-        log "switched: $*"
-        echo "switched: $*"
-        exit 0
-    fi
-    restore_file "$snapshot/conf" "$CONF"
-    if ! systemctl restart llama-server; then
-        echo "previous configuration restored, but llama-server restart failed" >&2
+    systemctl restart llama-server
+    for _ in $(seq 1 "$HEALTH_WAIT"); do
+        if curl -fs "http://127.0.0.1:$port/health" >/dev/null 2>&1; then
+            log "switched: $*"
+            echo "switched: $*"
+            exit 0
+        fi
+        sleep 1
+    done
+    if [[ -f "$backup" ]]; then
+        cp -p "$backup" "$CONF"
+        systemctl restart llama-server
     fi
     log "switch rolled back, llama-server not healthy: $*"
     echo "rolled back: llama-server did not become healthy with: $*" >&2
@@ -216,110 +183,93 @@ tune)
     [[ $# -ge 1 ]] || die "usage: tune KEY=VALUE ...  (MLOCK=0|1 THP=never|madvise|always NICE=-5..0 SWAPPINESS=1..60)"
     declare -A want
     for pair in "$@"; do
-        [[ "$pair" == *=* ]] || die "expected KEY=VALUE"
         key="${pair%%=*}"; value="${pair#*=}"
         case "$key" in
             MLOCK) [[ "$value" =~ ^[01]$ ]] || die "MLOCK must be 0 or 1" ;;
             THP) [[ "$value" =~ ^(never|madvise|always)$ ]] || die "THP must be never, madvise or always" ;;
-            NICE) [[ "$value" =~ ^(0|-[1-5])$ ]] || die "NICE must be -5..0" ;;
-            SWAPPINESS) [[ "$value" =~ ^([1-9]|[1-5][0-9]|60)$ ]] || die "SWAPPINESS must be 1-60" ;;
+            NICE) [[ "$value" =~ ^-?[0-9]+$ && "$value" -ge -5 && "$value" -le 0 ]] || die "NICE must be -5..0" ;;
+            SWAPPINESS) [[ "$value" =~ ^[0-9]+$ && "$value" -ge 1 && "$value" -le 60 ]] || die "SWAPPINESS must be 1-60" ;;
             *) die "unknown key $key (tune knows only MLOCK THP NICE SWAPPINESS)" ;;
         esac
         want[$key]="$value"
     done
-    lock_config
+    # Preserve the prior values of everything we are about to touch, so a
+    # failed tune can be rolled back to exactly the state before the call.
     port="$(conf_get PORT)"; port="${port:-8080}"
-    [[ "$port" =~ ^[0-9]{1,5}$ ]] || die "invalid health port in config"
-    old_thp=""; old_swap=""
-    if [[ -v 'want[THP]' ]]; then
-        old_thp="$(thp_current)"
-        [[ -n "$old_thp" ]] || die "cannot read current THP mode"
-    fi
-    if [[ -v 'want[SWAPPINESS]' ]]; then
-        read -r old_swap < "$SWAPPINESS_PATH" || die "cannot read current swappiness"
-        [[ "$old_swap" =~ ^[0-9]{1,3}$ ]] || die "cannot read current swappiness"
-    fi
-
-    snapshot="$(mktemp -d)"
-    state_tmp=""
-    conf_touched=0; dropin_touched=0; thp_touched=0; swap_touched=0; restart_attempted=0
-    failure="could not snapshot configuration"
-    trap 'rollback_tune "$?"' EXIT
-    trap 'failure="tune interrupted"; exit 1' HUP INT TERM
-    if [[ -f "$CONF" ]]; then cp -p "$CONF" "$snapshot/conf"; fi
-    dropin_dir_existed=0
-    if [[ -d "$DROPIN_DIR" ]]; then dropin_dir_existed=1; fi
-    if [[ -f "$DROPIN" ]]; then cp -p "$DROPIN" "$snapshot/dropin"; fi
-
-    if [[ -v 'want[MLOCK]' ]]; then
-        failure="could not update MLOCK configuration"
-        if [[ -f "$snapshot/conf" ]]; then
-            grep -v '^MLOCK=' "$snapshot/conf" > "$snapshot/new-conf" || [[ $? == 1 ]]
-        fi
-        printf 'MLOCK=%s\n' "${want[MLOCK]}" >> "$snapshot/new-conf"
-        conf_touched=1
-        install -m 0644 "$snapshot/new-conf" "$CONF"
-    fi
-    if [[ -v 'want[MLOCK]' || -v 'want[NICE]' ]]; then
-        failure="could not update systemd drop-in"
-        # Preserve only the other setting from this helper's own drop-in.
-        nice="$(sed -nE 's/^Nice=(0|-[1-5])$/\1/p' "$snapshot/dropin" 2>/dev/null | tail -1 || true)"
-        memlock="$(sed -n 's/^LimitMEMLOCK=\(infinity\)$/\1/p' "$snapshot/dropin" 2>/dev/null | tail -1 || true)"
-        nice="${want[NICE]:-$nice}"
-        case "${want[MLOCK]:-}" in
-            0) memlock="" ;;
-            1) memlock=infinity ;;
-        esac
-        dropin_touched=1
-        if [[ -n "$nice" || -n "$memlock" ]]; then
-            {
-                echo '[Service]'
-                if [[ -n "$nice" ]]; then echo "Nice=$nice"; fi
-                if [[ -n "$memlock" ]]; then echo "LimitMEMLOCK=$memlock"; fi
-            } > "$snapshot/new-dropin"
-            install -d -m 0755 "$DROPIN_DIR"
-            install -m 0644 "$snapshot/new-dropin" "$DROPIN"
-        else
-            rm -f "$DROPIN"
-        fi
-        failure="could not reload systemd"
-        systemctl daemon-reload
-    fi
-    if [[ -v 'want[THP]' && "${want[THP]}" != "$old_thp" ]]; then
-        failure="could not set THP"
-        thp_touched=1
-        printf '%s\n' "${want[THP]}" > "$THP_PATH"
-    fi
-    if [[ -v 'want[SWAPPINESS]' && "${want[SWAPPINESS]}" != "$old_swap" ]]; then
-        failure="could not set swappiness"
-        swap_touched=1
-        printf '%s\n' "${want[SWAPPINESS]}" > "$SWAPPINESS_PATH"
-    fi
-    if (( conf_touched || dropin_touched )); then
-        failure="systemctl restart llama-server failed"
-        restart_attempted=1
-        systemctl restart llama-server
-    fi
-    failure="llama-server did not become healthy with: $*"
-    wait_healthy "$port"
-
-    failure="could not record tune settings"
-    state_tmp="$(mktemp "$TUNE_STATE.XXXXXX")"
+    declare -A prev
+    prev[MLOCK]="$(conf_get MLOCK)"; if [[ -z "${prev[MLOCK]}" ]]; then prev[MLOCK]=0; fi
+    prev[THP]="$(thp_current)"
+    prev[NICE]="$(nice_current)"
+    prev[SWAPPINESS]="$(swappiness_current)"
+    declare -A new
     for key in MLOCK THP NICE SWAPPINESS; do
-        value="${want[$key]:-}"
-        if [[ -z "$value" && -f "$TUNE_STATE" ]]; then
-            value="$(sed -n "s/^$key=//p" "$TUNE_STATE" | tail -1)"
+        new[$key]="${want[$key]:-${prev[$key]}}"
+    done
+    conf_backup=""; conf_touched=0
+    if [[ -f "$CONF" ]]; then conf_backup="$CONF.tune-previous"; cp -p "$CONF" "$conf_backup"; fi
+    dropin_backup=""; dropin_touched=0
+    if [[ -f "$DROPIN" ]]; then dropin_backup="$DROPIN.previous"; cp -p "$DROPIN" "$dropin_backup"; fi
+    rollback_tune() {
+        if [[ "$conf_touched" == 1 && -n "$conf_backup" && -f "$conf_backup" ]]; then
+            cp -p "$conf_backup" "$CONF"
         fi
-        if [[ -n "$value" ]]; then printf '%s=%s\n' "$key" "$value"; fi
-    done > "$state_tmp"
-    chmod 0644 "$state_tmp"
-    # Commit the transaction before handling any further signals.
-    trap '' HUP INT TERM
-    mv -fT "$state_tmp" "$TUNE_STATE"
-    trap - EXIT
-    rm -rf "$snapshot"
-    log "tuned: $*"
-    echo "tuned: $*"
+        if [[ "$dropin_touched" == 1 ]]; then
+            if [[ -n "$dropin_backup" && -f "$dropin_backup" ]]; then
+                cp -p "$dropin_backup" "$DROPIN"
+            else
+                rm -f "$DROPIN"
+            fi
+            systemctl daemon-reload 2>/dev/null || true
+        fi
+        if [[ -n "${prev[THP]}" ]]; then echo "${prev[THP]}" > "$THP_PATH" 2>/dev/null || true; fi
+        if [[ -n "${prev[SWAPPINESS]}" ]]; then echo "${prev[SWAPPINESS]}" > "$SWAPPINESS_PATH" 2>/dev/null || true; fi
+        systemctl restart llama-server 2>/dev/null || true
+        rm -f "$conf_backup" "$dropin_backup" 2>/dev/null || true
+    }
+    fail_tune() {
+        rollback_tune
+        log "tune rolled back: $*"
+        echo "rolled back: $*" >&2
+        exit 4
+    }
+    # MLOCK lives in the conf; nexus-llama-start turns MLOCK=1 into --mlock.
+    if [[ -n "${want[MLOCK]:-}" && "${want[MLOCK]}" != "${prev[MLOCK]}" ]]; then
+        conf_touched=1
+        conf_set MLOCK "${want[MLOCK]}"
+    fi
+    # NICE and the memlock limit for --mlock go into the systemd drop-in.
+    if [[ ( -n "${want[NICE]:-}" && "${want[NICE]}" != "${prev[NICE]}" ) ||
+          ( -n "${want[MLOCK]:-}" && "${want[MLOCK]}" != "${prev[MLOCK]}" ) ]]; then
+        dropin_touched=1
+        apply_dropin "${new[NICE]}" "${new[MLOCK]}"
+    fi
+    if [[ -n "${want[THP]:-}" && "${want[THP]}" != "${prev[THP]}" ]]; then
+        echo "${want[THP]}" > "$THP_PATH" 2>/dev/null || fail_tune "could not set THP=${want[THP]}"
+    fi
+    if [[ -n "${want[SWAPPINESS]:-}" && "${want[SWAPPINESS]}" != "${prev[SWAPPINESS]}" ]]; then
+        echo "${want[SWAPPINESS]}" > "$SWAPPINESS_PATH" 2>/dev/null || fail_tune "could not set SWAPPINESS=${want[SWAPPINESS]}"
+    fi
+    restart_needed=0
+    if [[ "$conf_touched" == 1 || "$dropin_touched" == 1 ]]; then restart_needed=1; fi
+    if [[ "$restart_needed" == 1 ]]; then
+        systemctl restart llama-server || fail_tune "systemctl restart llama-server failed"
+    fi
+    for _ in $(seq 1 "$HEALTH_WAIT"); do
+        if curl -fs "http://127.0.0.1:$port/health" >/dev/null 2>&1; then
+            tmp_state="$(mktemp)"
+            for key in MLOCK THP NICE SWAPPINESS; do
+                echo "$key=${new[$key]}" >> "$tmp_state"
+            done
+            install -d -m 0755 "$(dirname "$TUNE_STATE")"
+            install -m 0644 "$tmp_state" "$TUNE_STATE"
+            rm -f "$tmp_state" "$conf_backup" "$dropin_backup"
+            log "tuned: $*"
+            echo "tuned: $*"
+            exit 0
+        fi
+        sleep 1
+    done
+    fail_tune "llama-server did not become healthy with: $*"
     ;;
 *)
     die "usage: list | download <owner/repo> <file.gguf> | switch KEY=VALUE ... | tune KEY=VALUE ..."
