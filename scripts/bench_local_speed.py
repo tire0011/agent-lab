@@ -5,8 +5,8 @@ Sends five fixed prompts - the four frozen ``benchmarks/tasks/*.md`` issues and
 one SEARCH/REPLACE edit task on a fixed file - with a fixed seed and
 temperature 0 to the llama-server at ``--url`` and prints one JSON document:
 per prompt and aggregated (``all`` and ``edit``) prompt tok/s, output tok/s,
-draft acceptance rate and wall time, plus available memory and llama-server
-RSS before and after (from ``/proc``, ``null`` where unknown).
+draft acceptance rate and wall time, plus memory and page-fault snapshots
+before and after (from ``/proc``, ``null`` where unknown).
 
     python scripts/bench_local_speed.py --url http://127.0.0.1:8080 > no-draft.json
     # switch the draft model on (scripts/fetch-draft-model.sh, then
@@ -184,20 +184,51 @@ def summarize(results: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def memory_snapshot(proc: Path = Path("/proc")) -> dict[str, Any]:
-    """MemAvailable (what ``free -m`` calls available) and llama-server RSS, in MiB."""
-    available = None
-    try:
-        for line in (proc / "meminfo").read_text().splitlines():
-            if line.startswith("MemAvailable:"):
-                available = int(line.split()[1]) // 1024
-    except (OSError, ValueError, IndexError):
-        pass
-    rss = None
-    pid = find_server_pid(proc)
+    """Read host memory and the local llama-server process counters."""
+    snapshot = {
+        "mem_available_mib": None, "swap_used_mib": None,
+        "llama_server_pid": find_server_pid(proc), "llama_server_rss_mib": None,
+        "llama_server_swap_kib": None, "llama_server_locked_kib": None,
+        "llama_server_minor_faults": None, "llama_server_major_faults": None,
+    }
+    meminfo = read_kib_fields(proc / "meminfo", {"MemAvailable", "SwapTotal", "SwapFree"})
+    if "MemAvailable" in meminfo:
+        snapshot["mem_available_mib"] = meminfo["MemAvailable"] // 1024
+    if "SwapTotal" in meminfo and "SwapFree" in meminfo:
+        snapshot["swap_used_mib"] = (meminfo["SwapTotal"] - meminfo["SwapFree"]) // 1024
+    pid = snapshot["llama_server_pid"]
     if pid is not None:
         rss_kb, _hwm = process_memory_kb(pid, proc)
-        rss = rss_kb // 1024 if rss_kb is not None else None
-    return {"mem_available_mib": available, "llama_server_rss_mib": rss}
+        snapshot["llama_server_rss_mib"] = rss_kb // 1024 if rss_kb is not None else None
+        status = read_kib_fields(proc / str(pid) / "status", {"VmSwap", "VmLck"})
+        snapshot["llama_server_swap_kib"] = status.get("VmSwap")
+        snapshot["llama_server_locked_kib"] = status.get("VmLck")
+        try:
+            raw = (proc / str(pid) / "stat").read_text()
+            # The command name can contain spaces and parentheses. The
+            # remaining fields start at field 3 (state).
+            fields = raw.rsplit(")", 1)[1].split()
+            minor, major = int(fields[7]), int(fields[9])
+        except (OSError, ValueError, IndexError):
+            pass
+        else:
+            snapshot["llama_server_minor_faults"] = minor
+            snapshot["llama_server_major_faults"] = major
+    return snapshot
+
+
+def read_kib_fields(path: Path, names: set[str]) -> dict[str, int]:
+    try:
+        lines = path.read_text().splitlines()
+    except OSError:
+        return {}
+    values = {}
+    for line in lines:
+        name, _, raw = line.partition(":")
+        fields = raw.split()
+        if name in names and fields and fields[0].isdigit():
+            values[name] = int(fields[0])
+    return values
 
 
 def speedup(current: dict[str, Any], baseline: dict[str, Any]) -> dict[str, float | None]:
