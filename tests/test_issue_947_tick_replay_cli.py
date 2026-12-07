@@ -13,6 +13,7 @@ not change (the script never writes to it).
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import importlib.util
 import json
 import os
@@ -191,6 +192,110 @@ class TickReplayCliTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         report = json.loads(result.stdout)
         self.assertEqual(report["actual_starts"], 300)
+
+
+    # --- review fix: an empty policy list is rejected like an unknown name ---
+
+    def _assert_rejected_as_empty(self, policy_value: str) -> None:
+        before = os.stat(self.db_path).st_mtime_ns
+        result = run_cli("--db", self.db_path, "--since", SINCE, "--until", UNTIL,
+                         "--policy", policy_value, "--json")
+        self.assertEqual(result.returncode, 2, (policy_value, result.stdout))
+        self.assertEqual(result.stdout, "")  # no report on a rejected policy list
+        self.assertIn("no policy given", result.stderr)
+        for name in POLICIES:
+            self.assertIn(name, result.stderr)
+        # Exiting non-zero never touches the DB either.
+        self.assertEqual(os.stat(self.db_path).st_mtime_ns, before)
+
+    def test_empty_policy_string_exits_2_and_lists_valid_names(self):
+        self._assert_rejected_as_empty("")
+
+    def test_only_commas_policy_exits_2_and_lists_valid_names(self):
+        self._assert_rejected_as_empty(",,")
+
+    def test_whitespace_and_commas_policy_exits_2(self):
+        self._assert_rejected_as_empty(" , ")
+
+    def test_valid_policy_list_with_blank_entries_still_runs(self):
+        result = run_cli("--db", self.db_path, "--since", SINCE, "--until", UNTIL,
+                         "--policy", " provider_cooldown , ,issue_loop_guard,", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        expected = dataclasses.asdict(
+            replay(self.rows, [POLICIES["provider_cooldown"], POLICIES["issue_loop_guard"]],
+                   datetime(2026, 11, 6, tzinfo=timezone.utc),
+                   datetime(2026, 12, 6, tzinfo=timezone.utc))
+        )
+        self.assertEqual(json.loads(result.stdout), expected)
+
+    def test_unknown_policy_leaves_db_untouched(self):
+        before = os.stat(self.db_path).st_mtime_ns
+        result = run_cli("--db", self.db_path, "--since", SINCE,
+                         "--policy", "no_such_policy")
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(os.stat(self.db_path).st_mtime_ns, before)
+
+    def test_running_twice_gives_identical_output_and_never_writes(self):
+        db = Path(self.db_path)
+        before = (db.stat().st_mtime_ns, hashlib.sha256(db.read_bytes()).hexdigest())
+        args = ("--db", self.db_path, "--since", SINCE, "--until", UNTIL,
+                "--policy", ALL_POLICIES, "--json")
+        first = run_cli(*args)
+        second = run_cli(*args)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(first.stdout, second.stdout)
+        after = (db.stat().st_mtime_ns, hashlib.sha256(db.read_bytes()).hexdigest())
+        self.assertEqual(after, before)
+        # The test DB is WAL mode (conftest: NEXUS_DB_DURABILITY=relaxed); a
+        # mode=ro reader may create the -wal/-shm side files, but it must never
+        # append a frame to the WAL, i.e. never write a page.
+        wal = Path(self.db_path + "-wal")
+        if wal.exists():
+            self.assertEqual(wal.stat().st_size, 0)
+
+    def test_missing_db_exits_1_and_is_not_created(self):
+        missing = Path(self.temp_dir.name) / "missing.db"
+        result = run_cli("--db", str(missing), "--since", SINCE,
+                         "--policy", "provider_cooldown")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("database not found", result.stderr)
+        self.assertFalse(missing.exists())
+
+    def test_corrupt_db_exits_1_without_changing_the_file(self):
+        broken = Path(self.temp_dir.name) / "broken.db"
+        broken.write_bytes(b"not a sqlite database" * 100)
+        before = (broken.stat().st_mtime_ns, broken.read_bytes())
+        result = run_cli("--db", str(broken), "--since", SINCE,
+                         "--policy", "provider_cooldown")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("error:", result.stderr)
+        self.assertEqual((broken.stat().st_mtime_ns, broken.read_bytes()), before)
+
+    def test_db_locked_by_a_writer_mid_transaction_is_read_without_writing(self):
+        # A writer that was interrupted halfway (open, uncommitted transaction)
+        # must not make the replay write, hang or see the uncommitted row.
+        writer = sqlite3.connect(self.db_path)
+        self.addCleanup(writer.close)
+        writer.execute("BEGIN")
+        writer.execute("UPDATE experiments SET status = 'running' WHERE id = 'exp-00-00'")
+        result = run_cli("--db", self.db_path, "--since", SINCE, "--until", UNTIL,
+                         "--policy", "provider_cooldown", "--json")
+        writer.rollback()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["actual_starts"], 300)
+
+    def test_select_policies_rejects_empty_and_keeps_order(self):
+        with self.assertRaisesRegex(ValueError, "no policy given"):
+            tick_replay_cli.select_policies(tick_replay_cli.parse_policy_names(",,"))
+        with self.assertRaisesRegex(ValueError, "no policy given"):
+            tick_replay_cli.select_policies([])
+        self.assertEqual(
+            tick_replay_cli.select_policies(
+                tick_replay_cli.parse_policy_names("issue_loop_guard, provider_cooldown")),
+            ["issue_loop_guard", "provider_cooldown"],
+        )
 
 
 if __name__ == "__main__":

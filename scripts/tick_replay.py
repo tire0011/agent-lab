@@ -19,7 +19,8 @@ report: actual vs simulated paid starts in ``[--since, --until)``, saved
 starts, lost merges and the first 5 skips. ``--json`` prints the same report as
 JSON (``dataclasses.asdict`` of the :class:`~modules.tick_replay.Report`).
 
-An unknown ``--policy`` name exits with code 2 and lists the valid names.
+An unknown ``--policy`` name, or an empty policy list (``--policy ""`` or
+``--policy ",,"``), exits with code 2 and lists the valid names.
 """
 
 from __future__ import annotations
@@ -152,14 +153,24 @@ def parse_date(value: str) -> datetime:
         ) from None
 
 
+def parse_policy_names(value: str) -> list[str]:
+    """Split the ``--policy`` value at commas, dropping blank entries."""
+    return [name.strip() for name in value.split(",") if name.strip()]
+
+
 def select_policies(names: Sequence[str]) -> list[str]:
     """Resolve the comma-separated ``--policy`` names, in given order.
 
-    Raises :class:`ValueError` listing the valid names for an unknown one.
+    Raises :class:`ValueError` listing the valid names for an unknown one or
+    for an empty list (``--policy ""``, ``--policy ",,"``, ``--policy " , "``):
+    the replay needs at least one policy, otherwise it silently reports
+    "nothing saved" for a typo.
     """
+    valid = ", ".join(sorted(POLICIES))
+    if not names:
+        raise ValueError(f"no policy given (valid policies: {valid})")
     unknown = [name for name in names if name not in POLICIES]
     if unknown:
-        valid = ", ".join(sorted(POLICIES))
         raise ValueError(
             f"unknown policy: {', '.join(unknown)} (valid policies: {valid})"
         )
@@ -239,9 +250,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    names = [name.strip() for name in args.policy.split(",") if name.strip()]
     try:
-        policies = select_policies(names)
+        policies = select_policies(parse_policy_names(args.policy))
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_UNKNOWN_POLICY
