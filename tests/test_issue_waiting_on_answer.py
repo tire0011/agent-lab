@@ -109,7 +109,23 @@ class WaitingCommentParsingTests(unittest.TestCase):
         self.assertEqual(_waiting_and_answer(issue), (True, ""))
 
 
+class GitHubToolIsFoundTests(unittest.TestCase):
+    def test_posting_a_comment_names_the_github_tool(self):
+        """2026-12-05: find_tool answered not_found for "post a comment on #811"."""
+        from modules.operations_registry import OperationsRegistry
+
+        spec = OperationsRegistry.__new__(OperationsRegistry)._build_specs()["github_mcp_call"]
+        self.assertTrue(spec.description.startswith("Post a comment on a GitHub issue"))
+        self.assertIn("post comment", spec.tags)
+        self.assertIn("comment on issue", spec.tags)
+
+
 class StepLimitOnIssueTests(unittest.TestCase):
+    def test_issue_runs_get_ten_steps(self):
+        from modules.task_orchestrator_parts.controller import ISSUE_MAX_STEPS
+
+        self.assertEqual(ISSUE_MAX_STEPS, 10)
+
     def test_a_github_write_already_done_finishes_the_run(self):
         observations = [{"tool": "operation", "operation": "github_mcp_call",
                          "args": {"tool": "add_issue_comment"}, "result": {"success": True}}]

@@ -468,9 +468,10 @@ class OperationsRegistry:
             ),
             "github_mcp_call": OperationSpec(
                 "github_mcp_call",
-                "Ein Tool des offiziellen GitHub-MCP-Servers aufrufen: Issues auflisten, lesen, "
-                "anlegen, kommentieren, aktualisieren und schließen, Commits und Repository-Inhalte "
-                "lesen. Standard-Repository: GITHUB_REPOSITORY (tire0011/agent-lab) (#41).",
+                "Post a comment on a GitHub issue (tool add_issue_comment), close or label an "
+                "issue (tool issue_write), open, list or read issues, read commits and repository "
+                "content - through the official GitHub MCP server. Default repository: "
+                "GITHUB_REPOSITORY (tire0011/agent-lab) (#41).",
                 [
                     OperationArgSpec("tool", "string", "Name des GitHub-MCP-Tools, z. B. list_issues.", required=True),
                     OperationArgSpec(
@@ -482,6 +483,8 @@ class OperationsRegistry:
                 ],
                 [
                     "github", "mcp", "issue", "issues", "create issue", "comment", "close issue",
+                    "post", "post comment", "comment on issue", "add_issue_comment", "issue_write",
+                    "close", "label", "reply", "report result",
                     "update issue", "list issues", "commits", "repository", "pull request", "todo", "problem",
                 ],
                 mutates_state=True,

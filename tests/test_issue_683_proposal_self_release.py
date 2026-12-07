@@ -49,6 +49,24 @@ class SelfReleaseTests(unittest.TestCase):
         self._tick(issues)
         self.assertEqual(self.released, [])
 
+    def test_a_held_proposal_says_once_that_it_waits_for_the_owner(self):
+        """2026-12-07: weekly review #884 named nexus_reviewer in passing and
+        silently stayed with the owner for a week."""
+        from modules.nexus_initiative import SAFEGUARD_HOLD_MARKER
+
+        comments: list[tuple[int, str]] = []
+        commenter = lambda n, t: comments.append((n, t))  # noqa: E731
+        self._tick([_proposal(884, body="see nexus_reviewer.py:414")], issue_commenter=commenter)
+        self.assertEqual(self.released, [])
+        self.assertEqual(len(comments), 1)
+        self.assertEqual(comments[0][0], 884)
+        self.assertIn(SAFEGUARD_HOLD_MARKER, comments[0][1])
+        self.assertIn("`nexus_reviewer`", comments[0][1])
+
+        self._tick([_proposal(884, body="see nexus_reviewer.py:414", comments=(comments[0][1],))],
+                   issue_commenter=commenter)
+        self.assertEqual(len(comments), 1)  # once only
+
     def test_the_wait_is_a_mailbox_setting(self):
         with sqlite3.connect(self.fx.db_path) as conn:
             conn.execute("CREATE TABLE IF NOT EXISTS service_settings (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT)")
