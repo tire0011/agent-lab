@@ -491,7 +491,12 @@ class GateRepairMixin:
         issue is not that repair issue (merges of other issues do nothing).
         """
         try:
-            record = gate_self_repair.read_switch_off_state(self._conn)
+            # The service lock serializes access to the shared connection: an
+            # unlocked read here can race a concurrent write transaction on
+            # self._conn (Python 3.12 raises sqlite3.InterfaceError for that),
+            # which would silently skip the repair check.
+            with self._lock:
+                record = gate_self_repair.read_switch_off_state(self._conn)
         except Exception:  # noqa: BLE001 - an unreadable gate is no state
             logger.warning(
                 "gate self-repair state unreadable; skipping the repair check",
@@ -518,7 +523,10 @@ class GateRepairMixin:
         known.
         """
         try:
-            record = gate_self_repair.read_switch_off_state(self._conn)
+            # Under the service lock, like every other read of the shared
+            # connection (see _gate_repair_issue_for).
+            with self._lock:
+                record = gate_self_repair.read_switch_off_state(self._conn)
         except Exception:  # noqa: BLE001 - an unreadable gate defers nothing
             return False
         return bool(
