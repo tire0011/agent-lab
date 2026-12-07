@@ -103,6 +103,7 @@ DECISION_SKIPPED_UNAPPROVED_ISSUE = "skipped_unapproved_issue"
 # safeguard or the owner said stop (#683); mailbox setting proposal_wait_hours.
 PROPOSAL_WAIT_HOURS = 12
 PLANNER_PROPOSAL_MARK = "Suggested by the Nexus planning step"
+SAFEGUARD_HOLD_MARKER = "<!-- nexus-safeguard-hold -->"
 SAFEGUARD_WORDS = (
     "daily budget", "daily_budget", "extra_budget", "_spent_today", "budget limit",
     "approval", "issue_approvals", "trusted", "sudo", "sudoers", "setup-nexus",
@@ -1841,7 +1842,9 @@ class NexusInitiativeService:
         if PLANNER_PROPOSAL_MARK not in body or title.lower().startswith("nexus needs"):
             return False
         text = f"{title}\n{body}".lower()
-        if any(word in text for word in SAFEGUARD_WORDS):
+        hits = [word for word in SAFEGUARD_WORDS if word in text]
+        if hits:
+            self._note_safeguard_hold(issue, hits)
             return False
         for comment in issue.get("comments") or []:
             if re.search(r"\bstop\b", str(comment.get("body") if isinstance(comment, dict) else comment), re.I):
@@ -1859,6 +1862,27 @@ class NexusInitiativeService:
             logger.warning("initiative: could not release proposal #%s: %s", issue.get("number"), exc)
             return False
         return True
+
+    def _note_safeguard_hold(self, issue: dict[str, Any], hits: list[str]) -> None:
+        """Say once on the issue that it waits for the owner, and why.
+
+        2026-12-07: weekly review #884 named ``nexus_reviewer`` in passing and
+        silently stayed with the owner for a week."""
+        if self._issue_commenter is None:
+            return
+        if any(SAFEGUARD_HOLD_MARKER in str(c.get("body") if isinstance(c, dict) else c)
+               for c in issue.get("comments") or []):
+            return
+        words = ", ".join(f"`{word}`" for word in hits[:5])
+        try:
+            self._issue_commenter(
+                int(issue["number"]),
+                f"{SAFEGUARD_HOLD_MARKER}\nNexus does not release this proposal itself: it mentions "
+                f"its own safeguards ({words}). It waits for the owner: remove the `proposal` "
+                "label to let Nexus work on it, or close it.",
+            )
+        except Exception as exc:  # noqa: BLE001 - tried again next tick
+            logger.warning("initiative: safeguard-hold comment failed for #%s: %s", issue.get("number"), exc)
 
     def _proposal_wait_hours(self) -> int:
         raw = self._text_setting("nexus.proposal_wait_hours")

@@ -48,6 +48,7 @@ from modules.task_orchestrator_parts.core import (
 logger = logging.getLogger("modules.task_orchestrator")
 
 _GITHUB_READ_TOOLS = ("list_", "get_", "search_", "issue_read")
+ISSUE_MAX_STEPS = 10
 
 
 def _github_write_done(observations: list[dict[str, Any]]) -> str | None:
@@ -141,7 +142,10 @@ class ControllerLoopMixin:
         # The budget is logged when it changes, not every turn; see below.
         last_budget_shape: tuple[Any, ...] | None = None
 
-        for _ in range(self.max_steps):
+        # 2026-12-05: 6 steps were too few on issues to run a probe and post its
+        # result (#910, #924 went to experiments that changed nothing).
+        steps = max(self.max_steps, ISSUE_MAX_STEPS) if getattr(session, "source_type", None) == "issue" else self.max_steps
+        for _ in range(steps):
             state_token = self._state_token(task)
             within_budget, step = self.loop_guard.claim_step(session.id, state_token)
             if not within_budget:
