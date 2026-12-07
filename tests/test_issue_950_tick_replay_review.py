@@ -90,7 +90,6 @@ class DeepCopyTests(unittest.TestCase):
         self.assertEqual(rows[0]["error"], "kaboom")
         self.assertEqual(rows[1]["provider"], "codex")
 
-
     def test_mapping_mutation_before_failure_or_interrupt_leaves_no_state(self):
         rows = [UserDict(row) for row in cooling_codex_history()]
         rows.append(UserDict(_row("c1", 60, issue=746, provider="codex")))
@@ -275,7 +274,6 @@ class CliProvidersTests(unittest.TestCase):
     def test_cli_default_runs_without_site_packages_or_worker_imports(self):
         code = """
 import sys
-from scripts.tick_replay import main
 
 class BlockWorkers:
     def find_spec(self, fullname, *args):
@@ -283,6 +281,8 @@ class BlockWorkers:
             raise ImportError(fullname)
 
 sys.meta_path.insert(0, BlockWorkers())
+from scripts.tick_replay import main
+
 raise SystemExit(main())
 """
         config = Path(self.temp_dir.name) / "models.json"
