@@ -8,12 +8,31 @@ A start any policy skips would not have been paid for, so it counts as
 
 The module is pure: no clock reads, no DB, no subprocess, no network. The same
 input always gives the same report. Rows are plain dicts with ``started_at``,
-``ended_at``, ``issue``, ``provider``, ``status``, ``error``,
+``ended_at``, ``issue``, ``provider``, ``status``, ``error``, ``diff_text``,
 ``implementation_usage_json`` and ``duration`` (ISO strings or datetimes).
 
 :func:`provider_cooldown` is the #753 policy: a "weekly limit" message, or a
 run under 10 s with empty implementation usage, cools that provider for an
 hour; when every provider in play is cooling, the start is skipped.
+
+#946 (part 2 of #755) adds three more policies, all registered in
+:data:`POLICIES`:
+
+- :func:`issue_loop_guard`: more than 3 no-change ends on the same issue
+  within 1 h skips that issue for 6 h, measured from the fourth end of the
+  latest such group (the same trigger the live loop guard in
+  ``modules/nexus_initiative`` uses).
+- :func:`same_gate_reason_x3` (#730): the same gate failure reason 3 times in
+  a row skips the next start that would hit that gate.
+- :func:`already_on_main_repeat`: an issue whose last end recorded
+  ``no_changes_cause=already_on_main`` is skipped.
+
+The row markers mirror the stored error formats of ``modules/no_changes_cause``
+and ``modules/timing_check`` as plain string constants: this module stays pure
+and never imports those (side-effecting) modules. The one exception is
+``modules/gate_signature``, a side-effect-free helper holding the #730
+gate-failure signature rules, shared with ``modules/gate_self_repair`` so the
+replay and the live switch-off detection classify gate failures identically.
 """
 
 from __future__ import annotations
@@ -24,6 +43,8 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterable, Mapping, Sequence, Union
+
+from modules.gate_signature import timing_failure_signature
 
 Decision = Union[str, tuple[str, str]]
 Policy = Callable[[Sequence[Mapping[str, Any]], Mapping[str, Any]], Decision]
@@ -40,6 +61,41 @@ QUICK_EMPTY_COOLDOWN = timedelta(hours=1)
 MERGED_STATUSES = frozenset({"merged", "adopted"})
 
 _WEEKLY_LIMIT_RE = re.compile(r"weekly\s+limit", re.IGNORECASE)
+
+# #946: the stored markers, mirrored as constants to keep this module pure.
+# A "no-change end" reproduces the eligibility of the live loop guard in
+# modules/nexus_initiative._loop_guarded_issues: a run in one of the
+# no-change statuses (modules/nexus_initiative._NO_CHANGE_STATUSES) that
+# either produced an empty diff or whose error carries the no-publishable
+# text of modules/no_changes_cause.NO_PUBLISHABLE, minus goal-policy
+# rejections (status ``rejected`` with a ``goal ...`` reason, which
+# modules/experiment_service/policy.py rejects before any work). The
+# ``no_changes_cause=<cause>`` token (#909) is read separately. A gate failure
+# is a ``failed`` run whose error starts with the timing-check prefix
+# (modules/timing_check.TIMING_SENSITIVE_PREFIX, #730); its reason is the
+# #730 signature from modules/gate_signature.timing_failure_signature.
+NO_CHANGE_MARKER = "no publishable source/test/documentation changes"
+NO_CHANGES_CAUSE_TOKEN = "no_changes_cause="
+ALREADY_ON_MAIN_CAUSE = "already_on_main"
+NO_CHANGE_STATUSES = frozenset(
+    {"failed", "timed_out", "rejected", "interrupted", "needs_review", "cancelled"}
+)
+# The ``goal ``-prefixed rejection reasons of
+# modules/experiment_service/policy._POLICY_RULE_PREFIXES, mirrored here so a
+# goal-policy rejection never counts as a no-change end.
+GOAL_POLICY_REJECTION_PREFIXES = (
+    "goal mentions disallowed keyword",
+    "goal describes an actual secret/credential action",
+)
+
+# issue_loop_guard: more than LOOP_MAX no-change ends on one issue inside
+# LOOP_WINDOW skip that issue for LOOP_SKIP (#946).
+LOOP_WINDOW = timedelta(hours=1)
+LOOP_MAX_NO_CHANGE_ENDS = 3
+LOOP_SKIP = timedelta(hours=6)
+# same_gate_reason_x3: this many consecutive identical gate failure reasons in
+# the ended history skip the next start (#730, #946).
+GATE_STREAK = 3
 
 
 def _parse_time(value: Any) -> datetime | None:
@@ -109,6 +165,63 @@ def row_is_merged(row: Mapping[str, Any]) -> bool:
     return str(row.get("status") or "") in MERGED_STATUSES
 
 
+_RECORDED_CAUSE_RE = re.compile(re.escape(NO_CHANGES_CAUSE_TOKEN) + r"([a-z_]+)")
+
+
+def row_no_changes_cause(row: Mapping[str, Any]) -> str | None:
+    """The ``no_changes_cause=<cause>`` token in the row's error, if any (#909)."""
+    match = _RECORDED_CAUSE_RE.search(str(row.get("error") or ""))
+    return match.group(1) if match else None
+
+
+def row_diff_is_empty(row: Mapping[str, Any]) -> bool:
+    """True when the row's publishable diff is empty (a missing diff is empty,
+    the same ``COALESCE(diff_text, '') = ''`` the live loop guard queries)."""
+    return not str(row.get("diff_text") or "")
+
+
+def row_is_goal_policy_rejection(row: Mapping[str, Any]) -> bool:
+    """True for a run the goal policy rejected before any work (#408).
+
+    Mirrors ``modules/nexus_initiative._is_goal_policy_rejection``: status
+    ``rejected`` with an error starting with a ``goal `` rejection reason.
+    """
+    if str(row.get("status") or "") != "rejected":
+        return False
+    return str(row.get("error") or "").startswith(GOAL_POLICY_REJECTION_PREFIXES)
+
+
+def row_is_no_change_end(row: Mapping[str, Any]) -> bool:
+    """True when the row counts as a no-change end for the loop guard (#753).
+
+    Same eligibility as the live loop guard in
+    ``modules/nexus_initiative._loop_guarded_issues``: a terminal run in
+    :data:`NO_CHANGE_STATUSES` with an empty diff or the no-publishable marker
+    in its error, except goal-policy rejections, which stopped before any
+    work and must not count.
+    """
+    if str(row.get("status") or "") not in NO_CHANGE_STATUSES:
+        return False
+    if row_is_goal_policy_rejection(row):
+        return False
+    return row_diff_is_empty(row) or NO_CHANGE_MARKER in str(row.get("error") or "")
+
+
+def row_gate_failure_reason(row: Mapping[str, Any]) -> str | None:
+    """The canonical gate failure reason of a ``failed`` row, or None (#730).
+
+    Only ``failed`` rows count: a ``needs_review`` row keeps the timing prefix
+    but is a review, not a failure, and breaks the streak. The reason is the
+    #730 signature from :func:`modules.gate_signature.timing_failure_signature`
+    - the sorted, deduplicated set of complete flagged-test ids, ignoring the
+    ``; hint:`` suffix - so the same failure with the ids in a different order
+    is the same reason and ambiguous legacy errors give None.
+    """
+    if str(row.get("status") or "") != "failed":
+        return None
+    return timing_failure_signature(str(row.get("error") or ""))
+
+
 def _decision_reason(decision: Decision) -> str | None:
     """The skip reason, or ``None`` for allow. Anything not a skip is an allow."""
     if isinstance(decision, tuple) and len(decision) == 2 and decision[0] == "skip":
@@ -161,8 +274,116 @@ def provider_cooldown(history: Sequence[Mapping[str, Any]], row: Mapping[str, An
     return ALLOW
 
 
+def issue_loop_guard(history: Sequence[Mapping[str, Any]], row: Mapping[str, Any]) -> Decision:
+    """Skip an issue with more than 3 no-change ends within 1 h, for 6 h (#946).
+
+    All no-change ends of the candidate's issue that ended by its start are
+    considered, not only the ones inside the hour before it. Among the sorted
+    end times, the *latest* group of :data:`LOOP_MAX_NO_CHANGE_ENDS` + 1 ends
+    spanning at most :data:`LOOP_WINDOW` decides: when such a group exists,
+    its fourth (latest) end is the trigger and the issue is skipped until
+    :data:`LOOP_SKIP` after that trigger - the same trigger the live loop
+    guard in ``modules/nexus_initiative._loop_guarded_issues`` computes. So
+    four ends at minutes 1, 11, 21 and 31 pause the issue until minute 391,
+    and a retry at minute 90 (the ends have aged out of the one-hour window)
+    is still skipped. Other issues are never skipped by this policy.
+    """
+    now = row_started(row)
+    issue = row.get("issue")
+    if now is None or issue is None:
+        return ALLOW
+    ends = sorted(
+        ended
+        for r in history
+        if r.get("issue") == issue and row_is_no_change_end(r)
+        for ended in (row_ended(r),)
+        if ended is not None and ended <= now
+    )
+    quick = LOOP_MAX_NO_CHANGE_ENDS + 1
+    trigger: datetime | None = None
+    for i in range(quick - 1, len(ends)):
+        if ends[i] - ends[i - quick + 1] <= LOOP_WINDOW:
+            trigger = ends[i]
+    if trigger is None or now >= trigger + LOOP_SKIP:
+        return ALLOW
+    skip_until = trigger + LOOP_SKIP
+    return (
+        "skip",
+        f"issue_loop_guard: issue {issue} had more than {LOOP_MAX_NO_CHANGE_ENDS} "
+        f"no-change ends within 1 h (triggered at {trigger.isoformat()}), "
+        f"skipped until {skip_until.isoformat()}",
+    )
+
+
+def same_gate_reason_x3(history: Sequence[Mapping[str, Any]], row: Mapping[str, Any]) -> Decision:
+    """Skip the next start that would hit a gate failing 3 times in a row (#730).
+
+    The ended history is walked in end order; the trailing streak of
+    consecutive ``failed`` rows with the *same* gate failure reason is counted
+    (any other end breaks the streak). With a streak of at least
+    :data:`GATE_STREAK`, a candidate is skipped only when it *would hit that
+    gate* - in replay that is read from the candidate's own recorded end: its
+    gate failure reason must equal the streaking reason. A candidate that
+    would have merged, failed before the gate (``kaboom``) or hit a different
+    gate stays eligible.
+
+    In replay the recorded end of a skipped start still enters the history of
+    later starts (the replay is counterfactual over the recorded rows), but a
+    start is skipped only when its own recorded reason equals the streak's
+    reason, so a skipped end can only extend the streak, never reset it. The
+    streak ends at the first recorded end that is not the same gate failure.
+    """
+    streak_reason: str | None = None
+    streak = 0
+    for r in sorted(history, key=lambda r: (row_ended(r), row_started(r))):  # type: ignore[type-var]
+        reason = row_gate_failure_reason(r)
+        if reason is None or reason != streak_reason:
+            streak_reason = reason
+            streak = 1 if reason is not None else 0
+        else:
+            streak += 1
+    if streak_reason is None or streak < GATE_STREAK:
+        return ALLOW
+    if row_gate_failure_reason(row) != streak_reason:
+        return ALLOW
+    return (
+        "skip",
+        f"same_gate_reason_x3: gate failure {streak_reason} ended {streak} "
+        "times in a row, the candidate would hit the same gate",
+    )
+
+
+def already_on_main_repeat(history: Sequence[Mapping[str, Any]], row: Mapping[str, Any]) -> Decision:
+    """Skip an issue whose last end recorded ``no_changes_cause=already_on_main``.
+
+    The latest ended history row of the candidate's issue decides: only when
+    that row carries the ``already_on_main`` cause is the issue skipped. An
+    issue with no ended history, or whose last end was anything else, runs.
+    """
+    issue = row.get("issue")
+    if issue is None:
+        return ALLOW
+    same_issue = [
+        r for r in history
+        if r.get("issue") == issue and row_ended(r) is not None
+    ]
+    if not same_issue:
+        return ALLOW
+    last = max(same_issue, key=lambda r: (row_ended(r), row_started(r)))  # type: ignore[type-var]
+    if row_no_changes_cause(last) == ALREADY_ON_MAIN_CAUSE:
+        return (
+            "skip",
+            f"already_on_main_repeat: issue {issue} last ended "
+            f"no_changes_cause={ALREADY_ON_MAIN_CAUSE}",
+        )
+    return ALLOW
+
+
 POLICIES: dict[str, Policy] = {
     "provider_cooldown": provider_cooldown,
+    "issue_loop_guard": issue_loop_guard,
+    "same_gate_reason_x3": same_gate_reason_x3,
+    "already_on_main_repeat": already_on_main_repeat,
 }
 
 
