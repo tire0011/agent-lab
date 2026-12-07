@@ -9,7 +9,7 @@
 #   extra RAM (#865). SPEC_TYPE wins when both are set. Flag names are
 #   build-specific: current llama.cpp builds removed --draft-max/--draft-min
 #   in favour of --spec-draft-n-max/--spec-draft-n-min.
-# - MLOCK=1 (#699): --mlock, so the model is never paged out to swap. The
+# - MLOCK=1 (#699): --mlock, requesting that the model stay resident. The
 #   systemd drop-in written by nexus-llama-model tune MLOCK=1 raises
 #   LimitMEMLOCK so the lock can actually succeed.
 

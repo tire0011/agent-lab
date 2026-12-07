@@ -734,14 +734,25 @@ touches nothing outside the list and loads no kernel modules:
     sudo nexus-llama-model tune SWAPPINESS=10            # /proc/sys/vm/swappiness
     sudo nexus-llama-model list                          # shows the applied values under "OS tuning (#699)"
 
-Accepted values: `MLOCK=0|1`, `THP=never|madvise|always`, `NICE=-5..0`,
-`SWAPPINESS=1..60`; anything else is refused. Prior values are preserved, and
-if llama-server is not healthy after the change the whole previous state
-(conf, drop-in, THP, swappiness) is restored automatically. `MLOCK` and `NICE`
-make the unit restart llama-server; `THP` and `SWAPPINESS` apply live without a
-restart. Applied values are persisted in `/etc/agent-lab/llama-tune.state`.
-Measure each setting on its own with `scripts/bench_local_speed.py` and keep
-only what is clearly better.
+The allowlist accepts `MLOCK=0|1`, `THP=never|madvise|always`, `NICE=-5..0`
+and `SWAPPINESS=1..60`. `MLOCK` and `NICE` restart the service.
+THP and swappiness apply live to the whole host and reset on reboot unless
+other host configuration applies them. Failed changes restore the touched
+settings. Exit 4 reports a completed rollback. Exit 5 reports a failed
+restore or service recovery and gives the location of the retained snapshot.
+`list` shows the last successful requests from
+`/etc/agent-lab/llama-tune.state`. Read the kernel and unit values directly
+to confirm current settings.
+
+The issue handover reports 2.95 output tok/s and 3.4 GiB of llama-server
+memory in swap. Before testing a candidate, record the current settings and
+capture a fresh baseline with `scripts/bench_local_speed.py`. Change one
+setting per run and pass the baseline JSON with `--baseline`. Use the same
+model, prompt set, and warm-up procedure each time. Compare output tok/s,
+RSS, swap, and minor and major page-fault deltas for the same PID within
+each run. For `MLOCK=1`, check locked memory to verify the flag took effect.
+Restore the baseline between runs. If a baseline lies outside the allowlist,
+an operator must restore it directly. Keep only a repeatable improvement.
 
 ## Known limitations
 
