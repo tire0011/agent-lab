@@ -9,6 +9,9 @@
 #   extra RAM (#865). SPEC_TYPE wins when both are set. Flag names are
 #   build-specific: current llama.cpp builds removed --draft-max/--draft-min
 #   in favour of --spec-draft-n-max/--spec-draft-n-min.
+# - MLOCK=1 (#699): --mlock, so the model is never paged out to swap. The
+#   systemd drop-in written by nexus-llama-model tune MLOCK=1 raises
+#   LimitMEMLOCK so the lock can actually succeed.
 
 set -euo pipefail
 
@@ -31,6 +34,7 @@ CTX="8192"
 THREADS="2"
 PARALLEL="1"
 PORT="8080"
+MLOCK="0"                  # #699: 1 = --mlock (needs LimitMEMLOCK from the drop-in)
 
 if [[ -r "$CONF" ]]; then
     while IFS='=' read -r key value; do
@@ -53,12 +57,16 @@ if [[ -r "$CONF" ]]; then
             THREADS) THREADS="$value" ;;
             PARALLEL) PARALLEL="$value" ;;
             PORT) PORT="$value" ;;
+            MLOCK) MLOCK="$value" ;;
         esac
     done < <(grep -E '^[A-Z_]+=' "$CONF")
 fi
 
 args=(--model "$MODEL_DIR/$MODEL" --host 127.0.0.1 --port "$PORT"
       --threads "$THREADS" --ctx-size "$CTX" --parallel "$PARALLEL")
+if [[ "$MLOCK" == "1" ]]; then
+    args+=(--mlock)
+fi
 if [[ -n "$SPEC_TYPE" ]]; then
     # Draftless speculative decoding (#865): n-gram modes need no draft model
     # and no extra RAM. Unset SPEC_NGRAM_* keys are left to llama-server's own
