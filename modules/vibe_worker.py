@@ -31,13 +31,18 @@ from __future__ import annotations
 import json
 import math
 import os
-import shutil
 import subprocess
 import tempfile
 import time
 from pathlib import Path
 from typing import Any
 
+from modules.coding_provider import (
+    ENV_VIBE_BIN as ENV_VIBE_BIN,
+    PROVIDER_MISTRAL as PROVIDER,
+    default_vibe_bin,
+    vibe_available as vibe_available,
+)
 from modules.worker_audit import audit_run
 from modules.coding_worker import (
     WorkerConfigError,
@@ -50,13 +55,10 @@ from modules.coding_worker import (
     watchdog_error,
 )
 
-#: Same provider name as the API worker: the rotation entry stays ``mistral``.
-PROVIDER = "mistral"
 #: Provider label used in the ``runs`` audit table (#810): Vibe runs are billed
 #: to the Vibe Code subscription, which is a different bucket than the
 #: pay-per-token Mistral API worker that shares the rotation name.
 AUDIT_PROVIDER = "vibe"
-ENV_VIBE_BIN = "AGENT_VIBE_BIN"
 ENV_VIBE_MODEL = "AGENT_VIBE_MODEL"
 
 _DEFAULT_MAX_OUTPUT_BYTES = 512 * 1024
@@ -93,25 +95,6 @@ def edit_tools(stdout: str) -> list[str]:
             if tool not in _READ_ONLY_TOOL_NAMES:
                 tools.add(tool)
     return sorted(tools)
-
-
-#: Where `uv tool install mistral-vibe` puts the CLI for the service user. The
-#: services run with the default PATH, which does not include it (2026-11-21:
-#: Mistral silently fell back to the API worker).
-_SERVICE_USER_VIBE = "/home/agent/.local/bin/vibe"
-
-
-def default_vibe_bin() -> str:
-    """``AGENT_VIBE_BIN`` wins; then ``vibe`` on PATH; then the service user's
-    local bin directory (like ``claude_worker._default_claude_bin``)."""
-    configured = os.environ.get(ENV_VIBE_BIN)
-    if configured:
-        return configured
-    return shutil.which("vibe") or _SERVICE_USER_VIBE
-
-
-def vibe_available() -> bool:
-    return shutil.which(default_vibe_bin()) is not None
 
 
 def _final_message(stdout: str) -> str | None:

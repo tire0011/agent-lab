@@ -12,9 +12,10 @@ import logging
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
-import httpx
+if TYPE_CHECKING:
+    import httpx
 
 logger = logging.getLogger(__name__)
 
@@ -91,15 +92,19 @@ def candidates(models: list[ModelSpec], *, role: str | None = None, max_cost: st
     return sorted(chosen, key=lambda m: COST_ORDER.index(m.cost))
 
 
-Transport = Callable[[str, dict[str, str], dict[str, Any]], httpx.Response]
+Transport = Callable[[str, dict[str, str], dict[str, Any]], "httpx.Response"]
 
 
 def _post(url: str, headers: dict[str, str], body: dict[str, Any]) -> httpx.Response:
+    import httpx
+
     return httpx.post(url, headers=headers, json=body, timeout=_TIMEOUT_SECONDS)
 
 
 def chat(spec: ModelSpec, prompt: str, *, max_tokens: int = 1500, transport: Transport | None = None) -> ChatResult:
     """One chat completion against *spec*."""
+    import httpx
+
     headers = dict(spec.headers)
     headers["Content-Type"] = "application/json"
     if spec.api_key_env:

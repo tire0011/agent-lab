@@ -1,32 +1,19 @@
-"""#950: review follow-up for #945 in modules/tick_replay.py.
-
-The review of PR #949 (the #945 merge) deferred two fixes, covered here:
-
-1. Policies used to get shallow copies (``dict(r)``) of the rows, so a policy
-   editing a nested value inside a row could still change the caller's input
-   or what the next policy sees. :func:`modules.tick_replay.replay` now hands
-   every policy its own deep copies.
-2. :func:`modules.tick_replay.provider_cooldown` only counted providers that
-   appear in the history or the candidate row, so a configured provider that
-   has never run was invisible and a start could be skipped even though that
-   provider could have taken it. The policy now accepts the configured
-   provider list, :func:`modules.tick_replay.replay` forwards it to every
-   policy that declares a ``providers`` parameter, and the
-   ``scripts/tick_replay.py`` CLI passes the live configuration by default.
-
-The module tests use fixture rows only: no DB, no subprocess, no network. The
-CLI tests reuse the synthetic-DB helpers of tests/test_issue_947_tick_replay_cli.
-"""
+"""Regression tests for tick replay policy isolation and provider selection (#950)."""
 
 from __future__ import annotations
 
 import dataclasses
 import json
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
+from collections import UserDict
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
+from unittest.mock import patch
 
 from modules.tick_replay import POLICIES, provider_cooldown, replay
 from tests.test_issue_945_tick_replay import T0, WEEKLY_LIMIT, _row, sequence_2026_11_18
@@ -104,6 +91,31 @@ class DeepCopyTests(unittest.TestCase):
         self.assertEqual(rows[1]["provider"], "codex")
 
 
+    def test_mapping_mutation_before_failure_or_interrupt_leaves_no_state(self):
+        rows = [UserDict(row) for row in cooling_codex_history()]
+        rows.append(UserDict(_row("c1", 60, issue=746, provider="codex")))
+        for row in rows:
+            row["implementation_usage_json"] = UserDict(tokens=[0])
+        clean = replay(rows, [provider_cooldown], *WINDOW_2H)
+
+        for failure in (RuntimeError, KeyboardInterrupt):
+            with self.subTest(failure=failure):
+                def fail_halfway(history, row):
+                    self.assertIs(type(row), dict)
+                    row["implementation_usage_json"]["tokens"].append(1)
+                    if history:
+                        self.assertIs(type(history[0]), dict)
+                        history[0]["implementation_usage_json"]["tokens"].clear()
+                        raise failure("after mutation")
+                    return "allow"
+
+                with self.assertRaisesRegex(failure, "after mutation"):
+                    replay(rows, [fail_halfway, provider_cooldown], *WINDOW_2H)
+                for row in rows:
+                    self.assertEqual(row["implementation_usage_json"]["tokens"], [0])
+                self.assertEqual(replay(rows, [provider_cooldown], *WINDOW_2H), clean)
+
+
 class ProviderCooldownConfiguredProvidersTests(unittest.TestCase):
     """#950 fix 2: a configured provider that never ran still counts."""
 
@@ -143,15 +155,17 @@ class ProviderCooldownConfiguredProvidersTests(unittest.TestCase):
         self.assertIn("codex", decision[1])
         self.assertIn("mistral", decision[1])
 
-    def test_history_provider_outside_the_configured_list_still_counts(self):
-        # A provider seen in the history but not configured anymore is still
-        # in play: with it not cooling, the start is allowed.
+    def test_explicit_eligibility_excludes_retired_history_and_candidate_providers(self):
         history = cooling_codex_history() + [
             _row("g0", 52, issue=745, provider="legacy", seconds=600.0),
         ]
-        candidate = _row("c1", 60, issue=746, provider="codex", seconds=600.0)
+        candidate = _row("c1", 60, issue=746, provider="retired", seconds=600.0)
         decision = provider_cooldown(history, candidate, providers=["codex"])
-        self.assertEqual(decision, "allow")
+        self.assertEqual(decision[0], "skip")
+        self.assertNotIn("legacy", decision[1])
+        self.assertNotIn("retired", decision[1])
+        self.assertEqual(provider_cooldown(history, candidate), "allow")
+        self.assertEqual(provider_cooldown(history, candidate, providers=[]), "allow")
 
 
 class ReplayProvidersForwardingTests(unittest.TestCase):
@@ -166,8 +180,8 @@ class ReplayProvidersForwardingTests(unittest.TestCase):
         rows = self.rows()
         calls = []
 
-        def two_arg_policy(history, row):
-            calls.append(row["id"])
+        def two_arg_policy(history, providers):
+            calls.append(providers["id"])
             return "allow"
 
         report = replay(rows, [two_arg_policy, provider_cooldown], *WINDOW_2H)
@@ -189,6 +203,45 @@ class ReplayProvidersForwardingTests(unittest.TestCase):
                         providers=["codex", "claude", "mistral"])
         self.assertEqual((report.saved, report.simulated_starts), (0, 2))
 
+    def test_omitted_providers_preserve_partial_and_policy_defaults(self):
+        bound = partial(provider_cooldown, providers=["codex", "claude"])
+
+        def with_default(history, row, *, providers=("codex", "claude")):
+            return provider_cooldown(history, row, providers)
+
+        for policy in (bound, with_default):
+            with self.subTest(policy=policy):
+                self.assertEqual(replay(self.rows(), [policy], *WINDOW_2H).saved, 0)
+                self.assertEqual(
+                    replay(self.rows(), [policy], *WINDOW_2H, providers=["codex"]).saved, 1
+                )
+
+    def test_positional_only_provider_parameter_keeps_its_default(self):
+        def positional_only(history, row, providers=("codex",), /):
+            return provider_cooldown(history, row, providers)
+
+        report = replay(self.rows(), [positional_only], *WINDOW_2H,
+                        providers=["codex", "claude"])
+        self.assertEqual(report.saved, 1)
+
+    def test_provider_argument_cannot_change_later_calls(self):
+        def tries_to_clear(history, row, *, providers):
+            self.assertEqual(providers, ("codex",))
+            with self.assertRaises(AttributeError):
+                providers.clear()
+            return "allow"
+
+        providers = ["codex"]
+        rows = self.rows()
+        expected = replay(rows, [provider_cooldown], *WINDOW_2H, providers=providers)
+        for _ in range(2):
+            self.assertEqual(
+                replay(rows, [tries_to_clear, provider_cooldown], *WINDOW_2H,
+                       providers=providers),
+                expected,
+            )
+        self.assertEqual(providers, ["codex"])
+
     def test_none_providers_keeps_the_history_only_behaviour(self):
         rows = self.rows()
         report = replay(rows, [provider_cooldown], *WINDOW_2H, providers=None)
@@ -203,6 +256,52 @@ class CliProvidersTests(unittest.TestCase):
         self.addCleanup(self.temp_dir.cleanup)
         self.db_path = str(Path(self.temp_dir.name) / "agent.db")
         self.rows = build_synthetic_db(self.db_path)
+
+    def test_default_uses_pin_then_available_providers_then_allow_list(self):
+        from modules import coding_provider
+
+        with patch.dict(os.environ, {"AGENT_CODING_PROVIDER": "claude",
+                                     "AGENT_CODING_PROVIDERS": "codex,mistral"}):
+            with patch.object(coding_provider, "is_available") as available:
+                self.assertEqual(tick_replay_cli.configured_providers(), ["claude"])
+                available.assert_not_called()
+            os.environ["AGENT_CODING_PROVIDER"] = ""
+            with patch.object(coding_provider, "is_available",
+                              side_effect=lambda provider: provider == "codex"):
+                self.assertEqual(tick_replay_cli.configured_providers(), ["codex"])
+            with patch.object(coding_provider, "is_available", return_value=False):
+                self.assertEqual(tick_replay_cli.configured_providers(), ["codex", "mistral"])
+
+    def test_cli_default_runs_without_site_packages_or_worker_imports(self):
+        code = """
+import sys
+from scripts.tick_replay import main
+
+class BlockWorkers:
+    def find_spec(self, fullname, *args):
+        if fullname == "httpx" or fullname.endswith("_worker"):
+            raise ImportError(fullname)
+
+sys.meta_path.insert(0, BlockWorkers())
+raise SystemExit(main())
+"""
+        config = Path(self.temp_dir.name) / "models.json"
+        config.write_text(json.dumps({"models": [{
+            "id": "test", "model": "test", "base_url": "https://api.mistral.ai/v1",
+            "roles": ["coding"],
+        }]}))
+        env = dict(os.environ, AGENT_CODING_PROVIDER="", AGENT_CODING_PROVIDERS="mistral,codex",
+                   AGENT_VIBE_BIN=str(config), AGENT_CODEX_BIN=str(config),
+                   NEXUS_MODELS_FILE=str(config))
+        for policy in ("provider_cooldown", "issue_loop_guard"):
+            with self.subTest(policy=policy):
+                result = subprocess.run(
+                    [sys.executable, "-S", "-c", code, "--db", self.db_path,
+                     "--since", SINCE, "--until", UNTIL, "--policy", policy],
+                    env=env, capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("providers: mistral\n", result.stdout)
 
     def test_default_providers_come_from_the_live_configuration(self):
         result = run_cli("--db", self.db_path, "--since", SINCE, "--until", UNTIL,

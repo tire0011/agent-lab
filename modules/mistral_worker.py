@@ -30,6 +30,7 @@ from typing import Any
 import httpx
 
 from modules import model_registry
+from modules.coding_provider import PROVIDER_MISTRAL as PROVIDER, _MISTRAL_API_HOST, coding_model
 from modules.coding_worker import (
     WorkerConfigError,
     WorkerResult,
@@ -53,12 +54,6 @@ from modules.local_edit_format import edits_to_diff
 from modules.local_file_localizer import parse_likely_files
 from modules.worker_audit import audit_run
 
-#: This worker's provider name as recorded on every :class:`WorkerResult`.
-PROVIDER = "mistral"
-
-#: Only models on Mistral's own API may be drawn for this provider.
-_MISTRAL_API_HOST = "api.mistral.ai"
-
 _DEFAULT_MAX_OUTPUT_BYTES: int = 64 * 1024
 _DEFAULT_TIMEOUT_SECONDS: int = 120
 _DEFAULT_SANDBOX: str = "read-only"
@@ -66,19 +61,6 @@ _DEFAULT_SANDBOX: str = "read-only"
 _MAX_TOKENS: int = 4096
 # Conversion and git-apply steps are local, not model time.
 _PATCH_TIMEOUT_SECONDS: float = 30.0
-
-
-def coding_model(models: list[model_registry.ModelSpec] | None = None) -> model_registry.ModelSpec | None:
-    """The first available Mistral coding-role registry model, cheapest first;
-    ``None`` when no Mistral model has its API key set. Only ``api.mistral.ai``
-    endpoints count, so another vendor's coding model never runs under this
-    provider's name."""
-    pool = models if models is not None else model_registry.load_models()
-    found = [
-        spec for spec in model_registry.candidates(pool, role="coding")
-        if _MISTRAL_API_HOST in spec.base_url
-    ]
-    return found[0] if found else None
 
 
 def _usage_dict(raw: dict[str, Any] | None) -> dict[str, int] | None:

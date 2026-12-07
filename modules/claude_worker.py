@@ -46,12 +46,12 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import shutil
 import subprocess
 import sys
 import time
 from typing import Any
 
+from modules.coding_provider import PROVIDER_CLAUDE as PROVIDER, _default_claude_bin
 from modules.worker_audit import audit_run
 from modules.coding_worker import (
     SANDBOX_MODES,
@@ -64,26 +64,6 @@ from modules.coding_worker import (
     validate_worker_config,
     watchdog_error,
 )
-
-#: This worker's provider name as recorded on every :class:`WorkerResult`.
-PROVIDER = "claude"
-
-
-def _default_claude_bin() -> str:
-    """Path to the ``claude`` executable.
-
-    ``AGENT_CLAUDE_BIN`` wins; otherwise the CLI is looked up on ``PATH``
-    (it is installed per-user on the VM, so there is no single fixed
-    location), falling back to the agent user's local bin directory.
-    """
-    configured = os.environ.get("AGENT_CLAUDE_BIN")
-    if configured:
-        return configured
-    found = shutil.which("claude")
-    if found:
-        return found
-    return "/home/agent/.local/bin/claude"
-
 
 _DEFAULT_MAX_OUTPUT_BYTES: int = 64 * 1024  # 64 KB
 _DEFAULT_TIMEOUT_SECONDS: int = 120

@@ -22,10 +22,9 @@ JSON (``dataclasses.asdict`` of the :class:`~modules.tick_replay.Report`).
 
 The configured provider list is passed to the replay (#950) so a policy like
 ``provider_cooldown`` counts a configured provider that has never run:
-``--providers`` sets it explicitly, and by default it is the live system's
-configuration - the ``AGENT_CODING_PROVIDER`` pin if set, else the
-``AGENT_CODING_PROVIDERS`` allow list (all known providers when unset), the
-same list ``modules/nexus_initiative`` treats as usable.
+``--providers`` sets it explicitly. By default replay uses the same provider
+selection as the live cooldown check: the configured pin, then available
+providers, then the allow list if none are available.
 
 An unknown ``--policy`` name, or an empty policy list (``--policy ""`` or
 ``--policy ",,"``), exits with code 2 and lists the valid names.
@@ -172,20 +171,10 @@ def parse_providers(value: str) -> list[str]:
 
 
 def configured_providers() -> list[str]:
-    """The configured provider list of the live tick (#950): the pinned
-    provider when ``AGENT_CODING_PROVIDER`` is set, else the
-    ``AGENT_CODING_PROVIDERS`` allow list (all known providers when unset).
+    """Providers considered by the live tick before applying cooldowns."""
+    from modules.coding_provider import usable_providers
 
-    Mirrors ``modules/nexus_initiative._providers_cooling_down`` so the replay
-    counts the same providers as in play. Imported lazily to keep this script
-    importable without the worker modules.
-    """
-    from modules import coding_provider
-
-    pinned = coding_provider.pinned_provider()
-    if pinned is not None:
-        return [pinned]
-    return coding_provider.allowed_providers()
+    return usable_providers()
 
 
 def select_policies(names: Sequence[str]) -> list[str]:
@@ -277,8 +266,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="a,b",
         help="comma-separated configured provider list counted by provider_cooldown "
-             "(#950); default: the AGENT_CODING_PROVIDER pin or the "
-             "AGENT_CODING_PROVIDERS allow list",
+             "(#950); default: the AGENT_CODING_PROVIDER pin or "
+             "available providers, falling back to the allow list",
     )
     parser.add_argument(
         "--json",
