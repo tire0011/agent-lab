@@ -24,6 +24,7 @@ from modules.home_gpu.collect import (
     SEEN_FILES_SETTING,
     _ensure_schema,
     _discard_own_answer,
+    _read_only_uri,
     collect_replies,
     sweep_orphan_answers,
 )
@@ -1293,3 +1294,13 @@ def test_tick_collection_failure_warning_redacts_and_bounds_the_error(
     assert len(detail) <= poll_runner_module._MAX_ERROR_DETAIL_CHARS
     assert detail.endswith("...")
     db.close()
+
+
+def test_read_only_uri_percent_encodes_path_metacharacters(tmp_path):
+    # A database path containing '?' or '#' must not break the mode=ro URI:
+    # as_uri() percent-encodes them so only the trailing "?mode=ro" is a query.
+    weird = tmp_path / "agent#2?.db"
+    uri = _read_only_uri(weird)
+    assert uri == weird.resolve().as_uri() + "?mode=ro"
+    assert "%23" in uri and "%3F" in uri
+    assert uri.endswith("?mode=ro")

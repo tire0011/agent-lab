@@ -146,6 +146,16 @@ class HomeGpuJobsListServiceTests(unittest.TestCase):
         self.assertEqual(LIST_MAX_LIMIT, 200)
         self.assertEqual(LIST_DEFAULT_LIMIT, 20)
 
+    def test_database_path_with_uri_metacharacters(self):
+        # '?' and '#' in the path must not truncate the mode=ro URI.
+        weird = Path(self.temp_dir.name) / "weird?dir#1" / "agent#2?.db"
+        weird.parent.mkdir(parents=True)
+        _make_db(weird)
+        _insert_job(weird, "hg-weird", submitted_at="2026-01-01T00:00:00Z")
+        rows = list_jobs(weird)
+        self.assertEqual([row["job_id"] for row in rows], ["hg-weird"])
+        self.assertEqual(list_jobs(str(weird)), [row for row in rows])
+
 
 class HomeGpuJobsApiTests(unittest.TestCase):
     """GET /home-gpu/jobs: authenticated, newest first, no answer text."""
