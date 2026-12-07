@@ -24,7 +24,7 @@ USED = json.dumps({"input_tokens": 52000, "output_tokens": 4100})
 
 
 def _row(exp_id, minute, *, issue, provider, status="failed", error=None, seconds=600.0,
-         usage=USED, start=T0):
+         usage=USED, start=T0, diff_text="diff --git a/x.py b/x.py"):
     started = start + timedelta(minutes=minute)
     return {
         "id": exp_id,
@@ -34,6 +34,7 @@ def _row(exp_id, minute, *, issue, provider, status="failed", error=None, second
         "provider": provider,
         "status": status,
         "error": error,
+        "diff_text": diff_text,
         "implementation_usage_json": usage,
         "duration": seconds,
     }

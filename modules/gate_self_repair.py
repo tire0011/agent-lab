@@ -132,8 +132,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from modules.gate_signature import timing_failure_signature
 from modules.run_store import DEFAULT_DB_PATH, get_setting, init_db
-from modules.timing_check import TIMING_SENSITIVE_PREFIX
 
 # How many of the most recently finished experiments must share one timing
 # failure before the self-repair switch-off state is persisted.
@@ -181,11 +181,9 @@ _TERMINAL_STATUSES = (
     "cancelled", "interrupted",
 )
 
-# Wire format of a timing failure (see
-# modules/experiment_service/service_parts/verification.py):
-# ``timing_sensitive: <id>, <id>; hint: <text>``.
-_HINT_SEPARATOR = "; hint: "
-_ID_SEPARATOR = ", "
+# The wire format of a timing failure (``timing_sensitive: <id>, <id>; hint:
+# <text>``) and the signature rules live in the side-effect-free
+# modules/gate_signature.py, shared with the pure modules/tick_replay.py.
 
 _SAVEPOINT = "gate_self_repair"
 
@@ -225,40 +223,6 @@ class GateSelfRepairResult:
     # with different evidence, or removed it. An identical retry changes
     # nothing and reports False.
     changed: bool
-
-
-def _unbalanced_brackets(test_id: str) -> bool:
-    return test_id.count("[") != test_id.count("]")
-
-
-def timing_failure_signature(error: str | None) -> str | None:
-    """The normalized signature of a timing-check failure error, else None.
-
-    The signature is the JSON array of the flagged test ids, sorted and
-    deduplicated, so the same failure written in a different order still
-    matches and the ``; hint:`` suffix is ignored. Complete node ids are
-    preserved: the hint is split off only at the literal ``"; hint: "``
-    marker and ids only at the ``", "`` joiner the producer uses, so a
-    parameter id such as ``test_clock[slow;1]`` or ``test_clock[slow,1]``
-    stays whole and distinct from ``test_clock[slow;2]``. Errors whose id
-    boundaries cannot be recovered - a second hint marker inside the text, an
-    id that the joiner split into unbalanced bracket pieces, or an empty id -
-    are ambiguous legacy errors and conservatively give None, as does
-    anything that does not start with the timing-sensitive prefix (including
-    fail-closed ``needs_review`` errors).
-    """
-    if not error or not error.startswith(TIMING_SENSITIVE_PREFIX):
-        return None
-    body = error[len(TIMING_SENSITIVE_PREFIX):]
-    if body.count(_HINT_SEPARATOR) > 1:
-        return None
-    ids_part = body.split(_HINT_SEPARATOR, 1)[0]
-    ids = ids_part.split(_ID_SEPARATOR)
-    if any(not test_id for test_id in ids):
-        return None
-    if any(_unbalanced_brackets(test_id) for test_id in ids):
-        return None
-    return json.dumps(sorted(set(ids)), separators=(",", ":"))
 
 
 def finished_experiments(
