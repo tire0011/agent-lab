@@ -354,6 +354,11 @@ on a new main commit (#807). Other verdicts apply only to their main commit.
 - `NEXUS_REVERIFY_STALL_SECONDS` sets the maximum time without a test start or
   completion. The default is 600 seconds (10 minutes). A stall stops the tests
   and records `hung_test` with the active test ID when available.
+- `NEXUS_REVERIFY_MAX_ATTEMPTS_PER_RUN` sets how many real attempts one
+  hand-off runs. The default is 1; invalid or non-positive values fall back
+  to 1. `skipped:` verdicts do not count. Candidates are ordered by their
+  last re-verification, oldest first, and never re-verified experiments come
+  first, so a timed-out experiment goes to the back of the queue (#965).
 
 The tick logs each start-to-start interval and the maximum interval ending in
 the preceding 72 hours. Search the `nexus-tick.service` journal for
