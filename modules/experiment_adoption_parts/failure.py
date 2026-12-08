@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import threading
 
 from typing import Any
 
+from modules.central_logging import read_log_entries
 from modules.experiment_service import (
     _truncate_text,
     _utcnow_iso,
@@ -16,6 +19,9 @@ from modules.redaction import sanitized_reason
 
 # A blocking review lists every problem (#611); the retry needs all of them.
 _REASON_CHARS = 4000
+
+# How much of the experiment log the #966 fallback/read-back scans.
+_ASSESSMENT_LOG_TAIL_BYTES = 256 * 1024
 
 from modules.experiment_adoption_parts.core import (
     ExperimentAdoption,
@@ -53,31 +59,171 @@ class FailureMixin:
         change and stays terminal; an unset one means no verdict was reached, and
         such a failure is superseded only by green authoritative CI for the exact
         verified checkpoint now (#136, #134). A genuinely broken implementation is
-        never retried - its CI is red or missing. The outcome is logged once here as
+        never retried - its CI is red or missing. The outcome is logged here as
         ``stale_adoption_assessment`` (#141) - except a terminal ``manual_review``
         verdict, which comes from stored state alone and consults no live evidence,
-        so re-logging it on every poll only filled the logs (#807).
+        so re-logging it on every poll only filled the logs (#807). An unchanged
+        verdict is not re-logged either: the last logged ``(category, detail,
+        retryable)`` tuple is kept per experiment (``stale_assessment_log_state``,
+        with the experiment log as fallback) and the event is written only when
+        that tuple changed (#966). The state is stored only after the event is
+        verifiably in the log, so a failed write is retried, never lost; across
+        processes a crash at the wrong moment can at worst repeat one line.
         """
         elog = self._elog(experiment_id)
         assessment = self._assess_failure(experiment_id, elog)
         if assessment.category == "manual_review":
             return assessment
-        level = "info" if assessment.retryable else "warning"
-        getattr(elog, level)(
-            "assessment",
-            "stale_adoption_assessment",
-            "Assessed whether the recorded adoption failure still stands",
-            retryable=assessment.retryable,
-            category=assessment.category,
-            detail=assessment.detail,
-            previous_reason=assessment.previous_reason,
-            evidence_commit_sha=assessment.evidence_commit_sha,
-            evidence_run_id=assessment.evidence_run_id,
-            stale_retry_attempts=self.get(experiment_id).stale_retry_attempts,
-            max_stale_retries=_MAX_STALE_RETRIES,
+        fingerprint = self._assessment_fingerprint(
+            assessment.category, assessment.detail, assessment.retryable
         )
+        # One poller at a time per service: check, write and remember belong
+        # together, or two threads could both see "changed" and both log.
+        with self._assessment_log_lock():
+            if self._assessment_already_logged(experiment_id, fingerprint):
+                return assessment
+            self._write_assessment_event(elog, experiment_id, assessment, fingerprint)
+            # The state is stored only once the event is verifiably in the log.
+            # ExperimentLogger swallows its own write errors, so "no exception"
+            # does not prove the line exists; reading it back does. A failed or
+            # half-written line (unparseable, skipped by the reader) leaves the
+            # state untouched and the next poll logs the verdict again: a
+            # duplicate line is preferred over a lost one.
+            if self._last_logged_fingerprint_from_log(experiment_id) == fingerprint:
+                self._remember_logged_assessment(experiment_id, fingerprint)
         return assessment
 
+    def _assessment_log_lock(self) -> threading.Lock:
+        """The per-service lock around check/write/remember of an assessment (#966).
+
+        Separate from ``self._lock``, which :meth:`get` takes and which is not
+        reentrant. ``dict.setdefault`` is atomic, so lazy creation is race-free
+        and also works for service objects built without ``__init__``.
+        """
+        return self.__dict__.setdefault("_stale_assessment_log_lock", threading.Lock())
+
+    @staticmethod
+    def _assessment_fingerprint(category: Any, detail: Any, retryable: Any) -> str:
+        """The identity of a logged verdict: category, detail and retryable (#966).
+
+        A short hex digest, so it survives the logger's redaction and length
+        bounds unchanged and can be compared against the logged event.
+        """
+        payload = json.dumps(
+            {"category": category, "detail": detail, "retryable": bool(retryable)},
+            sort_keys=True,
+        )
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:32]
+
+    def _assessment_already_logged(self, experiment_id: str, fingerprint: str) -> bool:
+        """Whether *fingerprint* is the last verdict logged for this experiment.
+
+        The DB state is checked first. When it is missing or differs - a fresh
+        DB, a process that crashed between writing the event and storing the
+        state, or a store that failed - the last ``stale_adoption_assessment``
+        event of the experiment log decides, and a match repairs the DB state.
+        """
+        if self._stored_assessment_fingerprint(experiment_id) == fingerprint:
+            return True
+        if self._last_logged_fingerprint_from_log(experiment_id) == fingerprint:
+            self._remember_logged_assessment(experiment_id, fingerprint)
+            return True
+        return False
+
+    def _write_assessment_event(
+        self,
+        elog: Any,
+        experiment_id: str,
+        assessment: StaleFailureAssessment,
+        fingerprint: str,
+    ) -> None:
+        """Write the event; a failure is reported and never breaks the assessment."""
+        level = "info" if assessment.retryable else "warning"
+        try:
+            getattr(elog, level)(
+                "assessment",
+                "stale_adoption_assessment",
+                "Assessed whether the recorded adoption failure still stands",
+                retryable=assessment.retryable,
+                category=assessment.category,
+                detail=assessment.detail,
+                previous_reason=assessment.previous_reason,
+                evidence_commit_sha=assessment.evidence_commit_sha,
+                evidence_run_id=assessment.evidence_run_id,
+                stale_retry_attempts=self.get(experiment_id).stale_retry_attempts,
+                max_stale_retries=_MAX_STALE_RETRIES,
+                assessment_fingerprint=fingerprint,
+            )
+        except Exception:  # noqa: BLE001 - logging is never worth a lifecycle failure
+            logger.warning(
+                "could not log the stale assessment of %s", experiment_id, exc_info=True
+            )
+
+    def _stored_assessment_fingerprint(self, experiment_id: str) -> str | None:
+        try:
+            with self._lock:
+                row = self._conn.execute(
+                    "SELECT fingerprint FROM stale_assessment_log_state WHERE experiment_id = ?",
+                    (experiment_id,),
+                ).fetchone()
+        except Exception:  # noqa: BLE001 - the log fallback covers an unreadable state
+            logger.warning(
+                "could not read the stale assessment state of %s", experiment_id, exc_info=True
+            )
+            return None
+        return row[0] if row is not None else None
+
+    def _remember_logged_assessment(self, experiment_id: str, fingerprint: str) -> None:
+        """Upsert the last logged verdict; works with or without an adoption row.
+
+        A failure is only reported: the event is already in the log, so the
+        log fallback still suppresses the next identical verdict.
+        """
+        try:
+            with self._lock, self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO stale_assessment_log_state (experiment_id, fingerprint, logged_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(experiment_id) DO UPDATE SET
+                        fingerprint = excluded.fingerprint,
+                        logged_at = excluded.logged_at
+                    """,
+                    (experiment_id, fingerprint, _utcnow_iso()),
+                )
+        except Exception:  # noqa: BLE001 - see docstring
+            logger.warning(
+                "could not store the stale assessment state of %s", experiment_id, exc_info=True
+            )
+
+    def _last_logged_fingerprint_from_log(self, experiment_id: str) -> str | None:
+        """The fingerprint of the newest ``stale_adoption_assessment`` event (#966).
+
+        Reads only the tail of the active log file (bounded I/O). Events written
+        before #966 carry no fingerprint; theirs is rebuilt from the logged
+        fields. Unreadable or half-written lines are skipped by the reader.
+        """
+        try:
+            entries = read_log_entries(
+                self.experiment_service.experiment_log_path(experiment_id),
+                phase="assessment",
+                tail_bytes=_ASSESSMENT_LOG_TAIL_BYTES,
+            )
+        except Exception:  # noqa: BLE001 - the log fallback must never break the assessment
+            logger.warning(
+                "could not read the experiment log of %s", experiment_id, exc_info=True
+            )
+            return None
+        for entry in reversed(entries):
+            if entry.get("event") != "stale_adoption_assessment":
+                continue
+            logged = entry.get("assessment_fingerprint")
+            if isinstance(logged, str) and logged:
+                return logged
+            return self._assessment_fingerprint(
+                entry.get("category"), entry.get("detail"), entry.get("retryable")
+            )
+        return None
 
     def _assess_failure(self, experiment_id: str, elog: Any) -> StaleFailureAssessment:
         """The decision itself; :meth:`assess_failure` logs its outcome."""
