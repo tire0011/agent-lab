@@ -39,6 +39,7 @@ TUNE_HEALTH_WAIT="${NEXUS_LLAMA_TUNE_HEALTH_WAIT:-120}"   # 1-120 s; 0 is reject
 STATE_DIR="${NEXUS_LLAMA_STATE_DIR:-/agent/state}"
 SNAPSHOT="$STATE_DIR/llama-tune.snapshot"
 PENDING="$STATE_DIR/llama-tune.pending"
+FINALIZING="$STATE_DIR/llama-tune.finalizing"
 # #976: the tune snapshot covers the llama-server systemd drop-in as well:
 # $SNAPSHOT.nice holds a copy of the drop-in, $SNAPSHOT.nice.absent marks that
 # no drop-in existed (same pair again with the $PENDING prefix while a tune
@@ -49,13 +50,20 @@ PENDING="$STATE_DIR/llama-tune.pending"
 # llama-tune.snapshot written before #976 (an MLOCK-only tune) has no
 # companion. In that legacy case the first tune afterwards promotes the
 # drop-in state observed at its start next to the older conf (see
-# promote_dropin_snapshot and rollback_tune). That is intentional and safe:
-# no drop-in existed before #976, so in practice the promoted half is
+# promote_dropin_snapshot and finalize_snapshot). That is intentional and
+# safe: no drop-in existed before #976, so in practice the promoted half is
 # .nice.absent; and if a drop-in was created by other means in the meantime,
 # that state is the one paired with the conf current at that tune's start,
 # so restore still applies a self-consistent pair. Once a companion exists it
 # is never overwritten: the first known-good drop-in state wins, exactly like
-# the first known-good conf.
+# the first known-good conf - on the success path as well as on rollback.
+#
+# Finalization transaction (#984 review): $FINALIZING marks a snapshot
+# finalization in progress. finalize_snapshot keeps $PENDING and the marker
+# until BOTH halves (drop-in companion first, conf last) are in place, so an
+# interruption or a failed companion move always leaves a state the next
+# invocation completes (see lock_configuration) instead of a half-promoted
+# snapshot that would be mistaken for a legacy one.
 DROPIN_DIR="${NEXUS_LLAMA_DROPIN_DIR:-/etc/systemd/system/llama-server.service.d}"
 DROPIN="$DROPIN_DIR/20-nice.conf"
 NAME_RE='^[A-Za-z0-9][A-Za-z0-9_.-]{0,120}$'
@@ -90,13 +98,39 @@ publish_staged() {
     staged=""
 }
 
-# Last assigned value of a key, tolerating indented or whitespace-padded
-# lines (#984): "  Nice=-5" or "Nice = -5" still count as configured, so a
-# tune does not restart llama-server just because the line is not exactly
-# "^Nice=". Surrounding whitespace of the value is trimmed.
-dropin_get() {
-    grep -E "^[[:space:]]*$1[[:space:]]*=" "$DROPIN" 2>/dev/null | tail -1 \
-        | cut -d= -f2- | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' || true
+# Last value assigned to a key inside the [Service] section only (#984
+# review): a Nice= line in any other section is preserved and ignored here,
+# so e.g. " Nice = -5" in [Unit] cannot cause a false "already configured"
+# result. Indented or whitespace-padded lines in [Service] ("  Nice=-5",
+# "Nice = -5") still count, so a tune does not restart llama-server just
+# because the line is not exactly "^Nice=". Surrounding whitespace of the
+# value is trimmed.
+dropin_get() { # key
+    [[ -f "$DROPIN" ]] || return 0
+    awk -v key="$1" '
+        /^[[:space:]]*\[/ {
+            header = $0
+            sub(/^[[:space:]]*\[/, "", header)
+            sub(/\].*$/, "", header)
+            gsub(/[[:space:]]/, "", header)
+            in_service = (header == "Service")
+            next
+        }
+        in_service {
+            line = $0
+            sub(/^[[:space:]]+/, "", line)
+            if (index(line, key) == 1) {
+                rest = substr(line, length(key) + 1)
+                sub(/^[[:space:]]*/, "", rest)
+                if (substr(rest, 1, 1) == "=") {
+                    value = substr(rest, 2)
+                    gsub(/^[[:space:]]+/, "", value)
+                    gsub(/[[:space:]]+$/, "", value)
+                }
+            }
+        }
+        END { if (value != "") print value }
+    ' "$DROPIN" || true
 }
 
 # Capture the current drop-in state (content or absence) under a snapshot
@@ -120,15 +154,39 @@ save_current_dropin() { # prefix
 # from the same moment (#984).
 promote_dropin_snapshot() {
     if [[ -f "$PENDING.nice" ]]; then
-        mv -fT -- "$PENDING.nice" "$SNAPSHOT.nice"
+        mv -fT -- "$PENDING.nice" "$SNAPSHOT.nice" || return 1
     else
-        rm -f -- "$SNAPSHOT.nice"
+        rm -f -- "$SNAPSHOT.nice" || return 1
     fi
     if [[ -f "$PENDING.nice.absent" ]]; then
-        mv -fT -- "$PENDING.nice.absent" "$SNAPSHOT.nice.absent"
+        mv -fT -- "$PENDING.nice.absent" "$SNAPSHOT.nice.absent" || return 1
     else
-        rm -f -- "$SNAPSHOT.nice.absent"
+        rm -f -- "$SNAPSHOT.nice.absent" || return 1
     fi
+}
+
+# Transactional snapshot finalization (#984 review): the first known-good
+# conf wins (an existing $SNAPSHOT is kept, $PENDING is dropped) and the
+# first known-good drop-in companion wins the same way (an existing companion
+# is kept, the pending one is dropped); only a legacy snapshot without a
+# companion gets the pending half promoted. The drop-in half is finalized
+# FIRST and the conf half LAST, while $FINALIZING and $PENDING stay in place:
+# losing $PENDING before the companion is published is the one unrecoverable
+# ordering, so it is done last. Every step is idempotent, so an invocation
+# interrupted anywhere in here can be completed by the next one.
+finalize_snapshot() {
+    : > "$FINALIZING" || return 1
+    if [[ -f "$SNAPSHOT.nice" || -f "$SNAPSHOT.nice.absent" ]]; then
+        rm -f -- "$PENDING.nice" "$PENDING.nice.absent" || return 1
+    else
+        promote_dropin_snapshot || return 1
+    fi
+    if [[ -f "$SNAPSHOT" ]]; then
+        rm -f -- "$PENDING" || return 1
+    else
+        mv -fT -- "$PENDING" "$SNAPSHOT" || return 1
+    fi
+    rm -f -- "$FINALIZING" || return 1
 }
 
 dropin_needs_apply() { # prefix: true when $DROPIN differs from the snapshotted state
@@ -171,25 +229,33 @@ reload_if_dropin_changed() { # prefix
     fi
 }
 
-# Write the drop-in with exactly one Nice= line (explicit Nice=0 for the
-# default), atomically. A pre-existing drop-in keeps its unrelated
-# directives: old Nice= lines are dropped, everything else is preserved and
-# the new Nice= line is added to the [Service] section. Removal matches the
-# same relaxed pattern as dropin_get (#984): indented or whitespace-padded
-# Nice= lines in any section count as old Nice= lines and are removed, so
-# detection and removal can never disagree about what "a Nice= line" is.
+# Write the drop-in with exactly one Nice= line in the [Service] section
+# (explicit Nice=0 for the default), atomically. A pre-existing drop-in keeps
+# its unrelated directives AND any Nice= lines outside [Service] - only
+# Nice= assignments inside [Service] are removed (indented or
+# whitespace-padded ones included) and the new Nice= line is added right
+# after the [Service] header. Detection (dropin_get) and rewriting are
+# section-aware in the same way (#984 review), so a Nice= line in another
+# section can neither fake "already configured" nor be destroyed.
 write_dropin() { # nice-value
     staged="$(mktemp -- "$DROPIN.tmp.XXXXXXXX")" || return 1
     if [[ -f "$DROPIN" ]]; then
         awk -v nice="Nice=$1" '
-            /^[[:space:]]*Nice[[:space:]]*=/ { next }
-            {
+            /^[[:space:]]*\[/ {
+                header = $0
+                sub(/^[[:space:]]*\[/, "", header)
+                sub(/\].*$/, "", header)
+                gsub(/[[:space:]]/, "", header)
+                in_service = (header == "Service")
                 print
-                if (!inserted && $0 ~ /^[[:space:]]*\[Service\]/) {
+                if (in_service && !inserted) {
                     print nice
                     inserted = 1
                 }
+                next
             }
+            in_service && /^[[:space:]]*Nice[[:space:]]*=/ { next }
+            { print }
             END {
                 if (!inserted) {
                     print "[Service]"
@@ -223,20 +289,15 @@ rollback_tune() {
         echo "ACTION NEEDED: run 'systemctl restart llama-server' now, or re-run this command to retry the rollback (recovery copy kept at $PENDING)" >&2
         return 1
     fi
-    # Keep the first known-good config even if the first tune failed.
-    if [[ -f "$SNAPSHOT" ]]; then
-        rm -f -- "$PENDING"
-    else
-        mv -fT -- "$PENDING" "$SNAPSHOT"
-    fi
-    # ... and the first known-good drop-in state the same way. When the
-    # snapshot has no drop-in companion yet (legacy pre-#976 snapshot), the
-    # pending companion - the drop-in state observed at this tune's start -
-    # is promoted next to the older conf; see the pairing rule above (#984).
-    if [[ -f "$SNAPSHOT.nice" || -f "$SNAPSHOT.nice.absent" ]]; then
-        rm -f -- "$PENDING.nice" "$PENDING.nice.absent"
-    else
-        promote_dropin_snapshot
+    # Keep the first known-good config even if the first tune failed, and the
+    # first known-good drop-in state the same way. When the snapshot has no
+    # drop-in companion yet (legacy pre-#976 snapshot), the pending companion
+    # - the drop-in state observed at this tune's start - is promoted next to
+    # the older conf; see the pairing rule above (#984). The transaction stays
+    # recoverable ($FINALIZING + $PENDING) until both halves are finalized.
+    if ! finalize_snapshot; then
+        echo "could not finalize the tune snapshot; kept $FINALIZING and $PENDING for recovery on the next run" >&2
+        return 1
     fi
 }
 
@@ -267,6 +328,16 @@ lock_configuration() {
     trap 'exit 129' HUP
     trap 'exit 130' INT
     trap 'exit 143' TERM
+    if [[ -f "$FINALIZING" ]]; then
+        # A previous invocation was interrupted while finalizing the snapshot
+        # transaction (or a companion move failed): complete it - every step
+        # is idempotent - instead of treating the leftover state as an
+        # in-flight tune and rolling it back (#984 review).
+        if ! finalize_snapshot; then
+            echo "could not complete the interrupted snapshot finalization; $FINALIZING kept for the next run" >&2
+            exit 4
+        fi
+    fi
     if [[ -f "$PENDING" ]]; then
         rollback_tune || exit 4
     fi
@@ -450,13 +521,20 @@ tune)
         log "tune restore: wrote $SNAPSHOT back to $CONF"
         echo "restored: $SNAPSHOT"
     else
-        # Conf and drop-in state move into the snapshot together; both were
-        # captured at the same moment (the start of this tune), so the
-        # snapshot pair stays consistent (#984).
-        mv -fT -- "$PENDING" "$SNAPSHOT"
-        promote_dropin_snapshot
-        log "tuned: $1 (previous config kept at $SNAPSHOT)"
-        echo "tuned: $1 (previous config kept at $SNAPSHOT)"
+        # The tune is committed (llama-server healthy): from here on nothing
+        # may roll the configuration back, only the snapshot transaction is
+        # finalized. Retention rules (#984): the first known-good conf and the
+        # first known-good drop-in companion win - an existing $SNAPSHOT (or
+        # companion) is kept, only a legacy snapshot without a companion gets
+        # the pending half promoted.
+        tune_in_progress=0
+        if ! finalize_snapshot; then
+            log "ALERT: snapshot finalization failed after successful tune $1; $FINALIZING and $PENDING kept for recovery on the next run"
+            echo "WARNING: tune $1 is applied and healthy, but the snapshot was not finalized; the next run completes it (kept: $FINALIZING)" >&2
+            exit 0
+        fi
+        log "tuned: $1 (first known-good state kept at $SNAPSHOT)"
+        echo "tuned: $1 (first known-good state kept at $SNAPSHOT)"
     fi
     ;;
 *)
