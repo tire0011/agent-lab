@@ -5,14 +5,16 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import threading
 
-from typing import Any
+from pathlib import Path
+from typing import Any, Iterator
 
 from modules.central_logging import (
     DEFAULT_LOG_BACKUP_COUNT,
     DEFAULT_MAX_LOG_FILE_BYTES,
-    read_log_entries,
+    parse_log_line,
 )
 from modules.experiment_service import (
     _truncate_text,
@@ -23,6 +25,81 @@ from modules.redaction import sanitized_reason
 
 # A blocking review lists every problem (#611); the retry needs all of them.
 _REASON_CHARS = 4000
+
+# Read-side bound of one #966 fallback/read-back lookup (#971): the normal
+# retained log set (active file + DEFAULT_LOG_BACKUP_COUNT rotated files, each
+# capped by the writer at DEFAULT_MAX_LOG_FILE_BYTES) plus slack for the
+# writer's one limit notice line. The writer's cap governs future appends
+# only, so the reader enforces its own bound: a file that is already larger
+# (written before rotation existed, or by hand) is never read past it.
+_ASSESSMENT_LOG_SCAN_BUDGET_BYTES = (
+    (DEFAULT_LOG_BACKUP_COUNT + 1) * DEFAULT_MAX_LOG_FILE_BYTES + 64 * 1024
+)
+# The files are read backwards in blocks of this size.
+_ASSESSMENT_LOG_SCAN_CHUNK_BYTES = 64 * 1024
+# A lookup that raced a rotation is repeated at most this often in total.
+_ASSESSMENT_LOG_SCAN_ATTEMPTS = 3
+_ASSESSMENT_EVENT = b"stale_adoption_assessment"
+# Every logged entry starts with this key (ExperimentLogger builds it first).
+# Inside a JSON string value the quotes are escaped, so these raw bytes only
+# ever mark the start of a record.
+_RECORD_START = b'{"timestamp": '
+
+
+class _LogScanRaced(Exception):
+    """The retained log set changed (rotated) while it was being scanned."""
+
+
+class _LogScanBudgetExhausted(Exception):
+    """The read-side byte budget ran out before a decision was possible."""
+
+
+def _file_identity(path: Path) -> tuple[int, int] | None:
+    """(device, inode) of *path*, or ``None`` when it does not exist."""
+    try:
+        stat = os.stat(path)
+    except FileNotFoundError:
+        return None
+    return (stat.st_dev, stat.st_ino)
+
+
+def _lines_backward(handle: Any, size: int, budget: list[int]) -> Iterator[bytes]:
+    """Yield the non-empty raw lines of the first *size* bytes, newest first.
+
+    Reads blocks from the end and charges every byte read to ``budget[0]``;
+    when the budget is spent before the start of the file is reached,
+    :class:`_LogScanBudgetExhausted` is raised, since an older line might
+    still hold the answer. Lines are split on raw ``\\n`` bytes before any
+    decoding, so a block boundary never cuts a character. A line spanning
+    several blocks is collected as a list of pieces (no quadratic copying).
+    A file that shrank under the reader raises :class:`_LogScanRaced`.
+    """
+    position = size
+    pending: list[bytes] = []  # pieces of the current line, newest piece first
+    while position > 0:
+        if budget[0] <= 0:
+            raise _LogScanBudgetExhausted()
+        step = min(_ASSESSMENT_LOG_SCAN_CHUNK_BYTES, position, budget[0])
+        position -= step
+        handle.seek(position)
+        block = handle.read(step)
+        if len(block) != step:
+            raise _LogScanRaced()
+        budget[0] -= step
+        if b"\n" not in block:
+            pending.append(block)
+            continue
+        parts = block.split(b"\n")
+        newest = parts[-1] + b"".join(reversed(pending))
+        if newest:
+            yield newest
+        for part in reversed(parts[1:-1]):
+            if part:
+                yield part
+        pending = [parts[0]]
+    first = b"".join(reversed(pending))
+    if first:
+        yield first
 
 from modules.experiment_adoption_parts.core import (
     ExperimentAdoption,
@@ -200,26 +277,52 @@ class FailureMixin:
     def _last_logged_fingerprint_from_log(self, experiment_id: str) -> str | None:
         """The fingerprint of the newest ``stale_adoption_assessment`` event (#966, #971).
 
-        Scans the experiment's whole retained log, newest file first: the active
-        log file, then its rotated predecessors (``<id>-1.jsonl`` ...), which a
-        tail-only scan of the active file missed when the log was rotated or a
-        noisy experiment pushed the last assessment out of that tail (#971).
-        Every file is capped at ``DEFAULT_MAX_LOG_FILE_BYTES`` by the writer, so
-        reading them in full stays bounded. Events written before #966 carry no
-        fingerprint; theirs is rebuilt from the logged fields. Unreadable or
-        half-written lines are skipped by the reader.
+        Scans the experiment's retained log newest first - the active file,
+        then its rotated predecessors (``<id>-1.jsonl`` ...) - each from its
+        end backwards, and stops at the first assessment found. A tail-only
+        scan of the active file missed events after a rotation or behind a
+        noisy experiment (#971). Bounded and tolerant:
+
+        * at most ``_ASSESSMENT_LOG_SCAN_BUDGET_BYTES`` per attempt (the
+          normal retained set), and only lines that contain the event name
+          are decoded and parsed;
+        * lines are decoded one by one with replacement, so a partial
+          multibyte character or a half-written record is skipped instead of
+          making the whole file unreadable, and a record that a crash glued
+          to the end of a half line is still found (:meth:`_assessment_entry_from`);
+        * a file that disappears is skipped; when the active file was
+          rotated during the scan the whole lookup is repeated (at most
+          ``_ASSESSMENT_LOG_SCAN_ATTEMPTS`` times).
+
+        Whenever no answer can be trusted - an unreadable file, an exhausted
+        budget, a rotation on every attempt - the result is ``None``: the
+        caller then logs the verdict again (fallback) or does not store the
+        state (read-back), so the cost is at most one duplicate line, never a
+        lost one. Events written before #966 carry no fingerprint; theirs is
+        rebuilt from the logged fields.
         """
         try:
-            active_path = self.experiment_service.experiment_log_path(experiment_id)
+            active_path = Path(self.experiment_service.experiment_log_path(experiment_id))
             paths = [active_path]
             paths.extend(
                 active_path.parent / f"{active_path.stem}-{index}{active_path.suffix}"
                 for index in range(1, DEFAULT_LOG_BACKUP_COUNT + 1)
             )
-            for path in paths:
-                fingerprint = self._last_assessment_fingerprint_in(path)
-                if fingerprint is not None:
-                    return fingerprint
+            for _attempt in range(_ASSESSMENT_LOG_SCAN_ATTEMPTS):
+                try:
+                    return self._scan_for_last_assessment(paths)
+                except _LogScanRaced:
+                    continue
+            logger.warning(
+                "the experiment log of %s kept rotating during the assessment lookup",
+                experiment_id,
+            )
+            return None
+        except _LogScanBudgetExhausted:
+            logger.warning(
+                "no stale assessment of %s within the %d byte log scan budget",
+                experiment_id, _ASSESSMENT_LOG_SCAN_BUDGET_BYTES,
+            )
             return None
         except Exception:  # noqa: BLE001 - the log fallback must never break the assessment
             logger.warning(
@@ -227,17 +330,50 @@ class FailureMixin:
             )
             return None
 
-    def _last_assessment_fingerprint_in(self, path: Any) -> str | None:
-        """The newest ``stale_adoption_assessment`` fingerprint in one log file.
+    def _scan_for_last_assessment(self, paths: list[Path]) -> str | None:
+        """One attempt of the lookup over *paths* (active file first).
 
         Rotation is time-monotonic (the whole active file moves to ``-1``), so
-        scanning the active file first and the rotated files by ascending index
-        visits files newest first; the first file with such an event holds the
-        newest one. A missing file reads as empty.
+        the first file holding an assessment holds the newest one. A rotation
+        while scanning is detected two ways and raises :class:`_LogScanRaced`:
+        the active file's identity (device, inode) differs before and after
+        the scan, or one file is met twice under two names. An open file
+        stays readable after a rename, so only the choice of files can go
+        stale, never the bytes read.
         """
-        entries = read_log_entries(path, phase="assessment")
-        for entry in reversed(entries):
-            if entry.get("event") != "stale_adoption_assessment":
+        before = _file_identity(paths[0])
+        budget = [_ASSESSMENT_LOG_SCAN_BUDGET_BYTES]
+        seen: set[tuple[int, int]] = set()
+        result: str | None = None
+        for path in paths:
+            try:
+                handle = open(path, "rb")
+            except FileNotFoundError:
+                # Never created, or moved away right now; the identity check
+                # below tells the two apart.
+                continue
+            with handle:
+                stat = os.fstat(handle.fileno())
+                identity = (stat.st_dev, stat.st_ino)
+                if identity in seen:
+                    raise _LogScanRaced()
+                seen.add(identity)
+                result = self._last_assessment_fingerprint_in(handle, stat.st_size, budget)
+            if result is not None:
+                break
+        if _file_identity(paths[0]) != before:
+            raise _LogScanRaced()
+        return result
+
+    def _last_assessment_fingerprint_in(
+        self, handle: Any, size: int, budget: list[int]
+    ) -> str | None:
+        """The newest ``stale_adoption_assessment`` fingerprint in one open file."""
+        for line in _lines_backward(handle, size, budget):
+            if _ASSESSMENT_EVENT not in line:
+                continue
+            entry = self._assessment_entry_from(line)
+            if entry is None:
                 continue
             logged = entry.get("assessment_fingerprint")
             if isinstance(logged, str) and logged:
@@ -246,6 +382,27 @@ class FailureMixin:
                 entry.get("category"), entry.get("detail"), entry.get("retryable")
             )
         return None
+
+    @staticmethod
+    def _assessment_entry_from(line: bytes) -> dict[str, Any] | None:
+        """The assessment entry in one raw line, or ``None`` for anything else.
+
+        A crash mid-write leaves a line without its newline; the next write
+        is then appended to it and the physical line is no valid JSON. Its
+        last record is still intact, so it is parsed on its own.
+        """
+        entry = parse_log_line(line)
+        if entry is None:
+            start = line.rfind(_RECORD_START)
+            if start > 0:
+                entry = parse_log_line(line[start:])
+        if entry is None:
+            return None
+        if entry.get("phase") != "assessment":
+            return None
+        if entry.get("event") != "stale_adoption_assessment":
+            return None
+        return entry
 
     def _assess_failure(self, experiment_id: str, elog: Any) -> StaleFailureAssessment:
         """The decision itself; :meth:`assess_failure` logs its outcome."""

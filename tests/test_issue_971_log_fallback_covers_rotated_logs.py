@@ -56,7 +56,8 @@ class RotatedLogFallbackFixture(unittest.TestCase):
         entries = []
         active = self._log_path()
         for path in sorted(active.parent.glob(f"{active.stem}*.jsonl")):
-            for line in path.read_text(encoding="utf-8").splitlines():
+            # Tolerant like the reader: tests plant partial UTF-8 on purpose.
+            for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
                 try:
                     entry = json.loads(line)
                 except json.JSONDecodeError:
