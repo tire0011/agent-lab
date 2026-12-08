@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import sqlite3
@@ -33,7 +34,24 @@ SKIPPED_PREFIX = "skipped:"
 SKIPPED_ISSUE_CLOSED = f"{SKIPPED_PREFIX}issue_closed"
 # A confirmed closed issue is not re-checked on every new main commit (#807).
 CLOSED_ISSUE_COOLDOWN = timedelta(hours=24)
+# Two failed re-verifications (``still_blocked:...`` or ``reverify_timeout``)
+# whose newest row is younger than this cooldown keep the experiment out on
+# every main commit (#964): a branch that keeps failing or hanging otherwise
+# burns watchdog minutes on each new commit. Configurable in seconds via
+# ``NEXUS_REVERIFY_FAILED_COOLDOWN_S``.
+FAILED_REVERIFY_COOLDOWN = timedelta(hours=24)
+_FAILED_REVERIFY_COOLDOWN_ENV = "NEXUS_REVERIFY_FAILED_COOLDOWN_S"
 _ISSUE_RE = re.compile(r"\bGitHub\s+Issue\s+#(\d+)\b", re.IGNORECASE)
+
+
+def _failed_reverify_cooldown() -> timedelta:
+    try:
+        seconds = float(os.environ.get(_FAILED_REVERIFY_COOLDOWN_ENV, ""))
+    except ValueError:
+        return FAILED_REVERIFY_COOLDOWN
+    if 0 < seconds < float("inf"):
+        return timedelta(seconds=seconds)
+    return FAILED_REVERIFY_COOLDOWN
 
 
 def _now() -> str:
@@ -183,10 +201,19 @@ def parked_candidates(service: Any, main_commit_sha: str, limit: int = 3,
     experiment out for ``CLOSED_ISSUE_COOLDOWN`` across *all* main commits
     (#807): retirement can be deferred (active adoption, mailbox work), and
     without the cooldown every new ``main`` SHA reselected the same closed
-    work - 60 skips for six experiments in one week. Other verdicts keep the
-    per-SHA rule, and after the cooldown the experiment is eligible again.
+    work - 60 skips for six experiments in one week.
+
+    Likewise, an experiment with at least two failed re-verifications (a
+    ``still_blocked:...`` or ``reverify_timeout`` verdict) whose newest such
+    row is younger than ``FAILED_REVERIFY_COOLDOWN`` is skipped across *all*
+    main commits (#964): one failed row keeps the per-SHA rule, but repeated
+    failures (e.g. a branch the watchdog kept killing) must not burn test
+    minutes on every new commit. After the cooldown the experiment is
+    eligible again. All other verdicts keep the per-SHA rule.
     """
-    cutoff = ((now or datetime.now(timezone.utc)) - CLOSED_ISSUE_COOLDOWN).isoformat()
+    moment = now or datetime.now(timezone.utc)
+    cutoff = (moment - CLOSED_ISSUE_COOLDOWN).isoformat()
+    failed_cutoff = (moment - _failed_reverify_cooldown()).isoformat()
     with service._lock:
         rows = service._conn.execute(
             """SELECT e.id FROM experiments e
@@ -200,9 +227,15 @@ def parked_candidates(service: Any, main_commit_sha: str, limit: int = 3,
                    WHERE c.experiment_id=e.id AND c.verdict=?
                      AND c.created_at>=?
                  )
+                 AND e.id NOT IN (
+                   SELECT f.experiment_id FROM reverifications f
+                   WHERE f.verdict GLOB 'still_blocked:*' OR f.verdict='reverify_timeout'
+                   GROUP BY f.experiment_id
+                   HAVING COUNT(*)>=2 AND MAX(f.created_at)>=?
+                 )
                ORDER BY e.created_at DESC, e.id DESC LIMIT ?""",
             (STATUS_NEEDS_REVIEW, main_commit_sha, SKIPPED_ISSUE_CLOSED, cutoff,
-             max(0, limit)),
+             failed_cutoff, max(0, limit)),
         ).fetchall()
     return [str(row[0]) for row in rows]
 
