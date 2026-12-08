@@ -18,8 +18,7 @@ from modules.verification_runner import _kill_process_tree
 from . import ExperimentService
 from .git_utils import _run_git
 from .reverify import (
-    _issue_number, _now, _record, current_main, last_reverified_at, parked_candidates,
-    reverify_parked,
+    _issue_number, _now, _record, current_main, parked_candidates, reverify_parked,
 )
 
 logger = logging.getLogger(__name__)
@@ -113,11 +112,12 @@ def _publish_outcome(service: ExperimentService, root: Path) -> str | None:
 def run_parked_maintenance(db_path: str, repo_root: str) -> None:
     """Run a bounded number of actual attempts per hand-off, across API workers.
 
-    Candidates are ordered by last re-verification, oldest first (never
-    re-verified counts as oldest), and at most ``NEXUS_REVERIFY_MAX_ATTEMPTS_PER_RUN``
-    real attempts run per hand-off (default 1). ``skipped:`` verdicts do not
-    count toward the limit, so one hanging experiment goes to the back on the
-    next run and the others get their turn (#965).
+    ``parked_candidates`` orders candidates by last re-verification, oldest
+    first (never re-verified counts as oldest), before its SQL ``LIMIT``. At
+    most ``NEXUS_REVERIFY_MAX_ATTEMPTS_PER_RUN`` real attempts run per hand-off
+    (default 1); ``skipped:`` verdicts do not count toward the limit. A timed
+    out experiment therefore goes to the back and the others get their turn
+    (#965).
     """
     with open(f"{db_path}.reverify.lock", "a", encoding="utf-8") as lock:
         try:
@@ -131,22 +131,44 @@ def run_parked_maintenance(db_path: str, repo_root: str) -> None:
                 return
             main_sha = current_main(repo_root)
             timeout = _seconds(_TIMEOUT, _DEFAULT_TIMEOUT)
-            last_seen = last_reverified_at(service)
-            # ISO-8601 strings sort oldest first; "" (never re-verified) is oldest.
-            ordered = sorted(
-                parked_candidates(service, main_sha, limit=20),
-                key=lambda experiment_id: last_seen.get(experiment_id, ""),
-            )
+            max_attempts = _max_attempts()
             attempts = 0
-            for experiment_id in ordered:
-                verdict = _supervise_attempt(service, db_path, experiment_id, main_sha, timeout=timeout)
+            for experiment_id in parked_candidates(service, main_sha, limit=20):
+                try:
+                    verdict = _supervise_attempt(service, db_path, experiment_id, main_sha,
+                                                 timeout=timeout)
+                except Exception as exc:  # noqa: BLE001 - one candidate must not stop the rest
+                    verdict = _record_supervisor_error(service, experiment_id, main_sha, exc)
                 if (verdict or "").startswith("skipped:"):
                     continue
                 attempts += 1
-                if attempts >= _max_attempts():
+                if attempts >= max_attempts:
                     break
         finally:
             service.close()
+
+
+def _record_supervisor_error(service: ExperimentService, experiment_id: str,
+                             main_sha: str, exc: Exception) -> str:
+    """Durably record a supervisor crash so the candidate moves to the back.
+
+    Without a row the same experiment would stay "never re-verified" and be
+    picked first on every run, starving the others again (#965).
+    """
+    logger.exception("re-verification supervisor failed for %s", experiment_id)
+    verdict = f"still_blocked:reverification supervisor error: {type(exc).__name__}"
+    try:
+        experiment = service.get_experiment(experiment_id)
+        issue = _issue_number(service, experiment)
+        branch = experiment.branch_name
+    except Exception:  # noqa: BLE001
+        issue, branch = None, None
+    try:
+        return _record(service, experiment_id, issue, main_sha, branch, None, None,
+                       verdict, str(exc)[:1000], _now())["verdict"]
+    except Exception:  # noqa: BLE001
+        logger.exception("could not record supervisor failure for %s", experiment_id)
+        return verdict
 
 
 def _issue_is_open(repo_root: str, issue: int) -> bool:

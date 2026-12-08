@@ -190,22 +190,15 @@ def list_reverifications(service: Any, limit: int = 50) -> list[dict[str, Any]]:
     return [dict(row) for row in rows]
 
 
-def last_reverified_at(service: Any) -> dict[str, str]:
-    """Newest ``reverifications.created_at`` per experiment, as ISO strings.
-
-    ISO-8601 UTC strings sort lexicographically, so an experiment missing from
-    this map (never re-verified) can be treated as oldest with ``""`` (#965).
-    """
-    with service._lock:
-        rows = service._conn.execute(
-            "SELECT experiment_id, MAX(created_at) FROM reverifications GROUP BY experiment_id",
-        ).fetchall()
-    return {str(row[0]): str(row[1]) for row in rows}
-
-
 def parked_candidates(service: Any, main_commit_sha: str, limit: int = 3,
                       *, now: datetime | None = None) -> list[str]:
-    """Newest eligible experiments not yet checked for this exact main tree.
+    """Eligible experiments not yet checked for this exact main tree.
+
+    Ordered by the newest ``reverifications.created_at`` per experiment,
+    oldest first, with never re-verified experiments ahead of all others; ties
+    go to the newest experiment. The ordering is applied *before* ``LIMIT``
+    so a never-verified experiment cannot starve outside a window of the
+    newest experiments by creation time (#965).
 
     Closed or unresolvable issues get a ``skipped:`` row for the main commit,
     so they drop out here and older parked work with open issues is reached.
@@ -246,7 +239,11 @@ def parked_candidates(service: Any, main_commit_sha: str, limit: int = 3,
                    GROUP BY f.experiment_id
                    HAVING COUNT(*)>=2 AND MAX(f.created_at)>=?
                  )
-               ORDER BY e.created_at DESC, e.id DESC LIMIT ?""",
+               ORDER BY (
+                   SELECT MAX(l.created_at) FROM reverifications l
+                   WHERE l.experiment_id=e.id
+                 ) ASC NULLS FIRST, e.created_at DESC, e.id DESC
+               LIMIT ?""",
             (STATUS_NEEDS_REVIEW, main_commit_sha, SKIPPED_ISSUE_CLOSED, cutoff,
              failed_cutoff, max(0, limit)),
         ).fetchall()
