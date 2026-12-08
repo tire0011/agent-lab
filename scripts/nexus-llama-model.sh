@@ -8,7 +8,13 @@
 #                                             SPEC_TYPE SPEC_DRAFT_N_MAX SPEC_DRAFT_N_MIN
 #                                             SPEC_NGRAM_MOD_N_MIN SPEC_NGRAM_MOD_N_MAX SPEC_NGRAM_MOD_N_MATCH
 #                                             SPEC_NGRAM_SIMPLE_SIZE_N SPEC_NGRAM_SIMPLE_SIZE_M
-#                                             SPEC_NGRAM_SIMPLE_MIN_HITS CTX THREADS PARALLEL PORT)
+#                                             SPEC_NGRAM_SIMPLE_MIN_HITS CTX THREADS PARALLEL PORT MLOCK)
+#   nexus-llama-model tune MLOCK=0|1         (#974: OS tuning knob; the previous
+#                                             config is kept in
+#                                             $NEXUS_LLAMA_STATE_DIR/llama-tune.snapshot
+#                                             and restored when llama-server does not
+#                                             become healthy)
+#   nexus-llama-model tune restore           (write the snapshot back)
 #
 # Downloads come only from huggingface.co, only .gguf, within a size limit and
 # with disk space to spare. A switch that leaves llama-server unhealthy is
@@ -21,6 +27,9 @@ MODEL_DIR="${NEXUS_LLAMA_MODEL_DIR:-/opt/local-models}"
 MAX_BYTES="${NEXUS_LLAMA_MAX_BYTES:-6442450944}"   # 6 GiB
 SPARE_BYTES="${NEXUS_LLAMA_SPARE_BYTES:-2147483648}" # keep 2 GiB free
 HEALTH_WAIT="${NEXUS_LLAMA_HEALTH_WAIT:-180}"
+TUNE_HEALTH_WAIT="${NEXUS_LLAMA_TUNE_HEALTH_WAIT:-120}"
+STATE_DIR="${NEXUS_LLAMA_STATE_DIR:-/agent/state}"
+SNAPSHOT="$STATE_DIR/llama-tune.snapshot"
 NAME_RE='^[A-Za-z0-9][A-Za-z0-9_.-]{0,120}$'
 # Keys nexus-llama-start turns into --spec-* flags (#865). Empty SPEC_TYPE = off.
 SPEC_KEYS=(SPEC_TYPE SPEC_DRAFT_N_MAX SPEC_DRAFT_N_MIN
@@ -71,7 +80,7 @@ switch)
     shift
     [[ $# -ge 1 ]] || die "usage: switch KEY=VALUE ..."
     declare -A new
-    for key in MODEL_DIR MODEL DRAFT_MODEL DRAFT_MAX DRAFT_MIN "${SPEC_KEYS[@]}" CTX THREADS PARALLEL PORT; do
+    for key in MODEL_DIR MODEL DRAFT_MODEL DRAFT_MAX DRAFT_MIN "${SPEC_KEYS[@]}" CTX THREADS PARALLEL PORT MLOCK; do
         new[$key]="$(conf_get "$key")"
     done
     new[MODEL_DIR]="${new[MODEL_DIR]:-$MODEL_DIR}"
@@ -90,6 +99,7 @@ switch)
             CTX) [[ "$value" =~ ^[0-9]+$ && "$value" -ge 512 && "$value" -le 65536 ]] || die "CTX must be 512-65536" ;;
             THREADS) [[ "$value" =~ ^[0-9]+$ && "$value" -ge 1 && "$value" -le "$(nproc)" ]] || die "THREADS must be 1-$(nproc)" ;;
             PARALLEL) [[ "$value" =~ ^[0-9]+$ && "$value" -ge 1 && "$value" -le 4 ]] || die "PARALLEL must be 1-4" ;;
+            MLOCK) [[ "$value" =~ ^[01]$ ]] || die "MLOCK must be 0 or 1" ;;
             *) die "unknown key $key" ;;
         esac
         new[$key]="$value"
@@ -97,7 +107,7 @@ switch)
     backup="$CONF.previous"
     [[ -f "$CONF" ]] && cp -p "$CONF" "$backup"
     tmpconf="$(mktemp)"
-    for key in MODEL_DIR MODEL DRAFT_MODEL DRAFT_MAX DRAFT_MIN "${SPEC_KEYS[@]}" CTX THREADS PARALLEL PORT; do
+    for key in MODEL_DIR MODEL DRAFT_MODEL DRAFT_MAX DRAFT_MIN "${SPEC_KEYS[@]}" CTX THREADS PARALLEL PORT MLOCK; do
         [[ -n "${new[$key]}" ]] && echo "$key=${new[$key]}"
     done > "$tmpconf"
     install -m 0644 "$tmpconf" "$CONF"; rm -f "$tmpconf"
@@ -119,7 +129,58 @@ switch)
     echo "rolled back: llama-server did not become healthy with: $*" >&2
     exit 4
     ;;
+tune)
+    shift
+    [[ $# -eq 1 ]] || die "usage: tune MLOCK=0|1 | tune restore"
+    port="$(conf_get PORT)"; port="${port:-8080}"
+    case "$1" in
+    restore)
+        [[ -f "$SNAPSHOT" ]] || die "no tune snapshot at $SNAPSHOT"
+        cp -p "$SNAPSHOT" "$CONF"
+        systemctl restart llama-server
+        for _ in $(seq 1 "$TUNE_HEALTH_WAIT"); do
+            if curl -fs "http://127.0.0.1:$port/health" >/dev/null 2>&1; then
+                log "tune restore: wrote $SNAPSHOT back to $CONF"
+                echo "restored: $SNAPSHOT"
+                exit 0
+            fi
+            sleep 1
+        done
+        log "tune restore: llama-server not healthy after restoring $SNAPSHOT"
+        echo "restored $SNAPSHOT, but llama-server did not become healthy" >&2
+        exit 4
+        ;;
+    MLOCK=*)
+        value="${1#*=}"
+        [[ "$value" =~ ^[01]$ ]] || die "MLOCK must be 0 or 1"
+        [[ -f "$CONF" ]] || die "no configuration at $CONF"
+        mkdir -p "$STATE_DIR"
+        cp -p "$CONF" "$SNAPSHOT"
+        tmpconf="$(mktemp)"
+        grep -vE '^MLOCK=' "$CONF" > "$tmpconf" || true
+        echo "MLOCK=$value" >> "$tmpconf"
+        install -m 0644 "$tmpconf" "$CONF"; rm -f "$tmpconf"
+        systemctl restart llama-server
+        for _ in $(seq 1 "$TUNE_HEALTH_WAIT"); do
+            if curl -fs "http://127.0.0.1:$port/health" >/dev/null 2>&1; then
+                log "tuned: MLOCK=$value (previous config kept at $SNAPSHOT)"
+                echo "tuned: MLOCK=$value (previous config kept at $SNAPSHOT)"
+                exit 0
+            fi
+            sleep 1
+        done
+        cp -p "$SNAPSHOT" "$CONF"
+        systemctl restart llama-server
+        log "tune rolled back, llama-server not healthy: MLOCK=$value"
+        echo "rolled back: llama-server did not become healthy with MLOCK=$value" >&2
+        exit 4
+        ;;
+    *)
+        die "unknown tune argument '$1' (only MLOCK=0|1 or restore)"
+        ;;
+    esac
+    ;;
 *)
-    die "usage: list | download <owner/repo> <file.gguf> | switch KEY=VALUE ..."
+    die "usage: list | download <owner/repo> <file.gguf> | switch KEY=VALUE ... | tune MLOCK=0|1 | tune restore"
     ;;
 esac
