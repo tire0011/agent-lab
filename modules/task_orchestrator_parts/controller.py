@@ -51,8 +51,9 @@ _GITHUB_READ_TOOLS = ("list_", "get_", "search_", "issue_read")
 ISSUE_MAX_STEPS = 10
 
 
-def _github_write_done(observations: list[dict[str, Any]]) -> str | None:
-    """The GitHub MCP tool of the last successful write in *observations*."""
+def _github_write_done(observations: list[dict[str, Any]]) -> tuple[str, str] | None:
+    """``(tool, text)`` of the last successful GitHub write in *observations*;
+    *text* is the comment body it posted, if any."""
     done = None
     for observation in observations:
         if not isinstance(observation, dict) or observation.get("operation") != "github_mcp_call":
@@ -61,17 +62,26 @@ def _github_write_done(observations: list[dict[str, Any]]) -> str | None:
         args = observation.get("args") if isinstance(observation.get("args"), dict) else {}
         tool = str(args.get("tool") or "")
         if isinstance(result, dict) and result.get("success") and tool and not tool.startswith(_GITHUB_READ_TOOLS):
-            done = tool
+            arguments = args.get("arguments")
+            if isinstance(arguments, str):
+                try:
+                    arguments = json.loads(arguments)
+                except ValueError:
+                    arguments = {}
+            body = str(arguments.get("body") or "") if isinstance(arguments, dict) else ""
+            done = (tool, body.strip())
     return done
 
 
 def _step_limit_issue_result(session_id: str, observations: list[dict[str, Any]]) -> TaskDecision:
-    tool = _github_write_done(observations)
-    if tool is not None:
+    done = _github_write_done(observations)
+    if done is not None:
+        tool, body = done
         return TaskDecision(
             action=ACTION_ANSWER,
             reason=f"step limit reached after the GitHub action {tool}; the issue work is done",
-            message=f"Done on GitHub ({tool}).",
+            # The posted text is the evidence the issue closer needs (#953).
+            message=f"Done on GitHub ({tool}):\n\n{body[:2500]}" if body else f"Done on GitHub ({tool}).",
             observations=observations,
             session_id=session_id,
         )
