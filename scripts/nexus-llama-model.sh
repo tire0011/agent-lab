@@ -340,7 +340,10 @@ tune)
         exit 0
     fi
 
-    mkdir -p -- "$STATE_DIR" "$DROPIN_DIR"
+    # Only the state dir is needed here; the drop-in dir is created on demand
+    # by a NICE tune, so MLOCK tunes and restores also work where it does not
+    # exist yet.
+    mkdir -p -- "$STATE_DIR"
     tune_in_progress=1
     stage_copy "$CONF" "$PENDING"
     publish_staged "$PENDING"
@@ -356,6 +359,10 @@ tune)
     elif [[ "$tune_kind" == nice ]]; then
         stage_copy "$PENDING" "$CONF"
         publish_staged "$CONF"
+        if ! mkdir -p -- "$DROPIN_DIR"; then
+            echo "could not create $DROPIN_DIR" >&2
+            exit 4
+        fi
         if ! write_dropin "${1#*=}"; then
             echo "could not write $DROPIN" >&2
             exit 4
