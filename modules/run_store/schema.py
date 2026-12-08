@@ -826,7 +826,6 @@ def _migrate_experiment_adoptions(conn: sqlite3.Connection) -> None:
             review_blocker TEXT NULL,
             recovery_attempts INTEGER NOT NULL DEFAULT 0,
             stale_retry_attempts INTEGER NOT NULL DEFAULT 0,
-            last_stale_assessment TEXT NULL,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
             UNIQUE(experiment_id)
@@ -878,13 +877,18 @@ def _migrate_experiment_adoptions(conn: sqlite3.Connection) -> None:
     # a later attempt can ask whether it still applies.
     if "review_blocker" not in existing:
         conn.execute("ALTER TABLE experiment_adoptions ADD COLUMN review_blocker TEXT NULL")
-    # The last (category, detail, retryable) tuple emitted as a
-    # stale_adoption_assessment event, so an unchanged verdict is not
-    # re-logged on every poll (#966).
-    if "last_stale_assessment" not in existing:
-        conn.execute(
-            "ALTER TABLE experiment_adoptions ADD COLUMN last_stale_assessment TEXT NULL"
+    # The last stale_adoption_assessment verdict that was verifiably written to
+    # the experiment log (#966). Its own table, keyed by experiment_id, so the
+    # state is kept even when no experiment_adoptions row exists.
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS stale_assessment_log_state (
+            experiment_id TEXT PRIMARY KEY,
+            fingerprint TEXT NOT NULL,
+            logged_at TEXT NOT NULL
         )
+        """
+    )
 
 
 def _migrate_operations_audit(conn: sqlite3.Connection) -> None:

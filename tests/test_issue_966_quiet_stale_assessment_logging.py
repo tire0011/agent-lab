@@ -4,21 +4,26 @@ The weekly review behind #943 found about 18,000 identical warning lines in 13
 experiment logs in one week - one pair per ``budget_exhausted`` tick, because
 ``assess_failure()`` re-logged the same verdict on every candidate poll. The
 last logged ``(category, detail, retryable)`` tuple is now kept per experiment
-in the ``experiment_adoptions.last_stale_assessment`` column, with a fallback
-that reads the last ``stale_adoption_assessment`` event from the experiment log
-when the column is empty (fresh process, or a row written before #966). The
-event is written only when that tuple changed; the terminal ``manual_review``
-suppression from #807 is unchanged.
+in the ``stale_assessment_log_state`` table (its own table, so it is kept even
+without an ``experiment_adoptions`` row), with a fallback that reads the last
+``stale_adoption_assessment`` event from the experiment log when the DB state
+is missing or differs (fresh DB, crash between write and store, failed store).
+The event is written only when that tuple changed, and the state is stored
+only after the event is verifiably in the log - a failed or half-written line
+is logged again on the next poll rather than lost. The terminal
+``manual_review`` suppression from #807 is unchanged.
 """
 
 from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from modules.central_logging import ExperimentLogger
 from modules.experiment_adoption_parts.core import REVIEW_BLOCKER_GITHUB_LIFECYCLE
 from modules.experiment_adoption_service import (
     ExperimentAdoptionService,
@@ -26,6 +31,7 @@ from modules.experiment_adoption_service import (
     STATUS_NEEDS_REVIEW,
 )
 from modules.github_work_tracking import GitHubCIVerification
+from modules.run_store import init_db
 from tests.test_experiment_adoption_service import AdoptionRepoFixture
 
 
@@ -48,11 +54,15 @@ class QuietStaleAssessmentFixture(unittest.TestCase):
         path = Path(self.fx.logs) / f"{self.experiment_id}.jsonl"
         if not path.exists():
             return []
-        return [
-            json.loads(line)
-            for line in path.read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
+        entries = []
+        for line in path.read_text(encoding="utf-8").splitlines():
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                continue  # a half-written line is not a log entry
+            if isinstance(entry, dict):
+                entries.append(entry)
+        return entries
 
     def _events(self, name: str) -> list[dict]:
         return [entry for entry in self._entries() if entry.get("event") == name]
@@ -83,8 +93,7 @@ class QuietStaleAssessmentFixture(unittest.TestCase):
         try:
             with conn:
                 conn.execute(
-                    "UPDATE experiment_adoptions SET last_stale_assessment = NULL "
-                    "WHERE experiment_id = ?",
+                    "DELETE FROM stale_assessment_log_state WHERE experiment_id = ?",
                     (self.experiment_id,),
                 )
         finally:
@@ -94,7 +103,7 @@ class QuietStaleAssessmentFixture(unittest.TestCase):
         conn = sqlite3.connect(self.fx.db_path)
         try:
             row = conn.execute(
-                "SELECT last_stale_assessment FROM experiment_adoptions WHERE experiment_id = ?",
+                "SELECT fingerprint FROM stale_assessment_log_state WHERE experiment_id = ?",
                 (self.experiment_id,),
             ).fetchone()
         finally:
@@ -141,12 +150,15 @@ class QuietStaleAssessmentTests(QuietStaleAssessmentFixture):
         self.assertEqual(len(events), 1)
         self.assertEqual(events[0]["level"], "WARNING")
         self.assertEqual(events[0]["category"], "no_ci_evidence")
-        # The last logged tuple is persisted in the adoption row.
+        # The last logged tuple is persisted, and it is the one in the event.
         stored = self._stored_last_stale_assessment()
         self.assertIsNotNone(stored)
+        self.assertEqual(stored, events[0]["assessment_fingerprint"])
         self.assertEqual(
-            json.loads(stored),
-            {"category": "no_ci_evidence", "detail": assessments[0].detail, "retryable": False},
+            stored,
+            ExperimentAdoptionService._assessment_fingerprint(
+                "no_ci_evidence", assessments[0].detail, False
+            ),
         )
 
     def test_a_changed_detail_writes_a_second_line(self):
@@ -220,11 +232,11 @@ class QuietStaleAssessmentTests(QuietStaleAssessmentFixture):
         self.assertEqual(len(self._events("stale_adoption_assessment")), 1)
 
     def test_a_fresh_process_falls_back_to_the_experiment_log(self):
-        """A row without the new column (written before #966) still suppresses.
+        """A missing DB state (fresh DB, state lost) still suppresses.
 
-        The fresh process finds no ``last_stale_assessment`` in the DB and reads
-        the last ``stale_adoption_assessment`` event from the experiment log
-        instead, so the identical verdict is not logged again.
+        The fresh process finds no stored state and reads the last
+        ``stale_adoption_assessment`` event from the experiment log instead, so
+        the identical verdict is not logged again - and the state is repaired.
         """
         self._insert_adoption(STATUS_FAILED, "integration tests failed")
         assessment = self._assess(self.fx.adoption_service, "no run for this commit")
@@ -237,6 +249,236 @@ class QuietStaleAssessmentTests(QuietStaleAssessmentFixture):
         self.assertEqual(again.category, assessment.category)
         self.assertEqual(again.detail, assessment.detail)
         self.assertEqual(len(self._events("stale_adoption_assessment")), 1)
+        self.assertIsNotNone(self._stored_last_stale_assessment())
+
+    def test_a_pre_966_event_without_fingerprint_still_suppresses(self):
+        """Events logged before #966 carry no fingerprint; it is rebuilt."""
+        self._insert_adoption(STATUS_FAILED, "integration tests failed")
+        assessment = self._assess(self.fx.adoption_service, "no run for this commit")
+        self._clear_last_stale_assessment()
+        path = Path(self.fx.logs) / f"{self.experiment_id}.jsonl"
+        entries = self._entries()
+        for entry in entries:
+            entry.pop("assessment_fingerprint", None)
+        path.write_text(
+            "".join(json.dumps(entry) + "\n" for entry in entries), encoding="utf-8"
+        )
+
+        self._assess(self._fresh_service(), "no run for this commit")
+
+        self.assertEqual(assessment.category, "no_ci_evidence")
+        self.assertEqual(len(self._events("stale_adoption_assessment")), 1)
+
+
+class MissingAdoptionRowTests(QuietStaleAssessmentFixture):
+    """Blocker 2 of the review of 2d79b5c9: no ``experiment_adoptions`` row."""
+
+    def test_state_is_kept_without_an_adoption_row(self):
+        for _ in range(3):
+            assessment = self.fx.adoption_service.assess_failure(self.experiment_id)
+            self.assertEqual(assessment.category, "not_failed")
+
+        self.assertEqual(len(self._events("stale_adoption_assessment")), 1)
+        self.assertIsNotNone(self._stored_last_stale_assessment())
+        # The state did not invent an adoption row.
+        conn = sqlite3.connect(self.fx.db_path)
+        try:
+            count = conn.execute(
+                "SELECT COUNT(*) FROM experiment_adoptions WHERE experiment_id = ?",
+                (self.experiment_id,),
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(count, 0)
+
+    def test_a_fresh_process_without_an_adoption_row_does_not_relog(self):
+        self.fx.adoption_service.assess_failure(self.experiment_id)
+        self.assertEqual(len(self._events("stale_adoption_assessment")), 1)
+
+        fresh = self._fresh_service()
+        fresh.assess_failure(self.experiment_id)
+        fresh.assess_failure(self.experiment_id)
+
+        self.assertEqual(len(self._events("stale_adoption_assessment")), 1)
+
+    def test_a_later_adoption_row_does_not_disturb_the_state(self):
+        self.fx.adoption_service.assess_failure(self.experiment_id)
+        self._insert_adoption(STATUS_FAILED, "integration tests failed")
+
+        first = self._assess(self.fx.adoption_service, "no run for this commit")
+        self._assess(self.fx.adoption_service, "no run for this commit")
+
+        self.assertEqual(first.category, "no_ci_evidence")
+        events = self._events("stale_adoption_assessment")
+        self.assertEqual([e["category"] for e in events], ["not_failed", "no_ci_evidence"])
+
+
+class _RaisingLogger:
+    """An experiment logger whose ``stale_adoption_assessment`` write raises."""
+
+    def __getattr__(self, name):
+        def _write(_phase, event, *_args, **_kwargs):
+            if event == "stale_adoption_assessment":
+                raise OSError("disk full")
+
+        return _write
+
+
+class WriteFailureTests(QuietStaleAssessmentFixture):
+    """Blocker 1 of the review of 2d79b5c9: state only after a successful write."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self._insert_adoption(STATUS_FAILED, "integration tests failed")
+
+    def test_a_raising_log_write_stores_no_state_and_the_retry_logs(self):
+        svc = self.fx.adoption_service
+        with patch.object(svc, "_elog", return_value=_RaisingLogger()):
+            assessment = self._assess(svc, "no run for this commit")
+
+        # The assessment itself is still returned; nothing was logged or stored.
+        self.assertEqual(assessment.category, "no_ci_evidence")
+        self.assertEqual(self._events("stale_adoption_assessment"), [])
+        self.assertIsNone(self._stored_last_stale_assessment())
+
+        self._assess(svc, "no run for this commit")
+        self._assess(svc, "no run for this commit")
+
+        self.assertEqual(len(self._events("stale_adoption_assessment")), 1)
+        self.assertIsNotNone(self._stored_last_stale_assessment())
+
+    def test_a_swallowed_write_failure_stores_no_state(self):
+        """ExperimentLogger hides its own write errors; the read-back sees them."""
+        svc = self.fx.adoption_service
+        with patch.object(ExperimentLogger, "_write_line", side_effect=OSError("disk full")):
+            self._assess(svc, "no run for this commit")
+            self._assess(svc, "no run for this commit")
+
+        self.assertEqual(self._events("stale_adoption_assessment"), [])
+        self.assertIsNone(self._stored_last_stale_assessment())
+
+        self._assess(svc, "no run for this commit")
+        self._assess(svc, "no run for this commit")
+        self.assertEqual(len(self._events("stale_adoption_assessment")), 1)
+
+    def test_a_half_written_line_is_logged_again(self):
+        """A crash mid-write leaves an unparseable fragment, which is not a log."""
+        svc = self.fx.adoption_service
+        real_write = ExperimentLogger._write_line
+
+        def half_write(logger_self, line):
+            real_write(logger_self, line[: len(line) // 2])
+            raise OSError("crashed mid-write")
+
+        with patch.object(ExperimentLogger, "_write_line", half_write):
+            self._assess(svc, "no run for this commit")
+        self.assertIsNone(self._stored_last_stale_assessment())
+
+        self.assertEqual(self._events("stale_adoption_assessment"), [])
+
+        fresh = self._fresh_service()
+        self._assess(fresh, "no run for this commit")
+        self._assess(fresh, "no run for this commit")
+
+        self.assertEqual(len(self._events("stale_adoption_assessment")), 1)
+        self.assertIsNotNone(self._stored_last_stale_assessment())
+
+    def test_a_crash_between_write_and_store_does_not_relog(self):
+        """The event is in the log but the process died before storing the state."""
+        svc = self.fx.adoption_service
+        with patch.object(
+            svc, "_remember_logged_assessment", side_effect=SystemExit("killed")
+        ):
+            with self.assertRaises(SystemExit):
+                self._assess(svc, "no run for this commit")
+        self.assertEqual(len(self._events("stale_adoption_assessment")), 1)
+        self.assertIsNone(self._stored_last_stale_assessment())
+
+        fresh = self._fresh_service()
+        self._assess(fresh, "no run for this commit")
+
+        self.assertEqual(len(self._events("stale_adoption_assessment")), 1)
+        # The log fallback repaired the DB state.
+        self.assertIsNotNone(self._stored_last_stale_assessment())
+
+    def test_a_failed_store_with_an_older_state_does_not_relog(self):
+        """DB holds verdict A, the log already has B: B is not logged again."""
+        svc = self.fx.adoption_service
+        self._assess(svc, "no run for this commit")
+        older = self._stored_last_stale_assessment()
+
+        with patch.object(svc, "_remember_logged_assessment", return_value=None):
+            self._assess(svc, "still no run for this commit")
+        self.assertEqual(self._stored_last_stale_assessment(), older)
+        self.assertEqual(len(self._events("stale_adoption_assessment")), 2)
+
+        self._assess(svc, "still no run for this commit")
+        self.assertEqual(len(self._events("stale_adoption_assessment")), 2)
+        self.assertNotEqual(self._stored_last_stale_assessment(), older)
+
+    def test_an_unreadable_db_state_falls_back_to_the_log(self):
+        svc = self.fx.adoption_service
+        self._assess(svc, "no run for this commit")
+        with patch.object(svc, "_stored_assessment_fingerprint", return_value=None):
+            self._assess(svc, "no run for this commit")
+        self.assertEqual(len(self._events("stale_adoption_assessment")), 1)
+
+    def test_a_returning_earlier_verdict_is_logged_again(self):
+        """A -> B -> A is two changes: three lines, not two."""
+        svc = self.fx.adoption_service
+        self._assess(svc, "no run for this commit")
+        self._assess(svc, "still no run for this commit")
+        self._assess(svc, "no run for this commit")
+        self._assess(svc, "no run for this commit")
+        self.assertEqual(len(self._events("stale_adoption_assessment")), 3)
+
+
+class ConcurrencyAndMigrationTests(QuietStaleAssessmentFixture):
+
+    def test_concurrent_pollers_log_once(self):
+        self._insert_adoption(STATUS_FAILED, "integration tests failed")
+        svc = self.fx.adoption_service
+        barrier = threading.Barrier(6)
+        errors: list[BaseException] = []
+
+        def poll():
+            try:
+                barrier.wait(timeout=10)
+                svc.assess_failure(self.experiment_id)
+            except BaseException as exc:  # noqa: BLE001 - reported below
+                errors.append(exc)
+
+        with patch.object(
+            self.fx.github_work_tracking, "wait_for_ci",
+            return_value=self._unavailable_ci("no run for this commit"),
+        ):
+            threads = [threading.Thread(target=poll) for _ in range(6)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=30)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(self._events("stale_adoption_assessment")), 1)
+
+    def test_the_migration_is_idempotent_and_adds_the_table_to_an_old_db(self):
+        conn = sqlite3.connect(self.fx.db_path)
+        try:
+            with conn:
+                conn.execute("DROP TABLE stale_assessment_log_state")
+        finally:
+            conn.close()
+
+        for _ in range(2):
+            conn = init_db(self.fx.db_path)
+            try:
+                columns = {
+                    row[1]
+                    for row in conn.execute("PRAGMA table_info(stale_assessment_log_state)")
+                }
+            finally:
+                conn.close()
+            self.assertEqual(columns, {"experiment_id", "fingerprint", "logged_at"})
 
 
 if __name__ == "__main__":
