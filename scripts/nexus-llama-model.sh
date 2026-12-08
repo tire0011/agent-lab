@@ -14,6 +14,12 @@
 #                                             $NEXUS_LLAMA_STATE_DIR/llama-tune.snapshot
 #                                             and restored when llama-server does not
 #                                             become healthy)
+#   nexus-llama-model tune NICE=-5..0        (#976: OS tuning knob; writes a systemd
+#                                             drop-in with one Nice= line to
+#                                             /etc/systemd/system/llama-server.service.d/20-nice.conf
+#                                             (explicit Nice=0 for the default), then
+#                                             daemon-reload + restart; the previous drop-in
+#                                             is part of the same snapshot)
 #   nexus-llama-model tune restore           (write the snapshot back)
 #
 # Downloads come only from huggingface.co, only .gguf, within a size limit and
@@ -31,6 +37,12 @@ TUNE_HEALTH_WAIT="${NEXUS_LLAMA_TUNE_HEALTH_WAIT:-120}"   # 1-120 s; 0 is reject
 STATE_DIR="${NEXUS_LLAMA_STATE_DIR:-/agent/state}"
 SNAPSHOT="$STATE_DIR/llama-tune.snapshot"
 PENDING="$STATE_DIR/llama-tune.pending"
+# #976: the tune snapshot covers the llama-server systemd drop-in as well:
+# $SNAPSHOT.nice holds a copy of the drop-in, $SNAPSHOT.nice.absent marks that
+# no drop-in existed (same pair again with the $PENDING prefix while a tune
+# is in flight).
+DROPIN_DIR="${NEXUS_LLAMA_DROPIN_DIR:-/etc/systemd/system/llama-server.service.d}"
+DROPIN="$DROPIN_DIR/20-nice.conf"
 NAME_RE='^[A-Za-z0-9][A-Za-z0-9_.-]{0,120}$'
 # Keys nexus-llama-start turns into --spec-* flags (#865). Empty SPEC_TYPE = off.
 SPEC_KEYS=(SPEC_TYPE SPEC_DRAFT_N_MAX SPEC_DRAFT_N_MIN
@@ -63,10 +75,91 @@ publish_staged() {
     staged=""
 }
 
+dropin_get() { grep -E "^$1=" "$DROPIN" 2>/dev/null | tail -1 | cut -d= -f2- || true; }
+
+# Capture the current drop-in state (content or absence) under a snapshot
+# prefix ($PENDING or $SNAPSHOT): <prefix>.nice copies the file,
+# <prefix>.nice.absent marks that no drop-in existed.
+save_current_dropin() { # prefix
+    if [[ -f "$DROPIN" ]]; then
+        stage_copy "$DROPIN" "$1.nice"
+        publish_staged "$1.nice"
+        rm -f -- "$1.nice.absent"
+    else
+        rm -f -- "$1.nice"
+        : > "$1.nice.absent"
+    fi
+}
+
+# Move the in-flight drop-in state over the snapshot pair.
+promote_dropin_snapshot() {
+    if [[ -f "$PENDING.nice" ]]; then
+        mv -fT -- "$PENDING.nice" "$SNAPSHOT.nice"
+    else
+        rm -f -- "$SNAPSHOT.nice"
+    fi
+    if [[ -f "$PENDING.nice.absent" ]]; then
+        mv -fT -- "$PENDING.nice.absent" "$SNAPSHOT.nice.absent"
+    else
+        rm -f -- "$SNAPSHOT.nice.absent"
+    fi
+}
+
+dropin_needs_apply() { # prefix: true when $DROPIN differs from the snapshotted state
+    if [[ -f "$1.nice.absent" ]]; then
+        [[ -e "$DROPIN" ]]
+    elif [[ -f "$1.nice" ]]; then
+        [[ ! -f "$DROPIN" ]] || ! cmp -s -- "$DROPIN" "$1.nice"
+    else
+        return 1
+    fi
+}
+
+apply_dropin_snapshot() { # prefix: write $DROPIN back from <prefix>.nice(.absent)
+    if [[ -f "$1.nice.absent" ]]; then
+        rm -f -- "$DROPIN"
+    elif [[ -f "$1.nice" ]]; then
+        stage_copy "$1.nice" "$DROPIN"
+        publish_staged "$DROPIN"
+    fi
+}
+
+dropin_matches_snapshot() {
+    if [[ -f "$SNAPSHOT.nice.absent" ]]; then
+        [[ ! -e "$DROPIN" ]]
+    elif [[ -f "$SNAPSHOT.nice" ]]; then
+        [[ -f "$DROPIN" ]] && cmp -s -- "$DROPIN" "$SNAPSHOT.nice"
+    else
+        return 0
+    fi
+}
+
+# Restore the drop-in from a snapshot prefix when it differs, then make
+# systemd pick the change up.
+reload_if_dropin_changed() { # prefix
+    if dropin_needs_apply "$1"; then
+        apply_dropin_snapshot "$1" || return 1
+        systemctl daemon-reload || return 1
+    fi
+}
+
+# Write the drop-in with exactly one Nice= line (explicit Nice=0 for the
+# default), atomically.
+write_dropin() { # nice-value
+    staged="$(mktemp -- "$DROPIN.tmp.XXXXXXXX")"
+    printf '[Service]\nNice=%s\n' "$1" > "$staged"
+    chmod 0644 "$staged"
+    publish_staged "$DROPIN"
+}
+
 rollback_tune() {
     echo "rolling back llama-server configuration" >&2
     if ! stage_copy "$PENDING" "$CONF" || ! publish_staged "$CONF"; then
         echo "could not restore $CONF from $PENDING" >&2
+        return 1
+    fi
+    if ! reload_if_dropin_changed "$PENDING"; then
+        echo "could not restore the llama-server drop-in from $PENDING" >&2
         return 1
     fi
     if ! systemctl restart llama-server; then
@@ -83,6 +176,12 @@ rollback_tune() {
         rm -f -- "$PENDING"
     else
         mv -fT -- "$PENDING" "$SNAPSHOT"
+    fi
+    # ... and the first known-good drop-in state the same way.
+    if [[ -f "$SNAPSHOT.nice" || -f "$SNAPSHOT.nice.absent" ]]; then
+        rm -f -- "$PENDING.nice" "$PENDING.nice.absent"
+    else
+        promote_dropin_snapshot
     fi
 }
 
@@ -209,40 +308,67 @@ switch)
     ;;
 tune)
     shift
-    [[ $# -eq 1 ]] || die "usage: tune MLOCK=0|1 | tune restore"
+    [[ $# -eq 1 ]] || die "usage: tune MLOCK=0|1 | tune NICE=-5..0 | tune restore"
     case "$1" in
-        restore) ;;
-        MLOCK=*) [[ "$1" =~ ^MLOCK=[01]$ ]] || die "MLOCK must be 0 or 1" ;;
-        *) die "unknown tune argument '$1' (only MLOCK=0|1 or restore)" ;;
+        restore) tune_kind=restore ;;
+        MLOCK=*)
+            [[ "$1" =~ ^MLOCK=[01]$ ]] || die "MLOCK must be 0 or 1"
+            tune_kind=mlock ;;
+        NICE=*)
+            case "$1" in
+                NICE=-5|NICE=-4|NICE=-3|NICE=-2|NICE=-1|NICE=0) tune_kind=nice ;;
+                *) die "NICE must be -5..0" ;;
+            esac ;;
+        *) die "unknown tune argument '$1' (only MLOCK=0|1, NICE=-5..0 or restore)" ;;
     esac
     # 0 is rejected, not test-only: it would make every tune fail and roll back.
     [[ "$TUNE_HEALTH_WAIT" =~ ^[1-9][0-9]{0,2}$ && "$TUNE_HEALTH_WAIT" -le 120 ]] ||
         die "tune health wait must be 1-120 seconds"
     lock_configuration
     [[ -f "$CONF" ]] || die "no configuration at $CONF"
-    if [[ "$1" == restore ]]; then
+    if [[ "$tune_kind" == restore ]]; then
         [[ -f "$SNAPSHOT" ]] || die "no tune snapshot at $SNAPSHOT"
-        if cmp -s -- "$CONF" "$SNAPSHOT"; then
+        if cmp -s -- "$CONF" "$SNAPSHOT" && dropin_matches_snapshot; then
             echo "already restored: $SNAPSHOT"
             exit 0
         fi
-    elif [[ "$(conf_get MLOCK)" == "${1#*=}" ]]; then
+    elif [[ "$tune_kind" == mlock && "$(conf_get MLOCK)" == "${1#*=}" ]]; then
+        echo "already configured: $1"
+        exit 0
+    elif [[ "$tune_kind" == nice && "$(dropin_get Nice)" == "${1#*=}" ]]; then
         echo "already configured: $1"
         exit 0
     fi
 
-    mkdir -p -- "$STATE_DIR"
+    mkdir -p -- "$STATE_DIR" "$DROPIN_DIR"
     tune_in_progress=1
     stage_copy "$CONF" "$PENDING"
     publish_staged "$PENDING"
+    save_current_dropin "$PENDING"
 
-    if [[ "$1" == restore ]]; then
+    if [[ "$tune_kind" == restore ]]; then
         stage_copy "$SNAPSHOT" "$CONF"
+        publish_staged "$CONF"
+        if ! reload_if_dropin_changed "$SNAPSHOT"; then
+            echo "could not restore the llama-server drop-in during tune restore" >&2
+            exit 4
+        fi
+    elif [[ "$tune_kind" == nice ]]; then
+        stage_copy "$PENDING" "$CONF"
+        publish_staged "$CONF"
+        if ! write_dropin "${1#*=}"; then
+            echo "could not write $DROPIN" >&2
+            exit 4
+        fi
+        if ! systemctl daemon-reload; then
+            echo "systemctl daemon-reload failed during tune $1" >&2
+            exit 4
+        fi
     else
         stage_copy "$PENDING" "$CONF"
         awk -v setting="$1" '!/^MLOCK=/; END { print setting }' "$PENDING" > "$staged"
+        publish_staged "$CONF"
     fi
-    publish_staged "$CONF"
     if ! systemctl restart llama-server; then
         echo "llama-server restart failed during tune $1" >&2
         exit 4
@@ -251,17 +377,18 @@ tune)
         echo "llama-server did not become healthy after tune $1" >&2
         exit 4
     fi
-    if [[ "$1" == restore ]]; then
-        rm -f -- "$PENDING"
+    if [[ "$tune_kind" == restore ]]; then
+        rm -f -- "$PENDING" "$PENDING.nice" "$PENDING.nice.absent"
         log "tune restore: wrote $SNAPSHOT back to $CONF"
         echo "restored: $SNAPSHOT"
     else
         mv -fT -- "$PENDING" "$SNAPSHOT"
+        promote_dropin_snapshot
         log "tuned: $1 (previous config kept at $SNAPSHOT)"
         echo "tuned: $1 (previous config kept at $SNAPSHOT)"
     fi
     ;;
 *)
-    die "usage: list | download <owner/repo> <file.gguf> | switch KEY=VALUE ... | tune MLOCK=0|1 | tune restore"
+    die "usage: list | download <owner/repo> <file.gguf> | switch KEY=VALUE ... | tune MLOCK=0|1 | tune NICE=-5..0 | tune restore"
     ;;
 esac
