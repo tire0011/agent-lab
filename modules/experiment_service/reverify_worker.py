@@ -17,12 +17,17 @@ from modules.verification_runner import _kill_process_tree
 
 from . import ExperimentService
 from .git_utils import _run_git
-from .reverify import _issue_number, _now, _record, current_main, parked_candidates, reverify_parked
+from .reverify import (
+    _issue_number, _now, _record, current_main, last_reverified_at, parked_candidates,
+    reverify_parked,
+)
 
 logger = logging.getLogger(__name__)
 
 _TIMEOUT = "NEXUS_REVERIFY_TIMEOUT_SECONDS"
 _DEFAULT_TIMEOUT = 45 * 60
+_MAX_ATTEMPTS = "NEXUS_REVERIFY_MAX_ATTEMPTS_PER_RUN"
+_DEFAULT_MAX_ATTEMPTS = 1
 
 
 def _seconds(name: str, default: float) -> float:
@@ -31,6 +36,14 @@ def _seconds(name: str, default: float) -> float:
     except ValueError:
         return default
     return value if 0 < value < float("inf") else default
+
+
+def _max_attempts() -> int:
+    try:
+        value = int(os.environ.get(_MAX_ATTEMPTS, ""))
+    except ValueError:
+        return _DEFAULT_MAX_ATTEMPTS
+    return value if value > 0 else _DEFAULT_MAX_ATTEMPTS
 
 
 def _supervise_attempt(service: ExperimentService, db_path: str, experiment_id: str,
@@ -98,7 +111,14 @@ def _publish_outcome(service: ExperimentService, root: Path) -> str | None:
 
 
 def run_parked_maintenance(db_path: str, repo_root: str) -> None:
-    """Run at most one actual attempt per hand-off, across API workers."""
+    """Run a bounded number of actual attempts per hand-off, across API workers.
+
+    Candidates are ordered by last re-verification, oldest first (never
+    re-verified counts as oldest), and at most ``NEXUS_REVERIFY_MAX_ATTEMPTS_PER_RUN``
+    real attempts run per hand-off (default 1). ``skipped:`` verdicts do not
+    count toward the limit, so one hanging experiment goes to the back on the
+    next run and the others get their turn (#965).
+    """
     with open(f"{db_path}.reverify.lock", "a", encoding="utf-8") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -111,9 +131,19 @@ def run_parked_maintenance(db_path: str, repo_root: str) -> None:
                 return
             main_sha = current_main(repo_root)
             timeout = _seconds(_TIMEOUT, _DEFAULT_TIMEOUT)
-            for experiment_id in parked_candidates(service, main_sha, limit=20):
+            last_seen = last_reverified_at(service)
+            # ISO-8601 strings sort oldest first; "" (never re-verified) is oldest.
+            ordered = sorted(
+                parked_candidates(service, main_sha, limit=20),
+                key=lambda experiment_id: last_seen.get(experiment_id, ""),
+            )
+            attempts = 0
+            for experiment_id in ordered:
                 verdict = _supervise_attempt(service, db_path, experiment_id, main_sha, timeout=timeout)
-                if not (verdict or "").startswith("skipped:"):
+                if (verdict or "").startswith("skipped:"):
+                    continue
+                attempts += 1
+                if attempts >= _max_attempts():
                     break
         finally:
             service.close()
