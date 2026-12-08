@@ -98,8 +98,11 @@ class ManualReviewLoggingTests(_ManualReviewFixture):
             self.assertEqual(assessment.category, "manual_review")
         self.assertEqual(self._events("stale_adoption_assessment"), [])
 
-    def test_a_re_evaluable_blocker_still_logs_every_poll(self):
-        """Only the terminal ``manual_review`` verdict is exempt from logging."""
+    def test_a_re_evaluable_blocker_still_logs_but_only_once_per_verdict(self):
+        """Only the terminal ``manual_review`` verdict is exempt from logging.
+
+        The repeated identical verdict is logged once, not on every poll (#966).
+        """
         self._insert_adoption(STATUS_FAILED, "Die Integrationstests konnten nicht erfolgreich abgeschlossen werden.")
         unavailable = GitHubCIVerification(
             status="unavailable", commit_sha="", reason="no run for this commit"
@@ -113,7 +116,7 @@ class ManualReviewLoggingTests(_ManualReviewFixture):
 
         self.assertEqual(first.category, "no_ci_evidence")
         self.assertEqual(second.category, "no_ci_evidence")
-        self.assertEqual(len(self._events("stale_adoption_assessment")), 2)
+        self.assertEqual(len(self._events("stale_adoption_assessment")), 1)
 
 
 class InitiativeCandidatePollTests(_ManualReviewFixture):
@@ -169,8 +172,12 @@ class InitiativeCandidatePollTests(_ManualReviewFixture):
         self.assertNotIn(self.experiment_id, self._integration_refs(svc))
         self.assertEqual(self._events("stale_adoption_assessment"), [])
 
-    def test_a_cleared_review_blocker_is_still_picked_and_logged(self):
-        """Only the terminal verdict is silent; a resumable one keeps its log line."""
+    def test_a_cleared_review_blocker_is_still_picked_and_logged_once(self):
+        """Only the terminal verdict is silent; a resumable one keeps its log line.
+
+        Two polls with the same resumable verdict produce one log line, not two
+        (#966).
+        """
         self._insert_adoption(
             STATUS_NEEDS_REVIEW,
             "GitHub lifecycle is not configured; needs review",
@@ -186,7 +193,7 @@ class InitiativeCandidatePollTests(_ManualReviewFixture):
 
         self.assertIn(self.experiment_id, first)
         self.assertIn(self.experiment_id, second)
-        self.assertEqual(len(self._events("stale_adoption_assessment")), 2)
+        self.assertEqual(len(self._events("stale_adoption_assessment")), 1)
 
 
 if __name__ == "__main__":
