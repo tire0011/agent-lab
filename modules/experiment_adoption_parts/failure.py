@@ -9,7 +9,11 @@ import threading
 
 from typing import Any
 
-from modules.central_logging import read_log_entries
+from modules.central_logging import (
+    DEFAULT_LOG_BACKUP_COUNT,
+    DEFAULT_MAX_LOG_FILE_BYTES,
+    read_log_entries,
+)
 from modules.experiment_service import (
     _truncate_text,
     _utcnow_iso,
@@ -19,9 +23,6 @@ from modules.redaction import sanitized_reason
 
 # A blocking review lists every problem (#611); the retry needs all of them.
 _REASON_CHARS = 4000
-
-# How much of the experiment log the #966 fallback/read-back scans.
-_ASSESSMENT_LOG_TAIL_BYTES = 256 * 1024
 
 from modules.experiment_adoption_parts.core import (
     ExperimentAdoption,
@@ -197,23 +198,44 @@ class FailureMixin:
             )
 
     def _last_logged_fingerprint_from_log(self, experiment_id: str) -> str | None:
-        """The fingerprint of the newest ``stale_adoption_assessment`` event (#966).
+        """The fingerprint of the newest ``stale_adoption_assessment`` event (#966, #971).
 
-        Reads only the tail of the active log file (bounded I/O). Events written
-        before #966 carry no fingerprint; theirs is rebuilt from the logged
-        fields. Unreadable or half-written lines are skipped by the reader.
+        Scans the experiment's whole retained log, newest file first: the active
+        log file, then its rotated predecessors (``<id>-1.jsonl`` ...), which a
+        tail-only scan of the active file missed when the log was rotated or a
+        noisy experiment pushed the last assessment out of that tail (#971).
+        Every file is capped at ``DEFAULT_MAX_LOG_FILE_BYTES`` by the writer, so
+        reading them in full stays bounded. Events written before #966 carry no
+        fingerprint; theirs is rebuilt from the logged fields. Unreadable or
+        half-written lines are skipped by the reader.
         """
         try:
-            entries = read_log_entries(
-                self.experiment_service.experiment_log_path(experiment_id),
-                phase="assessment",
-                tail_bytes=_ASSESSMENT_LOG_TAIL_BYTES,
+            active_path = self.experiment_service.experiment_log_path(experiment_id)
+            paths = [active_path]
+            paths.extend(
+                active_path.parent / f"{active_path.stem}-{index}{active_path.suffix}"
+                for index in range(1, DEFAULT_LOG_BACKUP_COUNT + 1)
             )
+            for path in paths:
+                fingerprint = self._last_assessment_fingerprint_in(path)
+                if fingerprint is not None:
+                    return fingerprint
+            return None
         except Exception:  # noqa: BLE001 - the log fallback must never break the assessment
             logger.warning(
                 "could not read the experiment log of %s", experiment_id, exc_info=True
             )
             return None
+
+    def _last_assessment_fingerprint_in(self, path: Any) -> str | None:
+        """The newest ``stale_adoption_assessment`` fingerprint in one log file.
+
+        Rotation is time-monotonic (the whole active file moves to ``-1``), so
+        scanning the active file first and the rotated files by ascending index
+        visits files newest first; the first file with such an event holds the
+        newest one. A missing file reads as empty.
+        """
+        entries = read_log_entries(path, phase="assessment")
         for entry in reversed(entries):
             if entry.get("event") != "stale_adoption_assessment":
                 continue
