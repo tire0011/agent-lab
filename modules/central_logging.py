@@ -722,6 +722,28 @@ def _is_well_formed_entry(entry: dict[str, Any]) -> bool:
     return True
 
 
+def parse_log_line(raw: bytes | str) -> dict[str, Any] | None:
+    """Parse one raw JSONL log line the way :func:`read_log_entries` does.
+
+    Bytes are decoded with ``errors="replace"``, so a partial multibyte
+    character (a crash mid-write) never raises. A line that is not valid
+    JSON, not an object, or not a well-formed entry yields ``None``; a
+    valid entry is re-sanitized like every other read. For callers that
+    scan single lines (e.g. backwards, #971) instead of whole files.
+    """
+    text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else raw
+    text = text.strip()
+    if not text:
+        return None
+    try:
+        entry = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(entry, dict) or not _is_well_formed_entry(entry):
+        return None
+    return _resanitize_entry(entry)
+
+
 def read_log_entries(
     log_path: str | Path,
     *,
