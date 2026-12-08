@@ -43,6 +43,19 @@ PENDING="$STATE_DIR/llama-tune.pending"
 # $SNAPSHOT.nice holds a copy of the drop-in, $SNAPSHOT.nice.absent marks that
 # no drop-in existed (same pair again with the $PENDING prefix while a tune
 # is in flight).
+#
+# Pairing rule (#984): $SNAPSHOT.nice/.nice.absent is the drop-in half of the
+# $SNAPSHOT conf - "tune restore" applies both halves as one state. A
+# llama-tune.snapshot written before #976 (an MLOCK-only tune) has no
+# companion. In that legacy case the first tune afterwards promotes the
+# drop-in state observed at its start next to the older conf (see
+# promote_dropin_snapshot and rollback_tune). That is intentional and safe:
+# no drop-in existed before #976, so in practice the promoted half is
+# .nice.absent; and if a drop-in was created by other means in the meantime,
+# that state is the one paired with the conf current at that tune's start,
+# so restore still applies a self-consistent pair. Once a companion exists it
+# is never overwritten: the first known-good drop-in state wins, exactly like
+# the first known-good conf.
 DROPIN_DIR="${NEXUS_LLAMA_DROPIN_DIR:-/etc/systemd/system/llama-server.service.d}"
 DROPIN="$DROPIN_DIR/20-nice.conf"
 NAME_RE='^[A-Za-z0-9][A-Za-z0-9_.-]{0,120}$'
@@ -77,7 +90,14 @@ publish_staged() {
     staged=""
 }
 
-dropin_get() { grep -E "^$1=" "$DROPIN" 2>/dev/null | tail -1 | cut -d= -f2- || true; }
+# Last assigned value of a key, tolerating indented or whitespace-padded
+# lines (#984): "  Nice=-5" or "Nice = -5" still count as configured, so a
+# tune does not restart llama-server just because the line is not exactly
+# "^Nice=". Surrounding whitespace of the value is trimmed.
+dropin_get() {
+    grep -E "^[[:space:]]*$1[[:space:]]*=" "$DROPIN" 2>/dev/null | tail -1 \
+        | cut -d= -f2- | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' || true
+}
 
 # Capture the current drop-in state (content or absence) under a snapshot
 # prefix ($PENDING or $SNAPSHOT): <prefix>.nice copies the file,
@@ -93,7 +113,11 @@ save_current_dropin() { # prefix
     fi
 }
 
-# Move the in-flight drop-in state over the snapshot pair.
+# Move the in-flight drop-in state over the snapshot pair. Callers only call
+# this when $SNAPSHOT has no companion yet (legacy pre-#976 snapshot, or a
+# first tune), so the promoted half is the drop-in state observed at the
+# start of the tune that is also promoting its conf - the two halves come
+# from the same moment (#984).
 promote_dropin_snapshot() {
     if [[ -f "$PENDING.nice" ]]; then
         mv -fT -- "$PENDING.nice" "$SNAPSHOT.nice"
@@ -132,6 +156,8 @@ dropin_matches_snapshot() {
     elif [[ -f "$SNAPSHOT.nice" ]]; then
         [[ -f "$DROPIN" ]] && cmp -s -- "$DROPIN" "$SNAPSHOT.nice"
     else
+        # No companion: a legacy pre-#976 snapshot. Nothing to compare
+        # against, so the drop-in is considered matching (#984).
         return 0
     fi
 }
@@ -148,15 +174,18 @@ reload_if_dropin_changed() { # prefix
 # Write the drop-in with exactly one Nice= line (explicit Nice=0 for the
 # default), atomically. A pre-existing drop-in keeps its unrelated
 # directives: old Nice= lines are dropped, everything else is preserved and
-# the new Nice= line is added to the [Service] section.
+# the new Nice= line is added to the [Service] section. Removal matches the
+# same relaxed pattern as dropin_get (#984): indented or whitespace-padded
+# Nice= lines in any section count as old Nice= lines and are removed, so
+# detection and removal can never disagree about what "a Nice= line" is.
 write_dropin() { # nice-value
     staged="$(mktemp -- "$DROPIN.tmp.XXXXXXXX")" || return 1
     if [[ -f "$DROPIN" ]]; then
         awk -v nice="Nice=$1" '
-            /^[[:space:]]*Nice=/ { next }
+            /^[[:space:]]*Nice[[:space:]]*=/ { next }
             {
                 print
-                if (!inserted && $0 ~ /^\[Service\]/) {
+                if (!inserted && $0 ~ /^[[:space:]]*\[Service\]/) {
                     print nice
                     inserted = 1
                 }
@@ -200,7 +229,10 @@ rollback_tune() {
     else
         mv -fT -- "$PENDING" "$SNAPSHOT"
     fi
-    # ... and the first known-good drop-in state the same way.
+    # ... and the first known-good drop-in state the same way. When the
+    # snapshot has no drop-in companion yet (legacy pre-#976 snapshot), the
+    # pending companion - the drop-in state observed at this tune's start -
+    # is promoted next to the older conf; see the pairing rule above (#984).
     if [[ -f "$SNAPSHOT.nice" || -f "$SNAPSHOT.nice.absent" ]]; then
         rm -f -- "$PENDING.nice" "$PENDING.nice.absent"
     else
@@ -418,6 +450,9 @@ tune)
         log "tune restore: wrote $SNAPSHOT back to $CONF"
         echo "restored: $SNAPSHOT"
     else
+        # Conf and drop-in state move into the snapshot together; both were
+        # captured at the same moment (the start of this tune), so the
+        # snapshot pair stays consistent (#984).
         mv -fT -- "$PENDING" "$SNAPSHOT"
         promote_dropin_snapshot
         log "tuned: $1 (previous config kept at $SNAPSHOT)"
