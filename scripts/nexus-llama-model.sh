@@ -8,7 +8,13 @@
 #                                             SPEC_TYPE SPEC_DRAFT_N_MAX SPEC_DRAFT_N_MIN
 #                                             SPEC_NGRAM_MOD_N_MIN SPEC_NGRAM_MOD_N_MAX SPEC_NGRAM_MOD_N_MATCH
 #                                             SPEC_NGRAM_SIMPLE_SIZE_N SPEC_NGRAM_SIMPLE_SIZE_M
-#                                             SPEC_NGRAM_SIMPLE_MIN_HITS CTX THREADS PARALLEL PORT)
+#                                             SPEC_NGRAM_SIMPLE_MIN_HITS CTX THREADS PARALLEL PORT MLOCK)
+#   nexus-llama-model tune MLOCK=0|1         (#974: OS tuning knob; the previous
+#                                             config is kept in
+#                                             $NEXUS_LLAMA_STATE_DIR/llama-tune.snapshot
+#                                             and restored when llama-server does not
+#                                             become healthy)
+#   nexus-llama-model tune restore           (write the snapshot back)
 #
 # Downloads come only from huggingface.co, only .gguf, within a size limit and
 # with disk space to spare. A switch that leaves llama-server unhealthy is
@@ -21,6 +27,10 @@ MODEL_DIR="${NEXUS_LLAMA_MODEL_DIR:-/opt/local-models}"
 MAX_BYTES="${NEXUS_LLAMA_MAX_BYTES:-6442450944}"   # 6 GiB
 SPARE_BYTES="${NEXUS_LLAMA_SPARE_BYTES:-2147483648}" # keep 2 GiB free
 HEALTH_WAIT="${NEXUS_LLAMA_HEALTH_WAIT:-180}"
+TUNE_HEALTH_WAIT="${NEXUS_LLAMA_TUNE_HEALTH_WAIT:-120}"   # 1-120 s; 0 is rejected
+STATE_DIR="${NEXUS_LLAMA_STATE_DIR:-/agent/state}"
+SNAPSHOT="$STATE_DIR/llama-tune.snapshot"
+PENDING="$STATE_DIR/llama-tune.pending"
 NAME_RE='^[A-Za-z0-9][A-Za-z0-9_.-]{0,120}$'
 # Keys nexus-llama-start turns into --spec-* flags (#865). Empty SPEC_TYPE = off.
 SPEC_KEYS=(SPEC_TYPE SPEC_DRAFT_N_MAX SPEC_DRAFT_N_MIN
@@ -41,6 +51,82 @@ check_spec_number() { # key value max
 }
 
 conf_get() { grep -E "^$1=" "$CONF" 2>/dev/null | tail -1 | cut -d= -f2- || true; }
+
+# Stage each replacement beside its destination so the rename is atomic.
+stage_copy() {
+    staged="$(mktemp -- "$2.tmp.XXXXXXXX")" &&
+        cp -p -- "$1" "$staged"
+}
+
+publish_staged() {
+    mv -fT -- "$staged" "$1" || return 1
+    staged=""
+}
+
+rollback_tune() {
+    echo "rolling back llama-server configuration" >&2
+    if ! stage_copy "$PENDING" "$CONF" || ! publish_staged "$CONF"; then
+        echo "could not restore $CONF from $PENDING" >&2
+        return 1
+    fi
+    if ! systemctl restart llama-server; then
+        # llama.env is already restored, but llama-server may stay down until
+        # someone acts. Say so loudly on stderr and in the syslog, and keep
+        # $PENDING so the next invocation retries the rollback.
+        log "ALERT: rollback restart failed; $CONF restored from $PENDING but llama-server may be down; run 'systemctl restart llama-server' or re-run this command"
+        echo "ERROR: rollback restart failed - $CONF was restored, but llama-server may still be DOWN" >&2
+        echo "ACTION NEEDED: run 'systemctl restart llama-server' now, or re-run this command to retry the rollback (recovery copy kept at $PENDING)" >&2
+        return 1
+    fi
+    # Keep the first known-good config even if the first tune failed.
+    if [[ -f "$SNAPSHOT" ]]; then
+        rm -f -- "$PENDING"
+    else
+        mv -fT -- "$PENDING" "$SNAPSHOT"
+    fi
+}
+
+cleanup_tune() {
+    local status=$?
+    trap '' HUP INT TERM
+    if [[ -n "$staged" ]]; then
+        rm -f -- "$staged" || status=4
+        staged=""
+    fi
+    if [[ "$tune_in_progress" == 1 && -f "$PENDING" ]]; then
+        rollback_tune || status=4
+        if [[ -n "$staged" ]]; then
+            rm -f -- "$staged" || status=4
+        fi
+    fi
+    exit "$status"
+}
+
+lock_configuration() {
+    # Serialize switch and tune using the directory inode, which stays in place
+    # when llama.env is replaced. A later invocation can recover a killed tune.
+    exec {conf_lock}<"$(dirname -- "$CONF")"
+    flock -x "$conf_lock"
+    staged=""
+    tune_in_progress=0
+    trap cleanup_tune EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    if [[ -f "$PENDING" ]]; then
+        rollback_tune || exit 4
+    fi
+}
+
+wait_for_tuned_server() {
+    local port
+    port="$(conf_get PORT)"
+    timeout "${TUNE_HEALTH_WAIT}s" bash -c '
+        until curl -fs --max-time 1 "$1" >/dev/null 2>&1; do
+            sleep 1
+        done
+    ' bash "http://127.0.0.1:${port:-8080}/health"
+}
 
 case "${1:-}" in
 list)
@@ -70,8 +156,9 @@ download)
 switch)
     shift
     [[ $# -ge 1 ]] || die "usage: switch KEY=VALUE ..."
+    lock_configuration
     declare -A new
-    for key in MODEL_DIR MODEL DRAFT_MODEL DRAFT_MAX DRAFT_MIN "${SPEC_KEYS[@]}" CTX THREADS PARALLEL PORT; do
+    for key in MODEL_DIR MODEL DRAFT_MODEL DRAFT_MAX DRAFT_MIN "${SPEC_KEYS[@]}" CTX THREADS PARALLEL PORT MLOCK; do
         new[$key]="$(conf_get "$key")"
     done
     new[MODEL_DIR]="${new[MODEL_DIR]:-$MODEL_DIR}"
@@ -90,6 +177,7 @@ switch)
             CTX) [[ "$value" =~ ^[0-9]+$ && "$value" -ge 512 && "$value" -le 65536 ]] || die "CTX must be 512-65536" ;;
             THREADS) [[ "$value" =~ ^[0-9]+$ && "$value" -ge 1 && "$value" -le "$(nproc)" ]] || die "THREADS must be 1-$(nproc)" ;;
             PARALLEL) [[ "$value" =~ ^[0-9]+$ && "$value" -ge 1 && "$value" -le 4 ]] || die "PARALLEL must be 1-4" ;;
+            MLOCK) [[ "$value" =~ ^[01]$ ]] || die "MLOCK must be 0 or 1" ;;
             *) die "unknown key $key" ;;
         esac
         new[$key]="$value"
@@ -97,7 +185,7 @@ switch)
     backup="$CONF.previous"
     [[ -f "$CONF" ]] && cp -p "$CONF" "$backup"
     tmpconf="$(mktemp)"
-    for key in MODEL_DIR MODEL DRAFT_MODEL DRAFT_MAX DRAFT_MIN "${SPEC_KEYS[@]}" CTX THREADS PARALLEL PORT; do
+    for key in MODEL_DIR MODEL DRAFT_MODEL DRAFT_MAX DRAFT_MIN "${SPEC_KEYS[@]}" CTX THREADS PARALLEL PORT MLOCK; do
         [[ -n "${new[$key]}" ]] && echo "$key=${new[$key]}"
     done > "$tmpconf"
     install -m 0644 "$tmpconf" "$CONF"; rm -f "$tmpconf"
@@ -119,7 +207,61 @@ switch)
     echo "rolled back: llama-server did not become healthy with: $*" >&2
     exit 4
     ;;
+tune)
+    shift
+    [[ $# -eq 1 ]] || die "usage: tune MLOCK=0|1 | tune restore"
+    case "$1" in
+        restore) ;;
+        MLOCK=*) [[ "$1" =~ ^MLOCK=[01]$ ]] || die "MLOCK must be 0 or 1" ;;
+        *) die "unknown tune argument '$1' (only MLOCK=0|1 or restore)" ;;
+    esac
+    # 0 is rejected, not test-only: it would make every tune fail and roll back.
+    [[ "$TUNE_HEALTH_WAIT" =~ ^[1-9][0-9]{0,2}$ && "$TUNE_HEALTH_WAIT" -le 120 ]] ||
+        die "tune health wait must be 1-120 seconds"
+    lock_configuration
+    [[ -f "$CONF" ]] || die "no configuration at $CONF"
+    if [[ "$1" == restore ]]; then
+        [[ -f "$SNAPSHOT" ]] || die "no tune snapshot at $SNAPSHOT"
+        if cmp -s -- "$CONF" "$SNAPSHOT"; then
+            echo "already restored: $SNAPSHOT"
+            exit 0
+        fi
+    elif [[ "$(conf_get MLOCK)" == "${1#*=}" ]]; then
+        echo "already configured: $1"
+        exit 0
+    fi
+
+    mkdir -p -- "$STATE_DIR"
+    tune_in_progress=1
+    stage_copy "$CONF" "$PENDING"
+    publish_staged "$PENDING"
+
+    if [[ "$1" == restore ]]; then
+        stage_copy "$SNAPSHOT" "$CONF"
+    else
+        stage_copy "$PENDING" "$CONF"
+        awk -v setting="$1" '!/^MLOCK=/; END { print setting }' "$PENDING" > "$staged"
+    fi
+    publish_staged "$CONF"
+    if ! systemctl restart llama-server; then
+        echo "llama-server restart failed during tune $1" >&2
+        exit 4
+    fi
+    if ! wait_for_tuned_server; then
+        echo "llama-server did not become healthy after tune $1" >&2
+        exit 4
+    fi
+    if [[ "$1" == restore ]]; then
+        rm -f -- "$PENDING"
+        log "tune restore: wrote $SNAPSHOT back to $CONF"
+        echo "restored: $SNAPSHOT"
+    else
+        mv -fT -- "$PENDING" "$SNAPSHOT"
+        log "tuned: $1 (previous config kept at $SNAPSHOT)"
+        echo "tuned: $1 (previous config kept at $SNAPSHOT)"
+    fi
+    ;;
 *)
-    die "usage: list | download <owner/repo> <file.gguf> | switch KEY=VALUE ..."
+    die "usage: list | download <owner/repo> <file.gguf> | switch KEY=VALUE ... | tune MLOCK=0|1 | tune restore"
     ;;
 esac
