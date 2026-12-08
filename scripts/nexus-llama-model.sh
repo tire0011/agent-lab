@@ -17,9 +17,11 @@
 #   nexus-llama-model tune NICE=-5..0        (#976: OS tuning knob; writes a systemd
 #                                             drop-in with one Nice= line to
 #                                             /etc/systemd/system/llama-server.service.d/20-nice.conf
-#                                             (explicit Nice=0 for the default), then
-#                                             daemon-reload + restart; the previous drop-in
-#                                             is part of the same snapshot)
+#                                             (explicit Nice=0 for the default; unrelated
+#                                             directives in a pre-existing drop-in are
+#                                             preserved), then daemon-reload + restart;
+#                                             the previous drop-in is part of the same
+#                                             snapshot)
 #   nexus-llama-model tune restore           (write the snapshot back)
 #
 # Downloads come only from huggingface.co, only .gguf, within a size limit and
@@ -144,11 +146,32 @@ reload_if_dropin_changed() { # prefix
 }
 
 # Write the drop-in with exactly one Nice= line (explicit Nice=0 for the
-# default), atomically.
+# default), atomically. A pre-existing drop-in keeps its unrelated
+# directives: old Nice= lines are dropped, everything else is preserved and
+# the new Nice= line is added to the [Service] section.
 write_dropin() { # nice-value
-    staged="$(mktemp -- "$DROPIN.tmp.XXXXXXXX")"
-    printf '[Service]\nNice=%s\n' "$1" > "$staged"
-    chmod 0644 "$staged"
+    staged="$(mktemp -- "$DROPIN.tmp.XXXXXXXX")" || return 1
+    if [[ -f "$DROPIN" ]]; then
+        awk -v nice="Nice=$1" '
+            /^[[:space:]]*Nice=/ { next }
+            {
+                print
+                if (!inserted && $0 ~ /^\[Service\]/) {
+                    print nice
+                    inserted = 1
+                }
+            }
+            END {
+                if (!inserted) {
+                    print "[Service]"
+                    print nice
+                }
+            }
+        ' "$DROPIN" > "$staged" || return 1
+    else
+        printf '[Service]\nNice=%s\n' "$1" > "$staged" || return 1
+    fi
+    chmod 0644 "$staged" || return 1
     publish_staged "$DROPIN"
 }
 
@@ -349,16 +372,22 @@ tune)
     publish_staged "$PENDING"
     save_current_dropin "$PENDING"
 
+    # From here on the pending snapshot exists, so every failure below exits
+    # through cleanup_tune, which rolls back BOTH the llama configuration and
+    # the systemd drop-in from the pending state (and restarts llama-server).
     if [[ "$tune_kind" == restore ]]; then
-        stage_copy "$SNAPSHOT" "$CONF"
-        publish_staged "$CONF"
+        # Transactional restore: apply the snapshotted drop-in first, then
+        # publish the snapshotted conf; a failure in either rolls both back.
         if ! reload_if_dropin_changed "$SNAPSHOT"; then
             echo "could not restore the llama-server drop-in during tune restore" >&2
             exit 4
         fi
-    elif [[ "$tune_kind" == nice ]]; then
-        stage_copy "$PENDING" "$CONF"
+        stage_copy "$SNAPSHOT" "$CONF"
         publish_staged "$CONF"
+    elif [[ "$tune_kind" == nice ]]; then
+        # The conf does not change for a NICE tune; only the drop-in is
+        # written, and any failure rolls the drop-in back from the pending
+        # state.
         if ! mkdir -p -- "$DROPIN_DIR"; then
             echo "could not create $DROPIN_DIR" >&2
             exit 4

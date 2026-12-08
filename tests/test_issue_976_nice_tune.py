@@ -13,6 +13,13 @@ Covered here: NICE=-6 and NICE=1 are rejected; every value in -5..0 writes
 exactly one drop-in line; daemon-reload runs before the restart; restore
 removes or puts back the earlier drop-in; an unhealthy or killed tune rolls
 the drop-in back; MLOCK tunes snapshot the drop-in state as well.
+
+Review follow-up (blocked experiment 892bde95): every failure after the
+pending snapshot is created - drop-in dir creation, a partial drop-in write,
+daemon-reload, restart, health check, a failed restore reload, and SIGTERM /
+SIGKILL mid-tune - rolls back BOTH the llama configuration and the drop-in
+from the pending state. Unrelated directives in a pre-existing drop-in are
+preserved by a tune and restored verbatim by restore/rollback.
 """
 
 from __future__ import annotations
@@ -52,6 +59,10 @@ class NiceTuneHarness(unittest.TestCase):
         self._fake("systemctl", (
             f'echo "systemctl $*" >> "{self.calls}"\n'
             f'count=$(grep -c "^systemctl " "{self.calls}")\n'
+            'if [[ "$1" == "daemon-reload" ]]; then\n'
+            f'    reloads=$(grep -c "^systemctl daemon-reload" "{self.calls}")\n'
+            '    [[ " $FAKE_FAILED_RELOADS " != *" $reloads "* ]] || exit 1\n'
+            'fi\n'
             'if [[ "$count" == 1 && -n "$FAKE_INTERRUPT" ]]; then\n'
             '    kill -s "$FAKE_INTERRUPT" "$PPID"\n'
             'fi\n'
@@ -266,6 +277,172 @@ class MlockAndNiceShareTheSnapshotTests(NiceTuneHarness):
         # the drop-in (there was none before it).
         self.assertEqual(self._run("tune", "restore").returncode, 0)
         self.assertIn("MLOCK=1", self.conf.read_text())
+        self.assertFalse(self.dropin.exists())
+
+
+class DropinPreservationTests(NiceTuneHarness):
+    """A pre-existing drop-in keeps unrelated directives (review finding 3)."""
+
+    ORIGINAL = "[Unit]\nDescription=custom override\n\n[Service]\nNice=-2\nLimitNOFILE=65536\n"
+
+    def _seed_dropin(self):
+        self.dropin_dir.mkdir(parents=True)
+        self.dropin.write_text(self.ORIGINAL)
+
+    def test_tune_preserves_unrelated_directives_and_writes_one_nice_line(self):
+        self._seed_dropin()
+        result = self._run("tune", "NICE=-5")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = self.dropin.read_text()
+        self.assertEqual(self.nice_lines(), ["Nice=-5"], text)
+        self.assertIn("LimitNOFILE=65536", text)
+        self.assertIn("Description=custom override", text)
+        self.assertIn("[Unit]", text)
+        # The pre-tune content is snapshotted verbatim.
+        self.assertEqual((self.state / "llama-tune.snapshot.nice").read_text(),
+                         self.ORIGINAL)
+
+    def test_restore_puts_back_unrelated_directives_verbatim(self):
+        self._seed_dropin()
+        self.assertEqual(self._run("tune", "NICE=-5").returncode, 0)
+        result = self._run("tune", "restore")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.dropin.read_text(), self.ORIGINAL)
+
+    def test_failed_tune_rolls_back_unrelated_directives(self):
+        self._seed_dropin()
+        result = self._run("tune", "NICE=-5", FAKE_UNHEALTHY="1")
+        self.assertEqual(result.returncode, 4, result.stderr)
+        self.assertEqual(self.dropin.read_text(), self.ORIGINAL)
+
+    def test_dropin_without_service_section_gains_one(self):
+        self.dropin_dir.mkdir(parents=True)
+        self.dropin.write_text("[Unit]\nDescription=only unit\n")
+        result = self._run("tune", "NICE=-3")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = self.dropin.read_text()
+        self.assertEqual(self.nice_lines(), ["Nice=-3"], text)
+        self.assertIn("Description=only unit", text)
+
+
+class NiceFailureRollbackTests(NiceTuneHarness):
+    """Every failure after the pending snapshot rolls back conf AND drop-in."""
+
+    def test_failed_daemon_reload_rolls_back_conf_and_dropin(self):
+        before = self.conf.read_bytes()
+        result = self._run("tune", "NICE=-5", FAKE_FAILED_RELOADS="1")
+        self.assertEqual(result.returncode, 4, result.stderr)
+        self.assertIn("daemon-reload failed", result.stderr)
+        self.assertFalse(self.dropin.exists())
+        self.assertEqual(self.conf.read_bytes(), before)
+        self.assertFalse(self.pending.exists())
+        # The first known-good state (conf + absent drop-in) is snapshotted.
+        self.assertEqual(self.snapshot.read_bytes(), before)
+        self.assertTrue((self.state / "llama-tune.snapshot.nice.absent").exists())
+        # The rollback reloaded systemd and restarted llama-server.
+        calls = self.systemctl_calls()
+        self.assertEqual(calls[0], "systemctl daemon-reload")   # the failed one
+        self.assertEqual(calls[1], "systemctl daemon-reload")   # rollback reload
+        self.assertEqual(calls[2], "systemctl restart llama-server")
+        # A later restore sees the already-restored state.
+        result = self._run("tune", "restore")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("already restored", result.stdout)
+
+    def test_failed_dropin_dir_creation_rolls_back(self):
+        blocker = self.dir / "blocker"
+        blocker.write_text("not a directory")
+        before = self.conf.read_bytes()
+        result = self._run("tune", "NICE=-5",
+                           NEXUS_LLAMA_DROPIN_DIR=str(blocker / "dropin"))
+        self.assertEqual(result.returncode, 4, result.stderr)
+        self.assertIn("could not create", result.stderr)
+        self.assertEqual(self.conf.read_bytes(), before)
+        self.assertFalse(self.pending.exists())
+        self.assertEqual(self.snapshot.read_bytes(), before)
+        self.assertTrue((self.state / "llama-tune.snapshot.nice.absent").exists())
+        # No drop-in ever existed, so the rollback only restarted the service.
+        self.assertEqual(self.systemctl_calls(),
+                         ["systemctl restart llama-server"])
+
+    def test_failed_dropin_write_rolls_back(self):
+        # Partial drop-in write: staging the temp file fails for the drop-in.
+        self._fake("mktemp", (
+            'case "$*" in *20-nice.conf*) exit 1 ;; esac\n'
+            'exec /usr/bin/mktemp "$@"\n'
+        ))
+        before = self.conf.read_bytes()
+        result = self._run("tune", "NICE=-5")
+        self.assertEqual(result.returncode, 4, result.stderr)
+        self.assertIn("could not write", result.stderr)
+        self.assertFalse(self.dropin.exists())
+        self.assertEqual(self.conf.read_bytes(), before)
+        self.assertFalse(self.pending.exists())
+        self.assertEqual(self.snapshot.read_bytes(), before)
+        self.assertTrue((self.state / "llama-tune.snapshot.nice.absent").exists())
+
+    def test_failed_restart_rolls_back_conf_and_dropin(self):
+        before = self.conf.read_bytes()
+        # systemctl call #1 is daemon-reload, #2 the tune's restart.
+        result = self._run("tune", "NICE=-5", FAKE_FAILED_RESTARTS="2")
+        self.assertEqual(result.returncode, 4, result.stderr)
+        self.assertIn("restart failed", result.stderr)
+        self.assertFalse(self.dropin.exists())
+        self.assertEqual(self.conf.read_bytes(), before)
+        self.assertFalse(self.pending.exists())
+        self.assertEqual(self.snapshot.read_bytes(), before)
+        calls = self.systemctl_calls()
+        self.assertEqual(calls[0], "systemctl daemon-reload")
+        self.assertEqual(calls[1], "systemctl restart llama-server")  # failed
+        self.assertEqual(calls[2], "systemctl daemon-reload")          # rollback
+        self.assertEqual(calls[3], "systemctl restart llama-server")
+
+    def test_sigterm_during_tune_rolls_back_and_exits_143(self):
+        before = self.conf.read_bytes()
+        result = self._run("tune", "NICE=-5", FAKE_INTERRUPT="TERM")
+        self.assertEqual(result.returncode, 143, result.stderr)
+        self.assertFalse(self.dropin.exists())
+        self.assertEqual(self.conf.read_bytes(), before)
+        self.assertFalse(self.pending.exists())
+        self.assertEqual(self.snapshot.read_bytes(), before)
+        self.assertTrue((self.state / "llama-tune.snapshot.nice.absent").exists())
+
+
+class RestoreFailureTests(NiceTuneHarness):
+    """A failed restore is transactional: both artifacts roll back."""
+
+    def test_failed_restore_reload_rolls_back_both_artifacts(self):
+        before = self.conf.read_bytes()
+        self.assertEqual(self._run("tune", "NICE=-5").returncode, 0)
+        self.assertEqual(self._run("tune", "NICE=0").returncode, 0)
+        self.calls.unlink()
+        # The restore's first daemon-reload fails.
+        result = self._run("tune", "restore", FAKE_FAILED_RELOADS="1")
+        self.assertEqual(result.returncode, 4, result.stderr)
+        # Both artifacts are back at the pre-restore state (NICE=0 tune).
+        self.assertEqual(self.nice_lines(), ["Nice=0"])
+        self.assertEqual(self.conf.read_bytes(), before)
+        self.assertFalse(self.pending.exists())
+        # A later restore without the failure still applies the snapshot.
+        result = self._run("tune", "restore")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.nice_lines(), ["Nice=-5"])
+        self.assertEqual(self.conf.read_bytes(), before)
+
+    def test_failed_restore_restart_rolls_back_both_artifacts(self):
+        before = self.conf.read_bytes()
+        self.assertEqual(self._run("tune", "NICE=-5").returncode, 0)
+        self.calls.unlink()
+        # systemctl call #1 is the restore's daemon-reload, #2 its restart.
+        result = self._run("tune", "restore", FAKE_FAILED_RESTARTS="2")
+        self.assertEqual(result.returncode, 4, result.stderr)
+        # Both artifacts are back at the pre-restore state (the NICE=-5 tune).
+        self.assertEqual(self.nice_lines(), ["Nice=-5"])
+        self.assertEqual(self.conf.read_bytes(), before)
+        self.assertFalse(self.pending.exists())
+        # A later restore without the failure removes the drop-in again.
+        result = self._run("tune", "restore")
+        self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(self.dropin.exists())
 
 
