@@ -12,7 +12,10 @@ drop-in: ``llama-tune.snapshot.nice`` holds a copy of the previous drop-in,
 Covered here: NICE=-6 and NICE=1 are rejected; every value in -5..0 writes
 exactly one drop-in line; daemon-reload runs before the restart; restore
 removes or puts back the earlier drop-in; an unhealthy or killed tune rolls
-the drop-in back; MLOCK tunes snapshot the drop-in state as well.
+the drop-in back; MLOCK tunes snapshot the drop-in state as well. The
+snapshot keeps the FIRST known-good pair (#984): a later successful tune does
+not replace an existing llama-tune.snapshot or its .nice/.nice.absent
+companion, so "tune restore" returns to the state from before the first tune.
 
 Review follow-up (blocked experiment 892bde95): every failure after the
 pending snapshot is created - drop-in dir creation, a partial drop-in write,
@@ -185,15 +188,20 @@ class NiceDropinTests(NiceTuneHarness):
 class NiceRestoreTests(NiceTuneHarness):
     def test_restore_puts_back_the_earlier_dropin(self):
         before = self.conf.read_bytes()
+        self.dropin_dir.mkdir(parents=True)
+        original = "[Service]\nNice=-2\nLimitNOFILE=65536\n"
+        self.dropin.write_text(original)
         self.assertEqual(self._run("tune", "NICE=-5").returncode, 0)
         self.assertEqual(self._run("tune", "NICE=0").returncode, 0)
-        # The snapshot now holds the drop-in from before the second tune.
+        # First known-good wins (#984): the snapshot still holds the conf and
+        # the drop-in from before the FIRST tune, not from before the second.
+        self.assertEqual(self.snapshot.read_bytes(), before)
         self.assertEqual((self.state / "llama-tune.snapshot.nice").read_text(),
-                         "[Service]\nNice=-5\n")
+                         original)
         result = self._run("tune", "restore")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("restored:", result.stdout)
-        self.assertEqual(self.nice_lines(), ["Nice=-5"])
+        self.assertEqual(self.dropin.read_text(), original)
         self.assertEqual(self.conf.read_bytes(), before)
         self.assertFalse(self.pending.exists())
 
@@ -273,10 +281,11 @@ class MlockAndNiceShareTheSnapshotTests(NiceTuneHarness):
         self.assertTrue((self.state / "llama-tune.snapshot.nice.absent").exists())
         self.assertEqual(self._run("tune", "NICE=-5").returncode, 0)
         self.assertEqual(self.nice_lines(), ["Nice=-5"])
-        # restore brings back the conf from before the NICE tune and removes
-        # the drop-in (there was none before it).
+        # First known-good wins (#984): the later NICE tune does not replace
+        # the snapshot, so restore brings back the conf from before the MLOCK
+        # tune (MLOCK=0) and removes the drop-in (there was none before it).
         self.assertEqual(self._run("tune", "restore").returncode, 0)
-        self.assertIn("MLOCK=1", self.conf.read_text())
+        self.assertIn("MLOCK=0", self.conf.read_text())
         self.assertFalse(self.dropin.exists())
 
 
@@ -413,6 +422,9 @@ class RestoreFailureTests(NiceTuneHarness):
 
     def test_failed_restore_reload_rolls_back_both_artifacts(self):
         before = self.conf.read_bytes()
+        self.dropin_dir.mkdir(parents=True)
+        original = "[Service]\nNice=-2\n"
+        self.dropin.write_text(original)
         self.assertEqual(self._run("tune", "NICE=-5").returncode, 0)
         self.assertEqual(self._run("tune", "NICE=0").returncode, 0)
         self.calls.unlink()
@@ -423,10 +435,11 @@ class RestoreFailureTests(NiceTuneHarness):
         self.assertEqual(self.nice_lines(), ["Nice=0"])
         self.assertEqual(self.conf.read_bytes(), before)
         self.assertFalse(self.pending.exists())
-        # A later restore without the failure still applies the snapshot.
+        # A later restore without the failure still applies the snapshot: the
+        # first known-good pair (conf + the original Nice=-2 drop-in).
         result = self._run("tune", "restore")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.nice_lines(), ["Nice=-5"])
+        self.assertEqual(self.dropin.read_text(), original)
         self.assertEqual(self.conf.read_bytes(), before)
 
     def test_failed_restore_restart_rolls_back_both_artifacts(self):
