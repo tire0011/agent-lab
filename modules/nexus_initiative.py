@@ -152,6 +152,7 @@ DECISION_NO_WORK = "dispatch_no_work"
 DECISION_WAITING_ON_ISSUE = "waiting_on_issue"
 DECISION_CLOSED_AS_DONE = "closed_as_done"
 _MAX_NO_WORK_PICKS = 2
+_MIN_DONE_CHARS = 80
 # Reasons only _check_goal_policy produces. A rejection with one of them is
 # known in advance from the goal text, so retrying the same text is pointless.
 _GOAL_POLICY_REASON_PREFIXES = tuple(
@@ -2577,9 +2578,11 @@ class NexusInitiativeService:
                 )
                 return
             # 2026-12-07: #856, #891, #914 were answered as done twice but stayed
-            # open. A final answer on an issue closes it, with the answer.
-            if action == "answer" and self._issue_closer is not None:
-                done = message or str(getattr(outcome, "reason", "") or "").strip() or "done"
+            # open. A final answer on an issue closes it, with the answer - but
+            # only with a real justification: #953 was closed with just "done"
+            # 17 seconds after it was picked, its measurement never run.
+            done = message or str(getattr(outcome, "reason", "") or "").strip()
+            if action == "answer" and self._issue_closer is not None and len(done) >= _MIN_DONE_CHARS:
                 self._issue_closer(number, f"Nexus considers this issue done:\n\n{done[:3000]}")
                 self._record(InitiativeDecision(
                     DECISION_CLOSED_AS_DONE, candidate=candidate, detail=done[:500],
