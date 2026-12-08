@@ -27,7 +27,7 @@ MODEL_DIR="${NEXUS_LLAMA_MODEL_DIR:-/opt/local-models}"
 MAX_BYTES="${NEXUS_LLAMA_MAX_BYTES:-6442450944}"   # 6 GiB
 SPARE_BYTES="${NEXUS_LLAMA_SPARE_BYTES:-2147483648}" # keep 2 GiB free
 HEALTH_WAIT="${NEXUS_LLAMA_HEALTH_WAIT:-180}"
-TUNE_HEALTH_WAIT="${NEXUS_LLAMA_TUNE_HEALTH_WAIT:-120}"
+TUNE_HEALTH_WAIT="${NEXUS_LLAMA_TUNE_HEALTH_WAIT:-120}"   # 1-120 s; 0 is rejected
 STATE_DIR="${NEXUS_LLAMA_STATE_DIR:-/agent/state}"
 SNAPSHOT="$STATE_DIR/llama-tune.snapshot"
 PENDING="$STATE_DIR/llama-tune.pending"
@@ -70,7 +70,12 @@ rollback_tune() {
         return 1
     fi
     if ! systemctl restart llama-server; then
-        echo "rollback restart failed; recovery copy kept at $PENDING" >&2
+        # llama.env is already restored, but llama-server may stay down until
+        # someone acts. Say so loudly on stderr and in the syslog, and keep
+        # $PENDING so the next invocation retries the rollback.
+        log "ALERT: rollback restart failed; $CONF restored from $PENDING but llama-server may be down; run 'systemctl restart llama-server' or re-run this command"
+        echo "ERROR: rollback restart failed - $CONF was restored, but llama-server may still be DOWN" >&2
+        echo "ACTION NEEDED: run 'systemctl restart llama-server' now, or re-run this command to retry the rollback (recovery copy kept at $PENDING)" >&2
         return 1
     fi
     # Keep the first known-good config even if the first tune failed.
@@ -116,7 +121,6 @@ lock_configuration() {
 wait_for_tuned_server() {
     local port
     port="$(conf_get PORT)"
-    [[ "$TUNE_HEALTH_WAIT" != 0 ]] || return 1
     timeout "${TUNE_HEALTH_WAIT}s" bash -c '
         until curl -fs --max-time 1 "$1" >/dev/null 2>&1; do
             sleep 1
@@ -211,8 +215,9 @@ tune)
         MLOCK=*) [[ "$1" =~ ^MLOCK=[01]$ ]] || die "MLOCK must be 0 or 1" ;;
         *) die "unknown tune argument '$1' (only MLOCK=0|1 or restore)" ;;
     esac
-    [[ "$TUNE_HEALTH_WAIT" =~ ^(0|[1-9][0-9]{0,2})$ && "$TUNE_HEALTH_WAIT" -le 120 ]] ||
-        die "tune health wait must be 0-120 seconds"
+    # 0 is rejected, not test-only: it would make every tune fail and roll back.
+    [[ "$TUNE_HEALTH_WAIT" =~ ^[1-9][0-9]{0,2}$ && "$TUNE_HEALTH_WAIT" -le 120 ]] ||
+        die "tune health wait must be 1-120 seconds"
     lock_configuration
     [[ -f "$CONF" ]] || die "no configuration at $CONF"
     if [[ "$1" == restore ]]; then
