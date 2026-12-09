@@ -26,6 +26,13 @@ from modules.implementation_dispatch import run_dispatch
 from modules.review_size_stats import DiffSize, parse_numstat
 from modules.redaction import redact_outbound
 from modules.run_store import get_setting, replace_failure_triage, set_setting
+from modules.targeted_verification import (
+    FALLBACK_CHANGED_FILES_UNAVAILABLE,
+    TargetedSelection,
+    select_targeted_test_files,
+    targeted_test_command,
+    targeted_test_env,
+)
 from modules.test_run_log import global_heartbeat_bridge
 from modules import gate_self_repair as gate_self_repair_module
 from modules import timing_check as timing_check_module
@@ -35,6 +42,7 @@ from modules.verification_runner import (
     WatchdogConfig,
     run_verification_test_monitored,
 )
+from modules.verification_env import build_verification_test_env
 
 from ..git_utils import _run_git
 from ..models import (
@@ -343,6 +351,26 @@ class VerificationMixin:
                 )
             changed.update(line for line in proc.stdout.splitlines() if line)
         return changed
+
+
+    def _targeted_test_selection(
+        self, experiment_id: str, worktree_path: str, elog: ExperimentLogger,
+    ) -> TargetedSelection:
+        """#989: the test-file subset a local VM verification run executes.
+
+        Computed from the experiment's own diff against its base; any failure
+        to determine the changed files is a fallback to the full suite, never
+        a silently smaller run.
+        """
+        try:
+            base = self.get_experiment(experiment_id).base_commit_sha or "HEAD"
+            changed_files = self._files_changed_since(base, worktree_path, elog)
+        except Exception as exc:  # noqa: BLE001 - fall back to the full suite
+            return TargetedSelection(
+                (),
+                f"{FALLBACK_CHANGED_FILES_UNAVAILABLE}: {type(exc).__name__}: {exc}",
+            )
+        return select_targeted_test_files(changed_files, Path(worktree_path))
 
 
     def _baseline_recheck(
@@ -1580,6 +1608,46 @@ class VerificationMixin:
             )
             return self.get_experiment(experiment_id)
 
+        # #989: on the VM a local run executes only the targeted subset of the
+        # experiment's own diff (changed/added test files, tests importing a
+        # changed module, plus a fixed smoke set). The full suite stays the
+        # merge gate in GitHub CI and remains the local fallback for shared
+        # infrastructure or when the subset cannot be computed. A custom
+        # configured test command is always respected as-is.
+        verification_mode = "full"
+        targeted_subset_size: int | None = None
+        targeted_fallback_reason: str | None = None
+        targeted_env: dict[str, str] | None = None
+        if use_local_tests and self.test_command is None:
+            selection = self._targeted_test_selection(experiment_id, worktree_path, elog)
+            if selection.fallback_reason is not None:
+                targeted_fallback_reason = selection.fallback_reason
+                elog.info(
+                    "verifying", "targeted_tests_fallback",
+                    "Running the full local suite: no targeted subset could be computed",
+                    fallback_reason=targeted_fallback_reason,
+                )
+            else:
+                verification_mode = "targeted"
+                targeted_subset_size = len(selection.test_files)
+                test_command = [
+                    part.format(python=self.test_python_executable)
+                    for part in targeted_test_command(selection.test_files)
+                ]
+                # #989: bare test-module names resolve through tests/ on
+                # PYTHONPATH, exactly as `unittest discover -s tests` loads them.
+                targeted_env = targeted_test_env(
+                    build_verification_test_env(), worktree_path
+                )
+                elog.info(
+                    "verifying", "targeted_tests_selected",
+                    f"Running a targeted subset of {targeted_subset_size} test file(s) "
+                    "instead of the full suite on the VM",
+                    verification_mode=verification_mode,
+                    subset_size=targeted_subset_size,
+                    test_files=list(selection.test_files),
+                )
+
         test_timed_out = False
         baseline_classifications: dict[str, str] | None = None
         ci_failure_detail = None
@@ -1598,13 +1666,20 @@ class VerificationMixin:
                 test_output = f"{test_output}\n{ci_failure_detail}"
         else:
             watchdog = self._get_test_watchdog_config()
-            expected_total = self._get_expected_test_total()
+            # #989: the stored total belongs to full-suite runs; showing it as
+            # the denominator of a subset would only mislead the progress read.
+            expected_total = (
+                self._get_expected_test_total() if verification_mode == "full" else None
+            )
             elog.info(
                 "verifying", "local_tests_fallback_started",
                 "Running local verification because matching GitHub CI was unavailable",
                 command=test_command, cwd=worktree_path,
                 stall_timeout_seconds=watchdog.stall_timeout_seconds,
                 safety_cap_seconds=watchdog.safety_cap_seconds,
+                verification_mode=verification_mode,
+                subset_size=targeted_subset_size,
+                fallback_reason=targeted_fallback_reason,
             )
             elog.info(
                 "verifying", "tests_started",
@@ -1614,6 +1689,9 @@ class VerificationMixin:
                 watchdog_interval_seconds=watchdog.check_interval_seconds,
                 safety_cap_seconds=watchdog.safety_cap_seconds,
                 expected_total_tests=expected_total,
+                verification_mode=verification_mode,
+                subset_size=targeted_subset_size,
+                fallback_reason=targeted_fallback_reason,
             )
             test_run = run_verification_test_monitored(
                 test_command,
@@ -1622,6 +1700,7 @@ class VerificationMixin:
                 config=watchdog,
                 expected_total=expected_total,
                 tests_only_progress=abort_on_test_stall,
+                test_env=targeted_env,
                 # Publishing the test heartbeat into this experiment's log keeps the global Nexus
                 # heartbeat alive during a long suite; per-test entries stay in the dedicated test log.
                 on_heartbeat=global_heartbeat_bridge(elog, "verifying"),
@@ -1642,7 +1721,10 @@ class VerificationMixin:
             test_exit_code = test_run.exit_code
             test_output = test_run.output
             test_timed_out = test_run.timed_out
-            self._remember_test_total(test_run.tests_total)
+            # #989: only a full-suite run's total describes the suite; a subset
+            # total must not overwrite it for the next full fallback run.
+            if verification_mode == "full":
+                self._remember_test_total(test_run.tests_total)
 
             baseline_classifications = self._classify_failures_against_base(
                 experiment_id, worktree_path, test_run, elog,
@@ -1689,6 +1771,9 @@ class VerificationMixin:
                 test_log_path=test_run.test_log_path,
                 tests_completed=(test_run.progress or {}).get("tests_completed"),
                 tests_total=test_run.tests_total,
+                verification_mode=verification_mode,
+                subset_size=targeted_subset_size,
+                fallback_reason=targeted_fallback_reason,
             )
 
         test_output_capped = _truncate_text(test_output, self.max_test_output_bytes, label="test output")
