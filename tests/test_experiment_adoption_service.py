@@ -466,6 +466,38 @@ class ExperimentAdoptionServiceTests(unittest.TestCase):
             adoption = self.fx.wait_terminal(experiment_id)
         self.assertEqual(adoption.status, STATUS_ADOPTED)
 
+    def test_targeted_subset_collecting_no_tests_falls_back_to_full_suite(self):
+        # #989: a changed test file holding only a pytest-style bare function
+        # is collected by zero unittest tests; that vacuous targeted run must
+        # not become the verdict - the adoption falls back to the full suite.
+        experiment_id = "b0" * 16
+        self.fx.create_experiment(
+            experiment_id=experiment_id,
+            changed_files=["app.py", "tests/test_bare.py"],
+            mutate={
+                "app.py": "VALUE = 'bare'\n",
+                "tests/test_bare.py": "def test_bare():\n    assert True\n",
+            },
+        )
+        spawned: list[list[str]] = []
+        original_popen = subprocess.Popen
+
+        def recording_spawn(args, **kwargs):
+            if isinstance(args, list) and "-m" in args and "unittest" in args:
+                spawned.append(list(args[args.index("unittest") + 1:]))
+            return original_popen(args, **kwargs)
+
+        with patch("modules.verification_runner.subprocess.Popen", side_effect=recording_spawn):
+            started = self.fx.adoption_service.start_adoption(experiment_id)
+            self.assertIn(started.status, {STATUS_QUEUED, STATUS_ADOPTING})
+            adoption = self.fx.wait_terminal(experiment_id, timeout=60)
+
+        self.assertEqual(adoption.status, STATUS_ADOPTED)
+        self.assertEqual(adoption.test_exit_code, 0)
+        self.assertEqual(len(spawned), 2, f"expected targeted run + full fallback, got {spawned}")
+        self.assertEqual(spawned[0], ["-v", "test_bare"])
+        self.assertEqual(spawned[1], ["discover", "-s", "tests", "-v"])
+
     def test_idempotent_double_adopt_does_not_create_second_push(self):
         experiment_id = "c" * 32
         self.fx.create_experiment(experiment_id=experiment_id, changed_files=["app.py"])

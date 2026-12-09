@@ -51,6 +51,7 @@ from modules.test_run_log import (
     resolve_test_log_dir,
     safe_run_id,
 )
+from modules.targeted_verification import targeted_run_is_vacuous
 from modules.verification_runner import (
     MIN_SAFETY_CAP_SECONDS,
     MIN_STALL_TIMEOUT_SECONDS,
@@ -327,6 +328,17 @@ class MonitoredRunTests(unittest.TestCase):
             on_heartbeat=beats.append, **kwargs,
         )
         return result, beats
+
+    def test_zero_test_run_reports_total_zero_not_none(self):
+        # #989: a targeted subset can legitimately collect 0 tests (a changed
+        # test file holding only pytest-style bare functions). The vacuous-run
+        # fallback keys on tests_total == 0, so a reported "Ran 0 tests" must
+        # survive as 0, not collapse to None via a falsy `or` - on Python < 3.12
+        # that run also exits 0, so the total is the only signal.
+        root = _write_suite("def test_bare():\n    assert True\n")
+        result, _ = self._run(root)
+        self.assertEqual(result.tests_total, 0)
+        self.assertTrue(targeted_run_is_vacuous(result.exit_code, result.tests_total))
 
     @unittest.skipUnless(sys.platform == "linux", "Linux privilege restriction")
     def test_experiment_verification_cannot_gain_privileges(self):

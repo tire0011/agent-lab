@@ -10,10 +10,15 @@ scan, the smoke set, the fallback conditions, and the command construction.
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
+from modules.experiment_service import STATUS_VERIFYING, ExperimentService
+from modules.verification_runner import VerificationRunResult
 from modules.targeted_verification import (
     FALLBACK_CHANGED_FILES_UNAVAILABLE,
     FALLBACK_EMPTY_SUBSET,
@@ -383,6 +388,178 @@ class TestVacuousTargetedRun(unittest.TestCase):
         self.assertFalse(targeted_run_is_vacuous(1, 12))
         self.assertFalse(targeted_run_is_vacuous(0, None))
         self.assertFalse(targeted_run_is_vacuous(None, None))
+
+
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+
+
+def _ok_run(tests_total: int = 3) -> VerificationRunResult:
+    return VerificationRunResult(
+        exit_code=0, stdout="OK", stderr=f"Ran {tests_total} tests",
+        timed_out=False, exception=None, duration_ms=4321,
+    )
+
+
+def _vacuous_run() -> VerificationRunResult:
+    return VerificationRunResult(
+        exit_code=5, stdout="", stderr="Ran 0 tests",
+        timed_out=False, exception=None, duration_ms=11,
+    )
+
+
+class TestVerifyTargetedWiring(unittest.TestCase):
+    """#989 end-to-end wiring: ExperimentService._verify must run the targeted
+    subset on a local (VM) run, fall back to the full suite for shared
+    infrastructure or a vacuous subset, and log subset size, fallback reason
+    and runtime for every run."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.repo = Path(self._tmp.name) / "repo"
+        self.repo.mkdir()
+        _git(self.repo, "init", "-q")
+        _git(self.repo, "config", "user.email", "a@example.com")
+        _git(self.repo, "config", "user.name", "Test")
+        (self.repo / "tests").mkdir()
+        (self.repo / "tests" / "test_placeholder.py").write_text(
+            "import unittest\n\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_ok(self):\n"
+            "        self.assertTrue(True)\n",
+            encoding="utf-8",
+        )
+        _git(self.repo, "add", ".")
+        _git(self.repo, "commit", "-q", "-m", "init")
+        self.service = ExperimentService(
+            selection_worker=MagicMock(),
+            worker_factory=lambda _: MagicMock(),
+            plan_worker_factory=lambda _: MagicMock(),
+            db_path=str(Path(self._tmp.name) / "agent.db"),
+            repo_root=str(self.repo),
+            worktrees_root=str(Path(self._tmp.name) / "worktrees"),
+            test_python_executable=sys.executable,
+        )
+        self.addCleanup(self.service.close)
+
+    def _write_uncommitted(self, rel: str, content: str) -> None:
+        path = self.repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+    def _run_verify(self, runner) -> MagicMock:
+        """Run _verify with the monitored test runner mocked out; return the elog."""
+        experiment = self.service.create_experiment(goal="g")
+        self.service._force_status(
+            experiment.id, STATUS_VERIFYING, worktree_path=str(self.repo),
+        )
+        elog = MagicMock()
+        env = {"NEXUS_TIMING_CHECK": "0"}
+        with patch.dict(os.environ, env), patch(
+            "modules.experiment_service.service_parts.verification"
+            ".run_verification_test_monitored",
+            runner,
+        ):
+            self.service._verify(experiment.id, str(self.repo), elog=elog)
+        return elog
+
+    @staticmethod
+    def _completed_kwargs(elog: MagicMock) -> dict:
+        for call in elog.log_process.call_args_list:
+            if call.args[1] == "tests_completed":
+                return call.kwargs
+        raise AssertionError(f"no tests_completed event in {elog.log_process.call_args_list}")
+
+    def test_local_run_executes_targeted_subset_with_smoke_free_fixture(self):
+        self._write_uncommitted(
+            "tests/test_new.py",
+            "import unittest\n\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_new(self):\n"
+            "        self.assertTrue(True)\n",
+        )
+        runner = MagicMock(return_value=_ok_run())
+        elog = self._run_verify(runner)
+
+        runner.assert_called_once()
+        command = runner.call_args.args[0]
+        self.assertEqual(
+            command,
+            [sys.executable, "-m", "unittest", "-v", "test_new"],
+        )
+        # The targeted env makes tests/ importable for the bare module names.
+        test_env = runner.call_args.kwargs["test_env"]
+        self.assertTrue(test_env["PYTHONPATH"].startswith(str(self.repo / "tests")))
+        # Per-run logging: subset size and runtime, no fallback.
+        kwargs = self._completed_kwargs(elog)
+        self.assertEqual(kwargs["verification_mode"], "targeted")
+        self.assertEqual(kwargs["subset_size"], 1)
+        self.assertIsNone(kwargs["fallback_reason"])
+        self.assertEqual(kwargs["duration_ms"], 4321)
+
+    def test_shared_infrastructure_change_falls_back_to_full_suite(self):
+        self._write_uncommitted("tests/conftest.py", "# changed\n")
+        self._write_uncommitted(
+            "tests/test_new.py", "import unittest\n\nclass T(unittest.TestCase):\n    pass\n",
+        )
+        runner = MagicMock(return_value=_ok_run())
+        elog = self._run_verify(runner)
+
+        runner.assert_called_once()
+        command = runner.call_args.args[0]
+        self.assertEqual(
+            command,
+            [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"],
+        )
+        self.assertIsNone(runner.call_args.kwargs["test_env"])
+        fallback_events = [
+            c for c in elog.info.call_args_list if c.args[1] == "targeted_tests_fallback"
+        ]
+        self.assertEqual(len(fallback_events), 1)
+        self.assertTrue(
+            fallback_events[0].kwargs["fallback_reason"].startswith("shared_infrastructure")
+        )
+        kwargs = self._completed_kwargs(elog)
+        self.assertEqual(kwargs["verification_mode"], "full")
+        self.assertIsNone(kwargs["subset_size"])
+        self.assertTrue(kwargs["fallback_reason"].startswith("shared_infrastructure"))
+        self.assertIn("duration_ms", kwargs)
+
+    def test_vacuous_targeted_run_falls_back_to_full_suite(self):
+        # A pytest-style bare function: unittest collects 0 tests from it.
+        self._write_uncommitted("tests/test_bare.py", "def test_bare():\n    assert True\n")
+        runner = MagicMock(side_effect=[_vacuous_run(), _ok_run(tests_total=2)])
+        elog = self._run_verify(runner)
+
+        self.assertEqual(runner.call_count, 2)
+        first_command = runner.call_args_list[0].args[0]
+        self.assertEqual(first_command[-1], "test_bare")
+        second_command = runner.call_args_list[1].args[0]
+        self.assertEqual(
+            second_command,
+            [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"],
+        )
+        self.assertIsNone(runner.call_args_list[1].kwargs["test_env"])
+        fallback_events = [
+            c for c in elog.info.call_args_list if c.args[1] == "targeted_tests_fallback"
+        ]
+        self.assertEqual(len(fallback_events), 1)
+        self.assertIn("empty_subset", fallback_events[0].kwargs["fallback_reason"])
+        kwargs = self._completed_kwargs(elog)
+        self.assertEqual(kwargs["verification_mode"], "full")
+        self.assertIn("empty_subset", kwargs["fallback_reason"])
+
+    def test_custom_test_command_is_respected_unchanged(self):
+        self.service.test_command = [sys.executable, "-c", "print('custom')"]
+        self._write_uncommitted(
+            "tests/test_new.py", "import unittest\n\nclass T(unittest.TestCase):\n    pass\n",
+        )
+        runner = MagicMock(return_value=_ok_run())
+        self._run_verify(runner)
+
+        runner.assert_called_once()
+        self.assertEqual(runner.call_args.args[0], [sys.executable, "-c", "print('custom')"])
 
 
 if __name__ == "__main__":
