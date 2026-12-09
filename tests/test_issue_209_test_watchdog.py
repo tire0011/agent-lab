@@ -21,6 +21,8 @@ import textwrap
 import time
 import unittest
 from unittest.mock import patch
+
+import pytest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -361,9 +363,15 @@ class MonitoredRunTests(unittest.TestCase):
         self.assertIn("partial", crashed.stdout)
         self.assertEqual(run("true", restricted=True).exit_code, 0)
 
+    @pytest.mark.usefixtures("real_clock")
     def test_progressing_suite_runs_far_past_the_stall_timeout(self):
         """Six tests, each shorter than the stall timeout, total longer than
-        it: progress - not total runtime - must decide."""
+        it: progress - not total runtime - must decide.
+
+        The subject is a real child process whose sleeps run on the host
+        clock; the watchdog must judge that real progress with the real
+        clock, so synthetic per-read drift is opted out here.
+        """
         root = _write_suite(
             """
             import time, unittest
