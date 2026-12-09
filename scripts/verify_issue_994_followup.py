@@ -119,6 +119,7 @@ def main(argv: list[str] | None = None) -> int:
     }
     if not args.skip_workers:
         workdir = args.workdir or str(Path(os.environ.get("TMPDIR", "/tmp")) / "nexus-994-smoke")
+        Path(workdir).mkdir(parents=True, exist_ok=True)
         report["worker_smoke"] = worker_smoke_report(args.repo_root, workdir, bins, args.timeout)
     report["llama_journal"] = journal_report(now)
     report["llama_tune_state"] = tune_state_report()

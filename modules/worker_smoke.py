@@ -28,6 +28,7 @@ import json
 import re
 import sys
 import tempfile
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -51,6 +52,41 @@ def no_new_privs(pid: int) -> str | None:
         return None
     match = _NO_NEW_PRIVS_RE.search(status)
     return match.group(1) if match else None
+
+
+# The spawned process is the setpriv wrapper, which sets NoNewPrivs on itself
+# only once its own startup has run - after Popen has already returned. A single
+# read can therefore still see "0" (seen on a loaded CI runner), so the observer
+# polls briefly: the value flips to "1" before the wrapper execs the CLI and
+# stays there, and even a wrapper whose CLI is missing lives long enough to be
+# observed. Bounded, and it returns as soon as "1" is seen or the process died.
+_OBSERVE_BUSY_SECONDS = 0.25
+_OBSERVE_DEADLINE_SECONDS = 5.0
+
+
+def observe_no_new_privs(proc: Any, *, deadline_seconds: float = _OBSERVE_DEADLINE_SECONDS) -> str | None:
+    """Poll the launched process until its ``NoNewPrivs`` is "1", it exits, or the
+    deadline passes; returns the best value seen ("1" if it was ever set)."""
+    started = time.monotonic()
+    deadline = started + deadline_seconds
+    last: str | None = None
+    while True:
+        value = no_new_privs(proc.pid)
+        if value is not None:
+            last = value
+            if value == "1":
+                return "1"
+        try:
+            if proc.poll() is not None:
+                return last
+        except Exception:  # noqa: BLE001 - observation must never break the run
+            return last
+        now = time.monotonic()
+        if now >= deadline:
+            return last
+        # Busy-poll at first: the pre-prctl window is sub-millisecond, and a
+        # wrapper around a missing CLI exits within about a millisecond.
+        time.sleep(0.0 if now - started < _OBSERVE_BUSY_SECONDS else 0.002)
 
 
 def default_bin(provider: str) -> str:
@@ -108,7 +144,7 @@ def smoke_check_provider(
         if proc is None:
             return
         observed["proc"] = proc
-        observed["no_new_privs"] = no_new_privs(proc.pid)
+        observed["no_new_privs"] = observe_no_new_privs(proc)
         try:
             observed["argv_prefix"] = [str(a) for a in proc.args[:3]]
         except Exception:  # noqa: BLE001 - observation must never break the run
