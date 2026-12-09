@@ -60,6 +60,7 @@ if [[ -r "$CONF" ]]; then
     done < <(grep -E '^[A-Z_]+=' "$CONF")
 fi
 
+server_bin="${LLAMA_SERVER_BIN:-$(command -v llama-server)}"
 args=(--model "$MODEL_DIR/$MODEL" --host 127.0.0.1 --port "$PORT"
       --threads "$THREADS" --ctx-size "$CTX" --parallel "$PARALLEL")
 if [[ "$MLOCK" == "1" ]]; then
@@ -68,8 +69,10 @@ if [[ "$MLOCK" == "1" ]]; then
     # --help output on every start). An unsupported flag would make
     # llama-server exit with "invalid argument: --mlock" on every restart.
     # This also needs LimitMEMLOCK=infinity in the unit drop-in.
-    server_bin="${LLAMA_SERVER_BIN:-$(command -v llama-server)}"
-    if [[ -n "$server_bin" ]] && "$server_bin" --help 2>&1 | grep -qE '(^|[[:space:]])--mlock([[:space:]=]|$)'; then
+    if identity="$(stat -Lc '%d:%i:%s:%y:%z' -- "$server_bin")" &&
+       help="$(timeout -k 2s 10s "$server_bin" --help 2>&1)" &&
+       grep -qE '^[[:blank:]]*(-[^[:blank:],]+[,[:blank:]]+)*--mlock([[:blank:],=]|$)' <<< "$help" &&
+       [[ "$(stat -Lc '%d:%i:%s:%y:%z' -- "$server_bin")" == "$identity" ]]; then
         args+=(--mlock)
     else
         echo "nexus-llama-start: MLOCK=1 but the installed llama-server has no --mlock flag; starting WITHOUT --mlock (#987)" >&2
@@ -106,4 +109,4 @@ elif [[ -n "$DRAFT_MODEL" ]]; then
         echo "nexus-llama-start: draft model $MODEL_DIR/$DRAFT_MODEL not found, starting without speculative decoding" >&2
     fi
 fi
-exec "${LLAMA_SERVER_BIN:-$(command -v llama-server)}" "${args[@]}"
+exec "$server_bin" "${args[@]}"

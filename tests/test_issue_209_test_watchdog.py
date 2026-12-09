@@ -328,6 +328,15 @@ class MonitoredRunTests(unittest.TestCase):
         )
         return result, beats
 
+    @unittest.skipUnless(sys.platform == "linux", "Linux privilege restriction")
+    def test_experiment_verification_cannot_gain_privileges(self):
+        result = run_verification_test_monitored(
+            ["cat", "/proc/self/status"], cwd=str(self.log_dir), run_id="probe-privileges",
+            config=FAST, test_log_dir=self.log_dir,
+        )
+        self.assertEqual(result.exit_code, 0)
+        self.assertRegex(result.stdout, r"NoNewPrivs:[ \t]+1")
+
     def test_progressing_suite_runs_far_past_the_stall_timeout(self):
         """Six tests, each shorter than the stall timeout, total longer than
         it: progress - not total runtime - must decide."""

@@ -4,6 +4,7 @@ edited /agent/nexus_tick.py instead of its worktree; it ran for ten hours)."""
 from __future__ import annotations
 
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,7 +12,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from modules.checkout_guard import EVENT, GuardedWorker
-from modules.coding_worker import WorkerResult
+from modules.coding_worker import WorkerResult, worker_command
 from modules.experiment_resume import resume_experiment
 from modules.experiment_service import ExperimentNotRunnableError
 
@@ -71,6 +72,30 @@ class GuardTests(unittest.TestCase):
         self.assertIn("llama-server", worker.task)
         self.assertIn("llama_model_*", worker.task)
         self.elog.error.assert_not_called()
+
+    def test_live_tuning_hint_applies_without_a_checkout_to_watch(self):
+        worker = FakeWorker()
+        GuardedWorker(worker, str(self.wt / "missing")).run("Run a probe", str(self.wt))
+        self.assertIn("Never tune, reconfigure or restart the live llama-server", worker.task)
+        self.assertIn("after the experiment ends", worker.task)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux privilege restriction")
+    def test_guarded_commands_inherit_no_new_privileges(self):
+        command = ["bash", "-c", "cat /proc/self/status"]
+        self.assertEqual(worker_command(command), command)
+
+        class ProbeWorker(FakeWorker):
+            def run(self, *args, **kwargs):
+                launched = worker_command(command)
+                self.argv = launched
+                self.status = subprocess.check_output(launched, text=True)
+                return super().run(*args, **kwargs)
+
+        worker = ProbeWorker()
+        self.assertTrue(self.run_guarded(worker).success)
+        self.assertEqual(worker.argv[:3], ["/usr/bin/setpriv", "--no-new-privs", "--"])
+        self.assertRegex(worker.status, r"NoNewPrivs:[ \t]+1")
+        self.assertEqual(worker_command(command), command)
 
     def test_writing_into_the_deployed_checkout_fails_the_run_and_is_stashed(self):
         result = self.run_guarded(FakeWorker(write_to=self.repo))

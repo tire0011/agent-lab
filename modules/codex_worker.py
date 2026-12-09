@@ -36,6 +36,7 @@ from modules.coding_worker import (
     truncate_output,
     validate_worker_config,
     watchdog_error,
+    worker_command,
 )
 
 _DEFAULT_MAX_OUTPUT_BYTES: int = 64 * 1024
@@ -250,6 +251,7 @@ class CodexWorker:
                         json.dump(output_schema, f)
 
                 cmd = self._build_command(task, working_dir, sandbox, schema_path, skip_git_repo_check)
+                cmd = worker_command(cmd)
 
                 if experiment_logger is not None:
                     experiment_logger.debug(

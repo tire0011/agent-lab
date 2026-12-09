@@ -134,22 +134,34 @@ class LlamaModelOperationTests(unittest.TestCase):
         self.assertEqual(self.runner.call_args.args[0],
                          [*LLAMA_MODEL_COMMAND, "switch", "DRAFT_MODEL=x.gguf", "DRAFT_MAX=8"])
 
+    def test_tune_calls_the_rollback_aware_root_command(self):
+        for setting in ("MLOCK=0", "MLOCK=1", "NICE=-5", "restore"):
+            with self.subTest(setting=setting):
+                result = self.registry.execute("llama_model_tune", {"setting": setting})
+                self.assertTrue(result.success)
+                self.assertEqual(self.runner.call_args.args[0],
+                                 [*LLAMA_MODEL_COMMAND, "tune", setting])
+
     def test_bad_arguments_never_reach_the_script(self):
         for op, args in (("llama_model_download", {"repo": "a", "file": "x.gguf"}),
                          ("llama_model_download", {"repo": "a/b", "file": "x.bin"}),
                          ("llama_model_switch", {}),
                          ("llama_model_switch", {"extra": "--x"}),
-                         ("llama_model_switch", {"model": "a b.gguf"})):
+                         ("llama_model_switch", {"model": "a b.gguf"}),
+                         ("llama_model_tune", {"setting": "NICE=-6"}),
+                         ("llama_model_tune", {"setting": "MLOCK=1", "force": True})):
             with self.assertRaises(OperationValidationError):
                 self.registry.execute(op, args)
         self.runner.assert_not_called()
 
-    def test_switch_is_refused_while_an_experiment_runs(self):
+    def test_live_changes_are_refused_while_an_experiment_runs(self):
         self.registry._conn.execute(
             "INSERT INTO experiments (id, goal, status, created_at) VALUES ('e1', 'g', 'implementing', 'now')")
         self.registry._conn.commit()
         with self.assertRaises(OperationValidationError):
             self.registry.execute("llama_model_switch", {"ctx": 8192})
+        with self.assertRaises(OperationValidationError):
+            self.registry.execute("llama_model_tune", {"setting": "MLOCK=1"})
         self.runner.assert_not_called()
 
 

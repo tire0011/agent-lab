@@ -36,7 +36,7 @@ START_SCRIPT = ROOT / "scripts" / "nexus-llama-start.sh"
 BASE_CONF = "MODEL_DIR={models}\nMODEL=base.gguf\nCTX=16384\nTHREADS=2\nPARALLEL=1\nPORT=8080\n"
 
 MLOCK_HELP = "  --mlock                  use memory locking\n"
-NO_MLOCK_HELP = "  --no-mlock               do not use memory locking\n"
+NO_MLOCK_HELP = "  --no-mlock               use this instead of --mlock on older builds\n"
 
 
 class LlamaModelHarness(unittest.TestCase):
@@ -74,7 +74,9 @@ class LlamaModelHarness(unittest.TestCase):
         """Re-fake the installed llama-server with the given --help output."""
         self._fake("llama-server", (
             'if [[ "${1:-}" == "--help" ]]; then\n'
+            f'    echo help >> "{self.calls}"\n'
             f'    printf %s "{help_text}"\n'
+            '    exit "${FAKE_HELP_EXIT:-0}"\n'
             'fi\n'
         ))
 
@@ -116,12 +118,13 @@ class MlockCapabilityTests(LlamaModelHarness):
         self.assertFalse(self.snapshot.exists())
         self.assertFalse(self.pending.exists())
         # the one-time probe result is cached outside the checkout
-        self.assertEqual(self.caps.read_text().strip(), "mlock=0")
+        self.assertTrue(self.caps.read_text().strip().endswith(" mlock=0"))
         # a second tune is refused from the cache as well
         result2 = self._run("tune", "MLOCK=1")
         self.assertEqual(result2.returncode, 2, result2.stderr)
         self.assertIn("--mlock", result2.stderr)
         self.assertEqual(self.conf.read_bytes(), before)
+        self.assertEqual(self.calls.read_text().count("help\n"), 1)
 
     def test_mlock_zero_tune_works_even_when_the_flag_is_unsupported(self):
         self.set_mlock_help(NO_MLOCK_HELP)
@@ -133,7 +136,7 @@ class MlockCapabilityTests(LlamaModelHarness):
         result = self._run("tune", "MLOCK=1")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("MLOCK=1", self.conf.read_text())
-        self.assertEqual(self.caps.read_text().strip(), "mlock=1")
+        self.assertTrue(self.caps.read_text().strip().endswith(" mlock=1"))
         self.assertEqual(self.snapshot.read_bytes(), before)
 
     def test_switch_mlock_1_is_refused_when_the_flag_is_unsupported(self):
@@ -146,16 +149,35 @@ class MlockCapabilityTests(LlamaModelHarness):
         self.assertEqual(self.conf.read_bytes(), before)
         self.assertEqual(self.restarts(), 0)
 
-    def test_the_capability_probe_can_be_overridden_by_env(self):
-        # explicit 0 refuses even a supporting binary ...
-        result = self._run("tune", "MLOCK=1", NEXUS_LLAMA_MLOCK_SUPPORTED="0")
+    def test_cached_support_is_invalidated_after_binary_replacement(self):
+        self.assertEqual(self._run("tune", "MLOCK=1").returncode, 0)
+        self.assertEqual(self._run("tune", "MLOCK=0").returncode, 0)
+        (self.bin / "llama-server").rename(self.bin / "old-llama-server")
+        self.set_mlock_help(NO_MLOCK_HELP)
+
+        result = self._run("tune", "MLOCK=1")
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn("--mlock", result.stderr)
-        # ... and explicit 1 allows even a binary without the flag
-        self.set_mlock_help(NO_MLOCK_HELP)
-        result = self._run("tune", "MLOCK=1", NEXUS_LLAMA_MLOCK_SUPPORTED="1")
+        self.assertIn("MLOCK=0", self.conf.read_text())
+        self.assertEqual(self.restarts(), 2)
+        self.assertEqual(self.calls.read_text().count("help\n"), 2)
+
+    def test_failed_help_is_not_cached_and_cannot_enable_mlock(self):
+        result = self._run("tune", "MLOCK=1", FAKE_HELP_EXIT="1",
+                           NEXUS_LLAMA_MLOCK_SUPPORTED="1")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertFalse(self.caps.exists())
+        self.assertEqual(self.restarts(), 0)
+        result = self._run("tune", "MLOCK=1")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("MLOCK=1", self.conf.read_text())
+
+    def test_legacy_cache_without_binary_identity_is_ignored(self):
+        self.state.mkdir()
+        self.caps.write_text("mlock=1\n")
+        self.set_mlock_help(NO_MLOCK_HELP)
+        result = self._run("tune", "MLOCK=1")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(self.restarts(), 0)
 
 
 class StateOutsideTheCheckoutTests(LlamaModelHarness):
@@ -188,6 +210,59 @@ class StateOutsideTheCheckoutTests(LlamaModelHarness):
         # and "tune restore" still returns to the pre-first-tune state
         self.assertEqual(self._run("tune", "restore").returncode, 0)
         self.assertEqual(self.conf.read_bytes(), original)
+
+    def test_failed_restore_returns_both_live_files_to_pre_restore_values(self):
+        self.assertEqual(self._run("tune", "MLOCK=1").returncode, 0)
+        self.assertEqual(self._run("tune", "NICE=-5").returncode, 0)
+        before = self.conf.read_bytes(), self.dropin.read_bytes()
+        result = self._run("tune", "restore", FAKE_UNHEALTHY="1")
+        self.assertEqual(result.returncode, 4, result.stderr)
+        self.assertEqual((self.conf.read_bytes(), self.dropin.read_bytes()), before)
+        self.assertFalse(self.pending.exists())
+        self.assertEqual(self._run("tune", "restore").returncode, 0)
+        self.assertEqual(self.conf.read_bytes(), self.snapshot.read_bytes())
+        self.assertFalse(self.dropin.exists())
+
+    def test_interruption_during_backup_does_not_publish_partial_transaction(self):
+        self.dropin_dir.mkdir()
+        self.dropin.write_text("[Service]\nNice=-2\n")
+        self._fake("cp", (
+            'if [[ "$*" == *llama-tune.pending.nice.tmp.* && -n "$KILL_BACKUP" ]]; then\n'
+            '    kill -KILL "$PPID"; exit 1\n'
+            'fi\n'
+            'exec /usr/bin/cp "$@"'
+        ))
+        before = self.conf.read_bytes(), self.dropin.read_bytes()
+        result = self._run("tune", "NICE=-5", KILL_BACKUP="1")
+        self.assertEqual(result.returncode, -9, result.stderr)
+        self.assertFalse(self.pending.exists())
+        self.assertEqual((self.conf.read_bytes(), self.dropin.read_bytes()), before)
+        self.assertEqual(self.restarts(), 0)
+        self.assertEqual(self._run("tune", "NICE=-5").returncode, 0)
+        self.assertEqual(self._run("tune", "NICE=-5").returncode, 0)
+        self.assertEqual(self.restarts(), 1)
+        self.assertEqual((self.state / "llama-tune.snapshot.nice").read_bytes(), before[1])
+
+    def test_rollback_retries_reload_after_dropin_was_already_restored(self):
+        self._fake("systemctl", (
+            f'echo "systemctl $*" >> "{self.calls}"\n'
+            f'if [[ "$1" == daemon-reload && ! -e "{self.dropin}" && -n "$FAIL_RELOAD" ]]; then\n'
+            '    exit 1\n'
+            'fi'
+        ))
+        result = self._run("tune", "NICE=-5", FAKE_UNHEALTHY="1", FAIL_RELOAD="1")
+        self.assertEqual(result.returncode, 4, result.stderr)
+        self.assertTrue(self.pending.exists())
+        self.assertFalse(self.dropin.exists())
+        self.assertEqual(self.restarts(), 1)
+        result = self._run("tune", "MLOCK=0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.pending.exists())
+        calls = [line for line in self.calls.read_text().splitlines() if line.startswith("systemctl")]
+        self.assertEqual(calls, [
+            "systemctl daemon-reload", "systemctl restart llama-server",
+            "systemctl daemon-reload", "systemctl daemon-reload", "systemctl restart llama-server",
+        ])
 
 
 class LlamaStartMlockTests(unittest.TestCase):

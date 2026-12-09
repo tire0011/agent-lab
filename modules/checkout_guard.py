@@ -22,6 +22,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from modules.coding_worker import restrict_experiment_worker
+
 EVENT = "agent_wrote_outside_worktree"
 
 
@@ -55,20 +57,25 @@ def _stash(repo_root: str, message: str) -> str | None:
         return None
 
 
+LIVE_LLAMA_HINT = (
+    "Never tune, reconfigure or restart the live llama-server from an "
+    "experiment or probe (#987): no writes to /etc/agent-lab/llama.env or its "
+    "systemd drop-ins, no nexus-llama-model switch/tune, no systemctl restart "
+    "llama-server. Use stubs or an isolated server for measurements. If live "
+    "tuning is needed, report the proposed setting to Nexus for a separate "
+    "llama_model_* operation after the experiment ends."
+)
+
+
 def hint(working_dir: str, repo_root: str) -> str:
-    return (
+    checkout_hint = (
         f"Work only inside your working directory {working_dir}. The deployed "
         f"checkout {repo_root} is off-limits: never read from or write to it, even "
         "where documentation names paths below it. For a measurement on real Nexus "
         "data, read the copy of the production database named by the environment "
         "variable NEXUS_PROD_DB_SNAPSHOT (when set); never open the live database. "
-        "Never tune, reconfigure or restart the live llama-server from an "
-        "experiment or probe (#987): no writes to /etc/agent-lab/llama.env or its "
-        "systemd drop-ins, no nexus-llama-model switch/tune, no systemctl restart "
-        "llama-server - an unsupported flag there crash-loops the service. OS and "
-        "model tuning goes only through Nexus' own llama_model_* operations, which "
-        "carry the health-check rollback."
     )
+    return checkout_hint + LIVE_LLAMA_HINT
 
 
 class GuardedWorker:
@@ -88,11 +95,14 @@ class GuardedWorker:
         except OSError:
             same = False
         if same or not (root / ".git").exists():
-            return self._worker.run(task=task, working_dir=working_dir, **kwargs)
+            with restrict_experiment_worker():
+                return self._worker.run(task=task.rstrip() + "\n\n" + LIVE_LLAMA_HINT,
+                                        working_dir=working_dir, **kwargs)
         prompt_mentions_root = self._repo_root in task
         guarded_task = task.rstrip() + "\n\n" + hint(working_dir, self._repo_root)
         before = _porcelain(self._repo_root)
-        result = self._worker.run(task=guarded_task, working_dir=working_dir, **kwargs)
+        with restrict_experiment_worker():
+            result = self._worker.run(task=guarded_task, working_dir=working_dir, **kwargs)
         after = _porcelain(self._repo_root)
         if before is None or after is None:
             return result

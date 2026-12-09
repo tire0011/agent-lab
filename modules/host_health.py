@@ -38,6 +38,8 @@ TMP_WARN_ENTRIES = 5000
 LLAMA_SERVICE = "llama-server"
 LLAMA_INACTIVE_LIMIT = timedelta(minutes=10)
 LLAMA_CRASH_RESTARTS = 5
+LLAMA_RESTART_WINDOW = timedelta(minutes=20)  # Covers the 15-minute tick cadence.
+SYSTEMD_RESTART_SCHEDULED = "5eb03494b6584870a536b337290809b3"
 # Own leftovers in the temp dir older than this are removed when disk is low.
 OWN_TMP_MAX_AGE_SECONDS = 2 * 86400
 MEMINFO = "/proc/meminfo"
@@ -120,6 +122,21 @@ def _parse_systemd_timestamp(text: str) -> datetime | None:
     return None
 
 
+def _recent_llama_restarts(service: str, now: datetime) -> int | None:
+    """Count automatic restart jobs in this boot, even between health ticks."""
+    try:
+        done = subprocess.run(
+            ["journalctl", "--boot", "--no-pager", "--quiet", "--output=cat",
+             f"--unit={service}.service", f"--lines={LLAMA_CRASH_RESTARTS}",
+             f"--since=@{(now - LLAMA_RESTART_WINDOW).timestamp():.0f}",
+             f"--until=@{now.timestamp():.0f}", f"MESSAGE_ID={SYSTEMD_RESTART_SCHEDULED}"],
+            capture_output=True, text=True, timeout=15, check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return len(done.stdout.splitlines())
+
+
 def _llama_server(now: datetime, service: str = LLAMA_SERVICE) -> Problem | None:
     """A crash-looping or long-inactive llama-server is a host problem (#987).
 
@@ -134,15 +151,20 @@ def _llama_server(now: datetime, service: str = LLAMA_SERVICE) -> Problem | None
         restarts = int(props.get("NRestarts") or 0)
     except ValueError:
         restarts = 0
+    recent = _recent_llama_restarts(service, now)
+    if recent is not None and recent >= LLAMA_CRASH_RESTARTS:
+        return Problem(
+            "llama_server_crashloop",
+            f"llama-server is {state} with at least {recent} automatic restarts "
+            f"in the last {int(LLAMA_RESTART_WINDOW.total_seconds() // 60)} min (crash-looping)",
+            blocking=True,
+        )
     if state != "active":
-        # NRestarts is cumulative since the unit was loaded, so a healthy but
-        # long-running service also has many restarts - only a NOT-active
-        # service with many restarts is crash-looping.
-        if restarts >= LLAMA_CRASH_RESTARTS:
+        if recent is None and restarts >= LLAMA_CRASH_RESTARTS:
             return Problem(
                 "llama_server_crashloop",
-                f"llama-server is {state} and restarted {restarts} times "
-                f"(>= {LLAMA_CRASH_RESTARTS}; crash-looping?)",
+                f"llama-server is {state} after {restarts} automatic restarts "
+                "(crash-looping? Recent journal unavailable)",
                 blocking=True,
             )
         changed = _parse_systemd_timestamp(props.get("StateChangeTimestamp", ""))

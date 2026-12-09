@@ -49,7 +49,8 @@ STATE_DIR="${NEXUS_LLAMA_STATE_DIR:-/var/lib/nexus/llama}"
 SNAPSHOT="$STATE_DIR/llama-tune.snapshot"
 PENDING="$STATE_DIR/llama-tune.pending"
 FINALIZING="$STATE_DIR/llama-tune.finalizing"
-# #987: cached result of the one-time `llama-server --help` capability probe.
+RELOAD_PENDING="$STATE_DIR/llama-tune.reload"
+# #987: cached result of one `llama-server --help` probe per binary version.
 CAPS="$STATE_DIR/llama-server.capabilities"
 # #976: the tune snapshot covers the llama-server systemd drop-in as well:
 # $SNAPSHOT.nice holds a copy of the drop-in, $SNAPSHOT.nice.absent marks that
@@ -98,34 +99,34 @@ check_spec_number() { # key value max
 
 conf_get() { grep -E "^$1=" "$CONF" 2>/dev/null | tail -1 | cut -d= -f2- || true; }
 
-# #987: the installed llama-server must accept --mlock before the MLOCK knob
-# may set MLOCK=1 - an unsupported flag makes llama-server exit with "invalid
-# argument" on every start, i.e. crash-loop. The check runs `llama-server
-# --help` ONCE and caches the result in $CAPS (outside the deployed checkout);
-# NEXUS_LLAMA_MLOCK_SUPPORTED=1|0 overrides the probe.
+# Cache only successful help probes, keyed to the executable's identity and
+# timestamps. Following symlinks also detects a replacement at either path.
 mlock_supported() {
-    case "${NEXUS_LLAMA_MLOCK_SUPPORTED:-}" in
-        1|yes|true) return 0 ;;
-        0|no|false) return 1 ;;
-    esac
+    local bin="${LLAMA_SERVER_BIN:-}" identity help supported=0 cache_tmp
+    [[ -n "$bin" ]] || bin="$(command -v llama-server)" || return 1
+    identity="$(stat -Lc '%d:%i:%s:%y:%z' -- "$bin")" || return 1
     if [[ -f "$CAPS" ]]; then
-        grep -qx 'mlock=1' -- "$CAPS" 2>/dev/null
-        return
+        case "$(<"$CAPS")" in
+            "$identity mlock=1") return 0 ;;
+            "$identity mlock=0") return 1 ;;
+        esac
     fi
-    local bin="${LLAMA_SERVER_BIN:-}" supported=0
-    [[ -n "$bin" ]] || bin="$(command -v llama-server 2>/dev/null || true)"
-    if [[ -n "$bin" ]] && "$bin" --help 2>&1 | grep -qE '(^|[[:space:]])--mlock([[:space:]=]|$)'; then
+    help="$(timeout -k 2s 10s "$bin" --help 2>&1)" || return 1
+    [[ "$(stat -Lc '%d:%i:%s:%y:%z' -- "$bin")" == "$identity" ]] || return 1
+    if grep -qE '^[[:blank:]]*(-[^[:blank:],]+[,[:blank:]]+)*--mlock([[:blank:],=]|$)' <<< "$help"; then
         supported=1
     fi
-    if mkdir -p -- "$STATE_DIR" 2>/dev/null; then
-        printf 'mlock=%s\n' "$supported" > "$CAPS.tmp.$$" 2>/dev/null &&
-            mv -fT -- "$CAPS.tmp.$$" "$CAPS" 2>/dev/null || rm -f -- "$CAPS.tmp.$$" 2>/dev/null
+    if mkdir -p -- "$STATE_DIR" && cache_tmp="$(mktemp -- "$CAPS.tmp.XXXXXXXX")"; then
+        if ! printf '%s mlock=%s\n' "$identity" "$supported" > "$cache_tmp" ||
+           ! mv -fT -- "$cache_tmp" "$CAPS"; then
+            rm -f -- "$cache_tmp"
+        fi
     fi
     [[ "$supported" == 1 ]]
 }
 
-require_mlock_support() { # for MLOCK=1
-    mlock_supported || die "MLOCK=1 refused: the installed llama-server does not accept --mlock (probed 'llama-server --help' once, cached in $CAPS); keep MLOCK=0"
+require_mlock_support() {
+    mlock_supported || die "MLOCK=1 refused: could not confirm that the installed llama-server accepts --mlock via llama-server --help; keep MLOCK=0"
 }
 
 # Stage each replacement beside its destination so the rename is atomic.
@@ -244,7 +245,8 @@ apply_dropin_snapshot() { # prefix: write $DROPIN back from <prefix>.nice(.absen
     if [[ -f "$1.nice.absent" ]]; then
         rm -f -- "$DROPIN"
     elif [[ -f "$1.nice" ]]; then
-        stage_copy "$1.nice" "$DROPIN"
+        mkdir -p -- "$DROPIN_DIR" || return 1
+        stage_copy "$1.nice" "$DROPIN" || return 1
         publish_staged "$DROPIN"
     fi
 }
@@ -317,9 +319,19 @@ rollback_tune() {
         echo "could not restore $CONF from $PENDING" >&2
         return 1
     fi
-    if ! reload_if_dropin_changed "$PENDING"; then
-        echo "could not restore the llama-server drop-in from $PENDING" >&2
-        return 1
+    if dropin_needs_apply "$PENDING"; then
+        # Record the reload before replacing the file. On retry the file may
+        # already match even though systemd still has the failed tune loaded.
+        if ! : > "$RELOAD_PENDING" || ! apply_dropin_snapshot "$PENDING"; then
+            echo "could not restore the llama-server drop-in from $PENDING" >&2
+            return 1
+        fi
+    fi
+    if [[ -f "$RELOAD_PENDING" ]]; then
+        if ! systemctl daemon-reload || ! rm -f -- "$RELOAD_PENDING"; then
+            echo "could not reload the restored llama-server drop-in; retry with $PENDING" >&2
+            return 1
+        fi
     fi
     if ! systemctl restart llama-server; then
         # llama.env is already restored, but llama-server may stay down until
@@ -490,11 +502,6 @@ tune)
         restore) tune_kind=restore ;;
         MLOCK=*)
             [[ "$1" =~ ^MLOCK=[01]$ ]] || die "MLOCK must be 0 or 1"
-            # #987: MLOCK=1 would pass --mlock to llama-server; refuse it when
-            # the installed binary does not accept the flag (crash-loop guard).
-            if [[ "${1#*=}" == "1" ]]; then
-                require_mlock_support
-            fi
             tune_kind=mlock ;;
         NICE=*)
             case "$1" in
@@ -505,8 +512,14 @@ tune)
     esac
     lock_configuration
     [[ -f "$CONF" ]] || die "no configuration at $CONF"
+    if [[ "$1" == MLOCK=1 ]]; then
+        require_mlock_support
+    fi
     if [[ "$tune_kind" == restore ]]; then
         [[ -f "$SNAPSHOT" ]] || die "no tune snapshot at $SNAPSHOT"
+        if [[ "$(grep '^MLOCK=' "$SNAPSHOT" | tail -1 || true)" == MLOCK=1 ]]; then
+            require_mlock_support
+        fi
         if cmp -s -- "$CONF" "$SNAPSHOT" && dropin_matches_snapshot; then
             echo "already restored: $SNAPSHOT"
             exit 0
@@ -524,9 +537,10 @@ tune)
     # exist yet.
     mkdir -p -- "$STATE_DIR"
     tune_in_progress=1
+    # Publish the env last. Its presence makes both halves recoverable.
+    save_current_dropin "$PENDING"
     stage_copy "$CONF" "$PENDING"
     publish_staged "$PENDING"
-    save_current_dropin "$PENDING"
 
     # From here on the pending snapshot exists, so every failure below exits
     # through cleanup_tune, which rolls back BOTH the llama configuration and

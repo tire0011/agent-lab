@@ -44,6 +44,9 @@ class HostHealthTests(unittest.TestCase):
         })
         llama.start()
         self.addCleanup(llama.stop)
+        journal = mock.patch.object(host_health, "_recent_llama_restarts", return_value=0)
+        journal.start()
+        self.addCleanup(journal.stop)
 
     def disk(self, free_gb, total_gb=29):
         return mock.patch("modules.host_health.shutil.disk_usage",
@@ -127,11 +130,12 @@ class LlamaServerHealthTests(unittest.TestCase):
         self.addCleanup(llama.stop)
         self.now = datetime(2026, 12, 8, 15, 0, tzinfo=timezone.utc)
 
-    def run_check(self, props, **kwargs):
+    def run_check(self, props, *, recent=0, **kwargs):
         kwargs.setdefault("now", self.now)
         with mock.patch("modules.host_health.shutil.disk_usage",
                         return_value=Usage(29 * GB, 14 * GB, 15 * GB)), \
-                mock.patch.object(host_health, "_systemctl_show", return_value=props):
+                mock.patch.object(host_health, "_systemctl_show", return_value=props), \
+                mock.patch.object(host_health, "_recent_llama_restarts", return_value=recent):
             return host_health.run(self.db, tmp=str(self.tmp), cleanups=[], **kwargs)
 
     def test_an_active_llama_server_is_no_problem(self):
@@ -142,26 +146,44 @@ class LlamaServerHealthTests(unittest.TestCase):
 
     def test_an_active_llama_server_with_many_cumulative_restarts_is_no_crashloop(self):
         # NRestarts is cumulative since the unit was loaded and does NOT reset
-        # when the service recovers - only a NOT-active service with many
-        # restarts is crash-looping.
+        # when the service recovers. The recent restart count is what matters.
         result = self.run_check({"LoadState": "loaded", "ActiveState": "active",
                                  "NRestarts": "1239",
                                  "StateChangeTimestamp": "Mon 2026-12-08 14:00:00 UTC"})
         self.assertEqual(result.problems, [])
 
+    def test_active_service_with_recent_restarts_blocks_work_and_messages_owner(self):
+        result = self.run_check({"LoadState": "loaded", "ActiveState": "active",
+                                 "NRestarts": "38"}, recent=5)
+        self.assertEqual([p.name for p in result.blocking], ["llama_server_crashloop"])
+        self.assertEqual(len(result.messages), 1)
+        self.assertIn("active with at least 5 automatic restarts", result.messages[0])
+
+    def test_recent_restart_query_uses_boot_unit_message_id_and_bounded_window(self):
+        with mock.patch.object(host_health.subprocess, "run") as process:
+            process.return_value.stdout = "Scheduled restart job\n" * 5
+            self.assertEqual(host_health._recent_llama_restarts("llama-server", self.now), 5)
+        command = process.call_args.args[0]
+        self.assertIn("--boot", command)
+        self.assertIn("--unit=llama-server.service", command)
+        self.assertIn(f"MESSAGE_ID={host_health.SYSTEMD_RESTART_SCHEDULED}", command)
+        self.assertIn(f"--since=@{(self.now - timedelta(minutes=20)).timestamp():.0f}", command)
+        self.assertIn(f"--until=@{self.now.timestamp():.0f}", command)
+
     def test_a_crash_looping_llama_server_is_a_blocking_problem_with_a_message(self):
         result = self.run_check({"LoadState": "loaded", "ActiveState": "failed",
-                                 "NRestarts": "137", "StateChangeTimestamp": "Mon 2026-12-08 14:59:00 UTC"})
+                                 "NRestarts": "137", "StateChangeTimestamp": "Mon 2026-12-08 14:59:00 UTC"},
+                                recent=5)
         self.assertEqual([p.name for p in result.problems], ["llama_server_crashloop"])
         self.assertEqual([p.name for p in result.blocking], ["llama_server_crashloop"])
         self.assertEqual(len(result.messages), 1)
-        self.assertIn("137", result.messages[0])
+        self.assertIn("5 automatic restarts", result.messages[0])
         self.assertIn("crash-looping", result.messages[0])
         self.assertIn("no new work until fixed", result.messages[0])
         # the owner hears about it at most once a day
         again = self.run_check({"LoadState": "loaded", "ActiveState": "failed",
                                 "NRestarts": "140", "StateChangeTimestamp": "Mon 2026-12-08 14:59:30 UTC"},
-                               now=self.now + timedelta(hours=1))
+                               recent=5, now=self.now + timedelta(hours=1))
         self.assertEqual(again.messages, [])
 
     def test_a_llama_server_inactive_for_more_than_ten_minutes_is_a_blocking_problem(self):

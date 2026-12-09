@@ -12,9 +12,12 @@ from __future__ import annotations
 import os
 import signal
 import subprocess
+import sys
 import threading
 import time
 from collections import deque
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -40,6 +43,32 @@ BASE_ENV_PASSTHROUGH: frozenset[str] = frozenset(
         "LC_CTYPE",
     }
 )
+
+
+_experiment_worker = ContextVar("experiment_worker", default=False)
+
+
+@contextmanager
+def restrict_experiment_worker():
+    """Scope subprocess restrictions to this worker call and its test feedback."""
+    token = _experiment_worker.set(True)
+    try:
+        yield
+    finally:
+        _experiment_worker.reset(token)
+
+
+def unprivileged_command(command: list[str]) -> list[str]:
+    # Linux descendants inherit no_new_privs, including Bash and test probes.
+    if sys.platform == "linux":
+        return ["/usr/bin/setpriv", "--no-new-privs", "--", *command]
+    return command
+
+
+def worker_command(command: list[str]) -> list[str]:
+    if _experiment_worker.get():
+        return unprivileged_command(command)
+    return command
 
 
 class WorkerConfigError(ValueError):

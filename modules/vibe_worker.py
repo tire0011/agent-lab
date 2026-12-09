@@ -53,6 +53,7 @@ from modules.coding_worker import (
     truncate_output,
     validate_worker_config,
     watchdog_error,
+    worker_command,
 )
 
 #: Provider label used in the ``runs`` audit table (#810): Vibe runs are billed
@@ -231,6 +232,7 @@ class VibeWorker:
                 prompt_file.write_text(prompt, encoding="utf-8")
                 output_dir = str(Path(scratch, "out"))
                 cmd = self._build_command(str(prompt_file), output_dir, working_dir, sandbox, timeout_seconds)
+                cmd = worker_command(cmd)
                 cmd += list(extra_args or [])
                 if experiment_logger is not None:
                     experiment_logger.debug(
