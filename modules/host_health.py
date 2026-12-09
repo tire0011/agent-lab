@@ -40,6 +40,11 @@ LLAMA_INACTIVE_LIMIT = timedelta(minutes=10)
 LLAMA_CRASH_RESTARTS = 5
 LLAMA_RESTART_WINDOW = timedelta(minutes=20)  # Covers the 15-minute tick cadence.
 SYSTEMD_RESTART_SCHEDULED = "5eb03494b6584870a536b337290809b3"
+# #991: where the system journal lives. The directories themselves are
+# world-readable on most systems (0755 root:systemd-journal); what actually
+# lets journalctl return entries for a non-privileged user is read access to
+# a *.journal file inside (usually limited to the systemd-journal/adm groups).
+JOURNAL_DIRS = ("/var/log/journal", "/run/log/journal")
 # Own leftovers in the temp dir older than this are removed when disk is low.
 OWN_TMP_MAX_AGE_SECONDS = 2 * 86400
 MEMINFO = "/proc/meminfo"
@@ -122,8 +127,41 @@ def _parse_systemd_timestamp(text: str) -> datetime | None:
     return None
 
 
+def _journal_readable() -> bool:
+    """True when this user can read at least one system journal file.
+
+    A user outside systemd-journal/adm gets exit 0 with no lines from
+    journalctl (#991), so journal readability decides whether an empty
+    result means "no restarts" or "unknown".
+    """
+    for base in JOURNAL_DIRS:
+        try:
+            machines = os.listdir(base)
+        except OSError:
+            continue
+        for machine in machines:
+            directory = os.path.join(base, machine)
+            try:
+                names = os.listdir(directory)
+            except OSError:
+                continue
+            for name in names:
+                if name.endswith((".journal", ".journal~")) and os.access(os.path.join(directory, name), os.R_OK):
+                    return True
+    return False
+
+
 def _recent_llama_restarts(service: str, now: datetime) -> int | None:
-    """Count automatic restart jobs in this boot, even between health ticks."""
+    """Count automatic restart jobs in this boot, even between health ticks.
+
+    None means unknown: no readable system journal, a failed journalctl, or
+    an empty result. journalctl exits 0 with no lines when the journal is
+    unreadable (#991); that must not count as 0 restarts, or an active crash
+    loop would go unnoticed and the NRestarts fallback in _llama_server
+    would never run.
+    """
+    if not _journal_readable():
+        return None
     try:
         done = subprocess.run(
             ["journalctl", "--boot", "--no-pager", "--quiet", "--output=cat",
@@ -134,7 +172,12 @@ def _recent_llama_restarts(service: str, now: datetime) -> int | None:
         )
     except (OSError, subprocess.SubprocessError):
         return None
-    return len(done.stdout.splitlines())
+    lines = done.stdout.splitlines()
+    if not lines:
+        # With --quiet an unreadable journal is indistinguishable from zero
+        # entries; treat it as unknown so the NRestarts fallback can run.
+        return None
+    return len(lines)
 
 
 def _llama_server(now: datetime, service: str = LLAMA_SERVICE) -> Problem | None:
