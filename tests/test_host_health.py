@@ -76,10 +76,16 @@ class HostHealthTests(unittest.TestCase):
 
     def test_the_owner_hears_about_a_problem_once_a_day(self):
         now = datetime(2026, 11, 22, 12, tzinfo=timezone.utc)
+
+        def disk_messages(result):
+            # #994: a >20 min gap between these checks adds its own once-a-day
+            # health_tick_gap message; this test is about the disk alarm.
+            return [m for m in result.messages if "disk" in m]
+
         with self.disk(4):
-            self.assertEqual(len(self.run_check(cleanups=[], now=now).messages), 1)
-            self.assertEqual(self.run_check(cleanups=[], now=now + timedelta(hours=1)).messages, [])
-            self.assertEqual(len(self.run_check(cleanups=[], now=now + timedelta(hours=25)).messages), 1)
+            self.assertEqual(len(disk_messages(self.run_check(cleanups=[], now=now))), 1)
+            self.assertEqual(disk_messages(self.run_check(cleanups=[], now=now + timedelta(hours=1))), [])
+            self.assertEqual(len(disk_messages(self.run_check(cleanups=[], now=now + timedelta(hours=25)))), 1)
 
     def test_many_tmp_entries_and_low_memory_are_warnings(self):
         for i in range(host_health.TMP_WARN_ENTRIES + 1):
@@ -287,11 +293,12 @@ class LlamaServerHealthTests(unittest.TestCase):
         self.assertIn("5 automatic restarts", result.messages[0])
         self.assertIn("crash-looping", result.messages[0])
         self.assertIn("no new work until fixed", result.messages[0])
-        # the owner hears about it at most once a day
+        # the owner hears about it at most once a day (#994: the 1 h gap also
+        # raises its own once-a-day health_tick_gap message, not asserted here)
         again = self.run_check({"LoadState": "loaded", "ActiveState": "failed",
                                 "NRestarts": "140", "StateChangeTimestamp": "Mon 2026-12-08 14:59:30 UTC"},
                                recent=5, now=self.now + timedelta(hours=1))
-        self.assertEqual(again.messages, [])
+        self.assertEqual([m for m in again.messages if "crash-looping" in m], [])
 
     def test_a_llama_server_inactive_for_more_than_ten_minutes_is_a_blocking_problem(self):
         result = self.run_check({"LoadState": "loaded", "ActiveState": "inactive",
