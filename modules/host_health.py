@@ -10,6 +10,13 @@ work, and the owner hears about each problem at most once a day.
 and nobody noticed (#987). A crash-looping or long-inactive llama-server is
 now a blocking health problem the same way: Nexus runs on that local model,
 so no new work while it is down.
+
+2026-12-09 (#994, review follow-up for #991): the NRestarts fallback
+(_recent_counter_growth) can only see growth between two health ticks inside
+LLAMA_RESTART_WINDOW, so a tick gap wider than the window can hide an active
+crash loop when the journal is unreadable. Every health check is therefore
+recorded, and a gap beyond the window is reported as a non-blocking
+health_tick_gap problem (the owner hears about it at most once a day).
 """
 
 from __future__ import annotations
@@ -42,6 +49,9 @@ LLAMA_SERVICE = "llama-server"
 LLAMA_INACTIVE_LIMIT = timedelta(minutes=10)
 LLAMA_CRASH_RESTARTS = 5
 LLAMA_RESTART_WINDOW = timedelta(minutes=20)  # Covers the 15-minute tick cadence.
+# #994: health-tick cadence is recorded so a gap wider than LLAMA_RESTART_WINDOW
+# - under which the NRestarts fallback can miss a crash loop - is visible.
+HEALTH_TICK_RETENTION = timedelta(days=8)
 SYSTEMD_RESTART_SCHEDULED = "5eb03494b6584870a536b337290809b3"
 BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 # #991: where the system journal lives. The directories themselves are
@@ -241,6 +251,41 @@ def _recent_counter_growth(db_path: str, service: str, now: datetime, count: int
         return 0
 
 
+def _record_health_tick(db_path: str, now: datetime) -> float | None:
+    """Record this health check; seconds since the previous one (None on the
+    first tick or when the store cannot be written). Never raises."""
+    try:
+        stamp = now.timestamp()
+        cutoff = (now - HEALTH_TICK_RETENTION).timestamp()
+        with closing(sqlite3.connect(db_path, timeout=1)) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("CREATE TABLE IF NOT EXISTS host_health_ticks (observed REAL PRIMARY KEY)")
+            latest, = conn.execute("SELECT MAX(observed) FROM host_health_ticks").fetchone()
+            conn.execute("DELETE FROM host_health_ticks WHERE observed < ?", (cutoff,))
+            conn.execute("INSERT OR IGNORE INTO host_health_ticks VALUES (?)", (stamp,))
+            return None if latest is None else stamp - latest
+    except (OSError, sqlite3.Error):
+        return None
+
+
+def tick_cadence(db_path: str, *, limit: int = 1000) -> list[float]:
+    """Gaps in seconds between consecutive recorded health ticks, oldest first.
+
+    Empty when nothing was recorded or the store is unreadable. Read-only, so
+    it is safe to point at the production snapshot (NEXUS_PROD_DB_SNAPSHOT).
+    """
+    try:
+        with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)) as conn:
+            rows = conn.execute(
+                "SELECT observed FROM host_health_ticks ORDER BY observed LIMIT ?",
+                (limit + 1,),
+            ).fetchall()
+    except (OSError, sqlite3.Error):
+        return []
+    stamps = [float(row[0]) for row in rows]
+    return [later - earlier for earlier, later in zip(stamps, stamps[1:])]
+
+
 def _llama_server(now: datetime, service: str = LLAMA_SERVICE,
                   *, db_path: str | None = None) -> Problem | None:
     """Detect recent crash loops and extended inactivity (#987, #991)."""
@@ -294,6 +339,16 @@ def check(disk_path: str = "/", tmp: str | None = None,
             problem = None
         if problem is not None:
             problems.append(problem)
+    if db_path:
+        gap = _record_health_tick(db_path, now)
+        if gap is not None and gap > LLAMA_RESTART_WINDOW.total_seconds():
+            window = int(LLAMA_RESTART_WINDOW.total_seconds() // 60)
+            problems.append(Problem(
+                "health_tick_gap",
+                f"health checks {int(gap // 60)} min apart (> {window} min): the NRestarts "
+                "crash-loop fallback can miss restarts between ticks when the journal is "
+                "unreadable (#994)",
+            ))
     return problems
 
 
