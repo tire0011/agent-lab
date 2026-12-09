@@ -61,6 +61,13 @@ class LlamaModelHarness(unittest.TestCase):
             '             [[ -z "$FAKE_UNHEALTHY" ]];;\n'
             'esac'
         ))
+        # #987: the installed llama-server accepts --mlock, so the MLOCK=1
+        # tunes below pass the capability probe.
+        self._fake("llama-server", (
+            'if [[ "${1:-}" == "--help" ]]; then\n'
+            '    echo "  --mlock                  use memory locking"\n'
+            'fi\n'
+        ))
 
     def _fake(self, name, body):
         path = self.bin / name

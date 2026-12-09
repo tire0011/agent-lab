@@ -13,7 +13,12 @@
 #                                             config is kept in
 #                                             $NEXUS_LLAMA_STATE_DIR/llama-tune.snapshot
 #                                             and restored when llama-server does not
-#                                             become healthy)
+#                                             become healthy. #987: MLOCK=1 is only
+#                                             offered/applied when the installed
+#                                             llama-server accepts --mlock, otherwise
+#                                             the tune is refused with a clear
+#                                             message - an unsupported flag would
+#                                             crash-loop the service)
 #   nexus-llama-model tune NICE=-5..0        (#976: OS tuning knob; writes a systemd
 #                                             drop-in with one Nice= line to
 #                                             /etc/systemd/system/llama-server.service.d/20-nice.conf
@@ -36,10 +41,16 @@ MAX_BYTES="${NEXUS_LLAMA_MAX_BYTES:-6442450944}"   # 6 GiB
 SPARE_BYTES="${NEXUS_LLAMA_SPARE_BYTES:-2147483648}" # keep 2 GiB free
 HEALTH_WAIT="${NEXUS_LLAMA_HEALTH_WAIT:-180}"
 TUNE_HEALTH_WAIT="${NEXUS_LLAMA_TUNE_HEALTH_WAIT:-120}"   # 1-120 s; 0 is rejected
-STATE_DIR="${NEXUS_LLAMA_STATE_DIR:-/agent/state}"
+# #987: the tune state lives OUTSIDE the deployed checkout (under /var/lib/nexus,
+# like the agent database), so the checkout guard can never stash away the
+# rollback snapshot - a failed health check must always be able to restore the
+# previous env and drop-ins from here.
+STATE_DIR="${NEXUS_LLAMA_STATE_DIR:-/var/lib/nexus/llama}"
 SNAPSHOT="$STATE_DIR/llama-tune.snapshot"
 PENDING="$STATE_DIR/llama-tune.pending"
 FINALIZING="$STATE_DIR/llama-tune.finalizing"
+# #987: cached result of the one-time `llama-server --help` capability probe.
+CAPS="$STATE_DIR/llama-server.capabilities"
 # #976: the tune snapshot covers the llama-server systemd drop-in as well:
 # $SNAPSHOT.nice holds a copy of the drop-in, $SNAPSHOT.nice.absent marks that
 # no drop-in existed (same pair again with the $PENDING prefix while a tune
@@ -86,6 +97,36 @@ check_spec_number() { # key value max
 }
 
 conf_get() { grep -E "^$1=" "$CONF" 2>/dev/null | tail -1 | cut -d= -f2- || true; }
+
+# #987: the installed llama-server must accept --mlock before the MLOCK knob
+# may set MLOCK=1 - an unsupported flag makes llama-server exit with "invalid
+# argument" on every start, i.e. crash-loop. The check runs `llama-server
+# --help` ONCE and caches the result in $CAPS (outside the deployed checkout);
+# NEXUS_LLAMA_MLOCK_SUPPORTED=1|0 overrides the probe.
+mlock_supported() {
+    case "${NEXUS_LLAMA_MLOCK_SUPPORTED:-}" in
+        1|yes|true) return 0 ;;
+        0|no|false) return 1 ;;
+    esac
+    if [[ -f "$CAPS" ]]; then
+        grep -qx 'mlock=1' -- "$CAPS" 2>/dev/null
+        return
+    fi
+    local bin="${LLAMA_SERVER_BIN:-}" supported=0
+    [[ -n "$bin" ]] || bin="$(command -v llama-server 2>/dev/null || true)"
+    if [[ -n "$bin" ]] && "$bin" --help 2>&1 | grep -qE '(^|[[:space:]])--mlock([[:space:]=]|$)'; then
+        supported=1
+    fi
+    if mkdir -p -- "$STATE_DIR" 2>/dev/null; then
+        printf 'mlock=%s\n' "$supported" > "$CAPS.tmp.$$" 2>/dev/null &&
+            mv -fT -- "$CAPS.tmp.$$" "$CAPS" 2>/dev/null || rm -f -- "$CAPS.tmp.$$" 2>/dev/null
+    fi
+    [[ "$supported" == 1 ]]
+}
+
+require_mlock_support() { # for MLOCK=1
+    mlock_supported || die "MLOCK=1 refused: the installed llama-server does not accept --mlock (probed 'llama-server --help' once, cached in $CAPS); keep MLOCK=0"
+}
 
 # Stage each replacement beside its destination so the rename is atomic.
 stage_copy() {
@@ -407,6 +448,11 @@ switch)
         esac
         new[$key]="$value"
     done
+    # #987: never write MLOCK=1 into llama.env unless the installed
+    # llama-server accepts --mlock.
+    if [[ "${new[MLOCK]:-}" == "1" ]]; then
+        require_mlock_support
+    fi
     backup="$CONF.previous"
     [[ -f "$CONF" ]] && cp -p "$CONF" "$backup"
     tmpconf="$(mktemp)"
@@ -435,10 +481,20 @@ switch)
 tune)
     shift
     [[ $# -eq 1 ]] || die "usage: tune MLOCK=0|1 | tune NICE=-5..0 | tune restore"
+    # 0 is rejected, not test-only: it would make every tune fail and roll back.
+    # Checked before anything is probed or written, so a refused tune leaves no
+    # state behind.
+    [[ "$TUNE_HEALTH_WAIT" =~ ^[1-9][0-9]{0,2}$ && "$TUNE_HEALTH_WAIT" -le 120 ]] ||
+        die "tune health wait must be 1-120 seconds"
     case "$1" in
         restore) tune_kind=restore ;;
         MLOCK=*)
             [[ "$1" =~ ^MLOCK=[01]$ ]] || die "MLOCK must be 0 or 1"
+            # #987: MLOCK=1 would pass --mlock to llama-server; refuse it when
+            # the installed binary does not accept the flag (crash-loop guard).
+            if [[ "${1#*=}" == "1" ]]; then
+                require_mlock_support
+            fi
             tune_kind=mlock ;;
         NICE=*)
             case "$1" in
@@ -447,9 +503,6 @@ tune)
             esac ;;
         *) die "unknown tune argument '$1' (only MLOCK=0|1, NICE=-5..0 or restore)" ;;
     esac
-    # 0 is rejected, not test-only: it would make every tune fail and roll back.
-    [[ "$TUNE_HEALTH_WAIT" =~ ^[1-9][0-9]{0,2}$ && "$TUNE_HEALTH_WAIT" -le 120 ]] ||
-        die "tune health wait must be 1-120 seconds"
     lock_configuration
     [[ -f "$CONF" ]] || die "no configuration at $CONF"
     if [[ "$tune_kind" == restore ]]; then

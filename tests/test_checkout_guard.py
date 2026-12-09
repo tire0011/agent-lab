@@ -67,6 +67,9 @@ class GuardTests(unittest.TestCase):
         result = self.run_guarded(worker)
         self.assertTrue(result.success)
         self.assertIn(f"The deployed checkout {self.repo} is off-limits", worker.task)
+        # #987: experiments/probes must never tune the live llama-server
+        self.assertIn("llama-server", worker.task)
+        self.assertIn("llama_model_*", worker.task)
         self.elog.error.assert_not_called()
 
     def test_writing_into_the_deployed_checkout_fails_the_run_and_is_stashed(self):

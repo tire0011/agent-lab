@@ -31,6 +31,8 @@ CTX="8192"
 THREADS="2"
 PARALLEL="1"
 PORT="8080"
+MLOCK="0"                 # #987: 1 = --mlock (pin the model in RAM), but only
+                          # when the installed llama-server accepts the flag
 
 if [[ -r "$CONF" ]]; then
     while IFS='=' read -r key value; do
@@ -53,12 +55,26 @@ if [[ -r "$CONF" ]]; then
             THREADS) THREADS="$value" ;;
             PARALLEL) PARALLEL="$value" ;;
             PORT) PORT="$value" ;;
+            MLOCK) MLOCK="$value" ;;
         esac
     done < <(grep -E '^[A-Z_]+=' "$CONF")
 fi
 
 args=(--model "$MODEL_DIR/$MODEL" --host 127.0.0.1 --port "$PORT"
       --threads "$THREADS" --ctx-size "$CTX" --parallel "$PARALLEL")
+if [[ "$MLOCK" == "1" ]]; then
+    # #987: never crash-loop the service - pass --mlock only when the
+    # installed llama-server actually accepts it (checked against its
+    # --help output on every start). An unsupported flag would make
+    # llama-server exit with "invalid argument: --mlock" on every restart.
+    # This also needs LimitMEMLOCK=infinity in the unit drop-in.
+    server_bin="${LLAMA_SERVER_BIN:-$(command -v llama-server)}"
+    if [[ -n "$server_bin" ]] && "$server_bin" --help 2>&1 | grep -qE '(^|[[:space:]])--mlock([[:space:]=]|$)'; then
+        args+=(--mlock)
+    else
+        echo "nexus-llama-start: MLOCK=1 but the installed llama-server has no --mlock flag; starting WITHOUT --mlock (#987)" >&2
+    fi
+fi
 if [[ -n "$SPEC_TYPE" ]]; then
     # Draftless speculative decoding (#865): n-gram modes need no draft model
     # and no extra RAM. Unset SPEC_NGRAM_* keys are left to llama-server's own

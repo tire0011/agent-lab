@@ -61,7 +61,13 @@ def hint(working_dir: str, repo_root: str) -> str:
         f"checkout {repo_root} is off-limits: never read from or write to it, even "
         "where documentation names paths below it. For a measurement on real Nexus "
         "data, read the copy of the production database named by the environment "
-        "variable NEXUS_PROD_DB_SNAPSHOT (when set); never open the live database."
+        "variable NEXUS_PROD_DB_SNAPSHOT (when set); never open the live database. "
+        "Never tune, reconfigure or restart the live llama-server from an "
+        "experiment or probe (#987): no writes to /etc/agent-lab/llama.env or its "
+        "systemd drop-ins, no nexus-llama-model switch/tune, no systemctl restart "
+        "llama-server - an unsupported flag there crash-loops the service. OS and "
+        "model tuning goes only through Nexus' own llama_model_* operations, which "
+        "carry the health-check rollback."
     )
 
 
