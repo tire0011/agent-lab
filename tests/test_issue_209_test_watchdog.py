@@ -15,14 +15,17 @@ from __future__ import annotations
 
 import json
 import os
+import signal
+import subprocess
 import sys
 import tempfile
 import textwrap
 import time
 import unittest
-from unittest.mock import patch
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from modules.central_logging import ExperimentLogger, read_log_entries
 from modules.nexus_diagnostics import (
@@ -361,33 +364,97 @@ class MonitoredRunTests(unittest.TestCase):
         self.assertIn("partial", crashed.stdout)
         self.assertEqual(run("true", restricted=True).exit_code, 0)
 
+    def _run_scripted(self, ticks, *, config, exit_code, report=""):
+        """Deliver subprocess output synchronously at each watchdog tick."""
+        now = 0
+        readers = []
+        chunks = iter(ticks)
+        chunk = ""
+        process = Mock(pid=None, stdout=None, returncode=None)
+        process.poll.side_effect = lambda: process.returncode
+
+        def reader_thread(*, target, **kwargs):
+            return SimpleNamespace(start=lambda: readers.append(target), join=Mock())
+
+        def read_chunks(stream):
+            return iter((chunk,)) if stream is process.stderr and chunk else iter(())
+
+        def wait(*, timeout):
+            nonlocal now, chunk
+            tick = next(chunks, None)
+            chunk = report if tick is None else tick
+            for read in readers:
+                read()
+            if tick is None:
+                process.returncode = exit_code
+                return exit_code
+
+            now += timeout
+            raise subprocess.TimeoutExpired(DISCOVER, timeout)
+
+        process.wait.side_effect = wait
+        with (
+            patch("modules.test_progress.time", SimpleNamespace(monotonic=lambda: now)),
+            patch("modules.verification_runner.subprocess.Popen", return_value=process),
+            patch("modules.verification_runner.threading.Thread", side_effect=reader_thread),
+            patch("modules.verification_runner._iter_chunks", side_effect=read_chunks),
+            patch("modules.verification_runner._terminate") as terminate,
+        ):
+            result, beats = self._run(self.log_dir, config=config)
+        terminate.assert_not_called()
+        return result, beats
+
     def test_progressing_suite_runs_far_past_the_stall_timeout(self):
-        """Six tests, each shorter than the stall timeout, total longer than
-        it: progress - not total runtime - must decide."""
-        root = _write_suite(
-            """
-            import time, unittest
-
-            class Slow(unittest.TestCase):
-                pass
-
-            for index in range(6):
-                def _make(i):
-                    def test(self):
-                        time.sleep(0.4)
-                    test.__name__ = f"test_{i}"
-                    return test
-                setattr(Slow, f"test_{index}", _make(index))
-            """
+        config = WatchdogConfig(
+            stall_timeout_seconds=3, check_interval_seconds=2, safety_cap_seconds=60,
         )
-        result, beats = self._run(root)
-        self.assertEqual(result.exit_code, 0)
-        self.assertFalse(result.timed_out)
-        self.assertFalse(result.stalled)
-        self.assertEqual(result.tests_total, 6)
-        self.assertEqual(result.progress["tests_completed"], 6)
-        self.assertGreaterEqual(result.duration_ms, 2400)
-        self.assertTrue(beats, "the watchdog must publish a heartbeat while running")
+        ticks = [f"test_{index} (test_subject.Suite.test_{index}) ... ok\n" for index in range(6)]
+        report = f"\nRan {len(ticks)} tests in {len(ticks) * config.check_interval_seconds}s\n\nOK\n"
+
+        for attempt in range(2):
+            with self.subTest(attempt=attempt):
+                result, beats = self._run_scripted(ticks, config=config, exit_code=0, report=report)
+                self.assertEqual(result.exit_code, 0)
+                self.assertFalse(result.timed_out)
+                self.assertFalse(result.stalled)
+                self.assertEqual(result.tests_total, 6)
+                self.assertEqual(result.progress["tests_completed"], 6)
+                self.assertEqual([beat["tests_completed"] for beat in beats], list(range(1, 7)))
+                self.assertEqual(
+                    [beat["last_progress_age_seconds"] for beat in beats],
+                    [config.check_interval_seconds] * len(ticks),
+                )
+                self.assertEqual(
+                    beats[-1]["elapsed_seconds"], len(ticks) * config.check_interval_seconds,
+                )
+                self.assertGreater(beats[-1]["elapsed_seconds"], config.stall_timeout_seconds)
+
+    def test_scripted_progress_preserves_partial_results_on_early_exit(self):
+        config = WatchdogConfig(
+            stall_timeout_seconds=3, check_interval_seconds=2, safety_cap_seconds=60,
+        )
+        first = "test_first (test_subject.Suite.test_first) ... ok\n"
+        second = "test_second (test_subject.Suite.test_second) ... "
+        for exit_code, ending, completed in (
+            (-signal.SIGINT, "", 1),
+            (-signal.SIGKILL, "", 1),
+            (1, "FAIL\n", 2),
+        ):
+            with self.subTest(exit_code=exit_code):
+                result, _ = self._run_scripted(
+                    [first, second + ending], config=config, exit_code=exit_code,
+                )
+                self.assertEqual(result.progress["tests_started"], 2)
+                self.assertEqual(result.progress["tests_completed"], completed)
+                self.assertFalse(result.timed_out)
+                if exit_code < 0:
+                    self.assertTrue(result.process_died)
+                    self.assertIsNone(result.exit_code)
+                    self.assertIn(f"killed by signal {-exit_code}", result.stall_diagnostics)
+                else:
+                    self.assertFalse(result.process_died)
+                    self.assertEqual(result.exit_code, 1)
+                    self.assertEqual(result.failed_test_ids, ["test_subject.Suite.test_second"])
 
     def test_a_stuck_test_is_detected_and_diagnosed(self):
         root = _write_suite(
