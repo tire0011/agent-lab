@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import subprocess
 import tempfile
 import time
 import unittest
@@ -129,6 +130,11 @@ class LlamaServerHealthTests(unittest.TestCase):
         llama.start()
         self.addCleanup(llama.stop)
         self.now = datetime(2026, 12, 8, 15, 0, tzinfo=timezone.utc)
+        self.boot_id = self.root / "boot-id"
+        self.boot_id.write_text("test-boot")
+        boot = mock.patch.object(host_health, "BOOT_ID", self.boot_id)
+        boot.start()
+        self.addCleanup(boot.stop)
 
     def run_check(self, props, *, recent=0, **kwargs):
         kwargs.setdefault("now", self.now)
@@ -160,8 +166,11 @@ class LlamaServerHealthTests(unittest.TestCase):
         self.assertIn("active with at least 5 automatic restarts", result.messages[0])
 
     def test_recent_restart_query_uses_boot_unit_message_id_and_bounded_window(self):
-        with mock.patch.object(host_health.subprocess, "run") as process:
-            process.return_value.stdout = "Scheduled restart job\n" * 5
+        with mock.patch.object(host_health, "_journal_readable", return_value=True), \
+                mock.patch.object(host_health.subprocess, "run") as process:
+            process.return_value.stdout = "1765206000.123456 host systemd[1]: Scheduled restart job\n" * 5
+            process.return_value.stdout += "                     message continuation\n"
+            process.return_value.stderr = ""
             self.assertEqual(host_health._recent_llama_restarts("llama-server", self.now), 5)
         command = process.call_args.args[0]
         self.assertIn("--boot", command)
@@ -169,6 +178,104 @@ class LlamaServerHealthTests(unittest.TestCase):
         self.assertIn(f"MESSAGE_ID={host_health.SYSTEMD_RESTART_SCHEDULED}", command)
         self.assertIn(f"--since=@{(self.now - timedelta(minutes=20)).timestamp():.0f}", command)
         self.assertIn(f"--until=@{self.now.timestamp():.0f}", command)
+
+    def test_an_unreadable_journal_is_unknown_and_skips_the_query(self):
+        # #991: a user outside systemd-journal/adm gets exit 0 with no lines
+        # from journalctl; that must not read as "0 restarts".
+        with mock.patch.object(host_health, "_journal_readable", return_value=False), \
+                mock.patch.object(host_health.subprocess, "run") as process:
+            self.assertIsNone(host_health._recent_llama_restarts("llama-server", self.now))
+        process.assert_not_called()
+
+    def test_an_empty_journal_result_is_unknown_not_zero(self):
+        # With --quiet, an unreadable journal is indistinguishable from zero
+        # entries; empty must be None so the NRestarts fallback can run.
+        with mock.patch.object(host_health, "_journal_readable", return_value=True), \
+                mock.patch.object(host_health.subprocess, "run") as process:
+            for stdout, stderr in (
+                ("", ""),
+                ("-- No entries --\n", "No journal files were opened due to insufficient permissions."),
+            ):
+                with self.subTest(stdout=stdout, stderr=stderr):
+                    process.return_value.stdout = stdout
+                    process.return_value.stderr = stderr
+                    self.assertIsNone(host_health._recent_llama_restarts("llama-server", self.now))
+
+    def test_no_entries_is_confirmed_by_current_boot_system_journal_access(self):
+        no_entries = subprocess.CompletedProcess([], 0, "-- No entries --\n", "")
+        manager_entry = subprocess.CompletedProcess([], 0, '{"_PID":"1"}\n', "")
+        with mock.patch.object(host_health, "_journal_readable", return_value=True), \
+                mock.patch.object(host_health.subprocess, "run") as process:
+            process.side_effect = [no_entries, manager_entry]
+            self.assertEqual(host_health._recent_llama_restarts("llama-server", self.now), 0)
+            self.assertIn("_PID=1", process.call_args.args[0])
+            self.assertIn("--boot", process.call_args.args[0])
+            process.side_effect = [no_entries, no_entries]
+            self.assertIsNone(host_health._recent_llama_restarts("llama-server", self.now))
+            process.side_effect = [no_entries, subprocess.TimeoutExpired("journalctl", 15)]
+            self.assertIsNone(host_health._recent_llama_restarts("llama-server", self.now))
+
+    def test_a_failed_journal_query_is_unknown(self):
+        with mock.patch.object(host_health, "_journal_readable", return_value=True), \
+                mock.patch.object(host_health.subprocess, "run",
+                                  side_effect=subprocess.CalledProcessError(1, "journalctl")):
+            self.assertIsNone(host_health._recent_llama_restarts("llama-server", self.now))
+        with mock.patch.object(host_health, "_journal_readable", return_value=True), \
+                mock.patch.object(host_health.subprocess, "run", side_effect=OSError("no journalctl")):
+            self.assertIsNone(host_health._recent_llama_restarts("llama-server", self.now))
+
+    def counter_check(self, count, minutes=0, *, state="active", recent=None):
+        return self.run_check({
+            "LoadState": "loaded", "ActiveState": state, "NRestarts": str(count),
+            "StateChangeTimestamp": "Tue 2026-12-08 14:59:00 UTC",
+        }, recent=recent, now=self.now + timedelta(minutes=minutes))
+
+    def test_active_crash_loop_uses_recent_counter_growth_and_repeats_safely(self):
+        self.assertEqual(self.counter_check(137, recent=0).problems, [])
+        self.assertEqual(self.counter_check(139, 5).problems, [])
+        self.assertEqual(self.counter_check(142, 15, recent=0).problems, [])
+        self.assertEqual(self.counter_check(142, 16).blocking[0].name, "llama_server_crashloop")
+        repeated = self.counter_check(142, 16)
+        self.assertEqual(repeated.blocking[0].name, "llama_server_crashloop")
+        self.assertEqual(repeated.messages, [])
+        self.assertEqual(self.counter_check(143, 16).blocking[0].name, "llama_server_crashloop")
+        self.assertEqual(self.counter_check(143, 36).problems, [])
+
+    def test_old_restarts_preserve_inactivity_grace_with_or_without_journal(self):
+        self.assertEqual(self.counter_check(137, state="inactive", recent=0).problems, [])
+        self.assertEqual(self.counter_check(137, 1, state="inactive").problems, [])
+        self.assertEqual(self.counter_check(137, 12, state="inactive").blocking[0].name,
+                         "llama_server_down")
+
+    def test_counter_reset_and_reboot_discard_observations(self):
+        self.counter_check(2)
+        self.counter_check(0, 5)
+        self.assertEqual(self.counter_check(4, 10).problems, [])
+        self.boot_id.write_text("another-boot")
+        self.assertEqual(self.counter_check(137, 15).problems, [])
+
+    def test_failed_sample_insert_rolls_back_pruning_and_retry_recovers(self):
+        self.counter_check(2)
+        self.counter_check(4, 5)
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("""
+                CREATE TRIGGER reject_sample BEFORE INSERT ON host_restart_samples
+                BEGIN SELECT RAISE(ABORT, 'interrupted sample'); END
+            """)
+        self.assertEqual(self.counter_check(9, 21).problems, [])
+        with sqlite3.connect(self.db) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM host_restart_samples").fetchone(), (2,))
+            conn.execute("DROP TRIGGER reject_sample")
+        self.assertEqual(self.counter_check(9, 21).blocking[0].name, "llama_server_crashloop")
+
+    def test_an_active_server_with_unknown_recent_count_and_old_restarts_is_no_problem(self):
+        # NRestarts is cumulative and does not reset on recovery; with the
+        # journal unknown an ACTIVE server must not be flagged from it.
+        result = self.run_check({"LoadState": "loaded", "ActiveState": "active",
+                                 "NRestarts": "1239",
+                                 "StateChangeTimestamp": "Mon 2026-12-08 14:00:00 UTC"},
+                                recent=None)
+        self.assertEqual(result.problems, [])
 
     def test_a_crash_looping_llama_server_is_a_blocking_problem_with_a_message(self):
         result = self.run_check({"LoadState": "loaded", "ActiveState": "failed",
@@ -210,6 +317,49 @@ class LlamaServerHealthTests(unittest.TestCase):
                 mock.patch.object(host_health, "_systemctl_show", side_effect=OSError("no systemd")):
             result = host_health.run(self.db, tmp=str(self.tmp), cleanups=[], now=self.now)
         self.assertEqual(result.problems, [])
+
+
+class JournalReadableTests(unittest.TestCase):
+    """_journal_readable decides whether an empty journalctl result is trusted (#991)."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def _journal_file(self, base, name="system.journal"):
+        directory = self.root / base / "machine-id"
+        directory.mkdir(parents=True, exist_ok=True)
+        file = directory / name
+        file.write_text("journal")
+        return file
+
+    def test_a_readable_journal_file_is_detected(self):
+        self._journal_file("var-log-journal")
+        self._journal_file("var-log-journal", name="system@abc.journal~")
+        with mock.patch.object(host_health, "JOURNAL_DIRS", (str(self.root / "var-log-journal"),)):
+            self.assertTrue(host_health._journal_readable())
+
+    def test_the_volatile_journal_dir_alone_counts(self):
+        self._journal_file("run-log-journal")
+        with mock.patch.object(host_health, "JOURNAL_DIRS",
+                               (str(self.root / "missing"), str(self.root / "run-log-journal"))):
+            self.assertTrue(host_health._journal_readable())
+
+    def test_missing_journal_directories_are_not_readable(self):
+        with mock.patch.object(host_health, "JOURNAL_DIRS", (str(self.root / "a"), str(self.root / "b"))):
+            self.assertFalse(host_health._journal_readable())
+
+    def test_an_unreadable_journal_file_is_not_readable(self):
+        self._journal_file("var-log-journal")
+        with mock.patch.object(host_health, "JOURNAL_DIRS", (str(self.root / "var-log-journal"),)), \
+                mock.patch("modules.host_health.os.access", return_value=False):
+            self.assertFalse(host_health._journal_readable())
+
+    def test_non_journal_files_are_ignored(self):
+        self._journal_file("var-log-journal", name="README.txt")
+        with mock.patch.object(host_health, "JOURNAL_DIRS", (str(self.root / "var-log-journal"),)):
+            self.assertFalse(host_health._journal_readable())
 
 
 class TickTests(unittest.TestCase):

@@ -14,12 +14,15 @@ so no new work while it is down.
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
 import tempfile
 import time
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -40,6 +43,12 @@ LLAMA_INACTIVE_LIMIT = timedelta(minutes=10)
 LLAMA_CRASH_RESTARTS = 5
 LLAMA_RESTART_WINDOW = timedelta(minutes=20)  # Covers the 15-minute tick cadence.
 SYSTEMD_RESTART_SCHEDULED = "5eb03494b6584870a536b337290809b3"
+BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
+# #991: where the system journal lives. The directories themselves are
+# world-readable on most systems (0755 root:systemd-journal); what actually
+# lets journalctl return entries for a non-privileged user is read access to
+# a *.journal file inside (usually limited to the systemd-journal/adm groups).
+JOURNAL_DIRS = ("/var/log/journal", "/run/log/journal")
 # Own leftovers in the temp dir older than this are removed when disk is low.
 OWN_TMP_MAX_AGE_SECONDS = 2 * 86400
 MEMINFO = "/proc/meminfo"
@@ -98,6 +107,8 @@ def _systemctl_show(service: str, properties: tuple[str, ...]) -> dict[str, str]
         )
     except (OSError, subprocess.SubprocessError):
         return {}
+    if done.returncode:
+        return {}
     values: dict[str, str] = {}
     for line in done.stdout.splitlines():
         key, sep, value = line.partition("=")
@@ -122,37 +133,132 @@ def _parse_systemd_timestamp(text: str) -> datetime | None:
     return None
 
 
+def _journal_readable() -> bool:
+    """True when this user can read at least one system journal file.
+
+    A user outside systemd-journal/adm gets exit 0 with no lines from
+    journalctl (#991), so journal readability decides whether an empty
+    result means "no restarts" or "unknown".
+    """
+    for base in JOURNAL_DIRS:
+        try:
+            machines = os.listdir(base)
+        except OSError:
+            continue
+        for machine in machines:
+            directory = os.path.join(base, machine)
+            try:
+                names = os.listdir(directory)
+            except OSError:
+                continue
+            for name in names:
+                if (name.startswith(("system.", "system@"))
+                        and name.endswith((".journal", ".journal~"))
+                        and os.access(os.path.join(directory, name), os.R_OK)):
+                    return True
+    return False
+
+
 def _recent_llama_restarts(service: str, now: datetime) -> int | None:
-    """Count automatic restart jobs in this boot, even between health ticks."""
+    """Count automatic restart jobs in this boot, even between health ticks.
+
+    None means the query could not establish whether there were entries.
+    """
+    if not _journal_readable():
+        return None
+    command = ["journalctl", "--system", "--boot", "--no-pager",
+               f"--until=@{now.timestamp():.0f}"]
+    options = dict(env={**os.environ, "LC_ALL": "C"}, capture_output=True,
+                   text=True, timeout=15, check=True)
     try:
         done = subprocess.run(
-            ["journalctl", "--boot", "--no-pager", "--quiet", "--output=cat",
-             f"--unit={service}.service", f"--lines={LLAMA_CRASH_RESTARTS}",
+            [*command, "--output=short-unix", f"--unit={service}.service",
+             f"--lines={LLAMA_CRASH_RESTARTS}",
              f"--since=@{(now - LLAMA_RESTART_WINDOW).timestamp():.0f}",
-             f"--until=@{now.timestamp():.0f}", f"MESSAGE_ID={SYSTEMD_RESTART_SCHEDULED}"],
-            capture_output=True, text=True, timeout=15, check=True,
+             f"MESSAGE_ID={SYSTEMD_RESTART_SCHEDULED}"], **options,
         )
-    except (OSError, subprocess.SubprocessError):
+        lines = done.stdout.strip().splitlines()
+        if done.stderr.strip() or not lines:
+            return None
+        if lines == ["-- No entries --"]:
+            # A readable file could be from an earlier boot. Verify that
+            # journalctl can actually see the current boot's manager entries.
+            probe = subprocess.run(
+                [*command, "--output=json", "--output-fields=_PID", "--lines=1", "_PID=1"],
+                **options,
+            )
+            if probe.stderr.strip() or not probe.stdout.strip():
+                return None
+            entry = json.loads(probe.stdout)
+            return 0 if isinstance(entry, dict) and entry.get("_PID") == "1" else None
+    except (OSError, subprocess.SubprocessError, ValueError):
         return None
-    return len(done.stdout.splitlines())
+    # short-unix prefixes each entry with its Unix timestamp. Continuation
+    # lines in multiline messages are indented and must not count as entries.
+    entries = sum(bool(re.match(r"^\d+\.\d+ +", line)) for line in lines)
+    return entries or None
 
 
-def _llama_server(now: datetime, service: str = LLAMA_SERVICE) -> Problem | None:
-    """A crash-looping or long-inactive llama-server is a host problem (#987).
+def _recent_counter_growth(db_path: str, service: str, now: datetime, count: int) -> int:
+    """Record a sample and compute a lower bound on restarts in the window."""
+    try:
+        boot_id = BOOT_ID.read_text().strip()
+        if not boot_id:
+            return 0
+        stamp = now.timestamp()
+        cutoff = (now - LLAMA_RESTART_WINDOW).timestamp()
+        with closing(sqlite3.connect(db_path, timeout=1)) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS host_restart_samples (
+                    service TEXT, boot_id TEXT, observed REAL, count INTEGER,
+                    PRIMARY KEY (service, observed)
+                )
+            """)
+            latest = conn.execute(
+                "SELECT observed, count FROM host_restart_samples WHERE service = ? "
+                "AND boot_id = ? ORDER BY observed DESC LIMIT 1", (service, boot_id),
+            ).fetchone()
+            if latest and stamp < latest[0]:
+                return 0
+            conn.execute(
+                "DELETE FROM host_restart_samples WHERE service = ? "
+                "AND (boot_id != ? OR observed < ?)", (service, boot_id, cutoff),
+            )
+            if latest and count < latest[1]:
+                conn.execute("DELETE FROM host_restart_samples WHERE service = ?", (service,))
+            conn.execute(
+                "INSERT INTO host_restart_samples VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(service, observed) DO UPDATE SET count = excluded.count",
+                (service, boot_id, stamp, count),
+            )
+            baseline, = conn.execute(
+                "SELECT count FROM host_restart_samples WHERE service = ? "
+                "ORDER BY observed LIMIT 1", (service,),
+            ).fetchone()
+            return count - baseline
+    except (OSError, sqlite3.Error):
+        return 0
 
-    Never crash-looping silently again: 2026-12-08 the service restarted
-    hundreds of times on an unsupported --mlock flag while Nexus kept working.
-    """
+
+def _llama_server(now: datetime, service: str = LLAMA_SERVICE,
+                  *, db_path: str | None = None) -> Problem | None:
+    """Detect recent crash loops and extended inactivity (#987, #991)."""
     props = _systemctl_show(service, ("LoadState", "ActiveState", "NRestarts", "StateChangeTimestamp"))
     if props.get("LoadState", "not-found") == "not-found" or not props.get("ActiveState"):
-        return None  # no llama-server unit on this host
+        return None
     state = props["ActiveState"]
-    try:
-        restarts = int(props.get("NRestarts") or 0)
-    except ValueError:
-        restarts = 0
     recent = _recent_llama_restarts(service, now)
-    if recent is not None and recent >= LLAMA_CRASH_RESTARTS:
+    try:
+        restarts = int(props.get("NRestarts", ""))
+    except ValueError:
+        restarts = -1
+    # Keep samples even when the journal is available so a subsequent failure
+    # can use an established baseline.
+    growth = _recent_counter_growth(db_path, service, now, restarts) if db_path and restarts >= 0 else 0
+    if recent is None:
+        recent = growth
+    if recent >= LLAMA_CRASH_RESTARTS:
         return Problem(
             "llama_server_crashloop",
             f"llama-server is {state} with at least {recent} automatic restarts "
@@ -160,13 +266,6 @@ def _llama_server(now: datetime, service: str = LLAMA_SERVICE) -> Problem | None
             blocking=True,
         )
     if state != "active":
-        if recent is None and restarts >= LLAMA_CRASH_RESTARTS:
-            return Problem(
-                "llama_server_crashloop",
-                f"llama-server is {state} after {restarts} automatic restarts "
-                "(crash-looping? Recent journal unavailable)",
-                blocking=True,
-            )
         changed = _parse_systemd_timestamp(props.get("StateChangeTimestamp", ""))
         if changed is not None and now - changed > LLAMA_INACTIVE_LIMIT:
             minutes = int((now - changed).total_seconds() // 60)
@@ -180,12 +279,12 @@ def _llama_server(now: datetime, service: str = LLAMA_SERVICE) -> Problem | None
 
 
 def check(disk_path: str = "/", tmp: str | None = None,
-          now: datetime | None = None) -> list[Problem]:
+          now: datetime | None = None, *, db_path: str | None = None) -> list[Problem]:
     tmp = tmp or tempfile.gettempdir()
     now = now or datetime.now(timezone.utc)
     checks: list[Callable[[], Problem | None]] = [
         lambda: _disk(disk_path), _memory, lambda: _tmp_entries(tmp),
-        lambda: _llama_server(now),
+        lambda: _llama_server(now, db_path=db_path),
     ]
     problems = []
     for run in checks:
@@ -267,7 +366,7 @@ def run(db_path: str, *, disk_path: str = "/", tmp: str | None = None,
     """Check, clean up once if the disk is low, check again; owner messages
     for new problems (at most once a day each)."""
     now = now or datetime.now(timezone.utc)
-    problems = check(disk_path, tmp, now)
+    problems = check(disk_path, tmp, now, db_path=db_path)
     cleaned = 0
     if any(p.name in {"disk_low", "tmp_leftovers"} for p in problems):
         for cleanup in cleanups if cleanups is not None else [lambda: clean_own_tmp(tmp)]:
@@ -275,7 +374,7 @@ def run(db_path: str, *, disk_path: str = "/", tmp: str | None = None,
                 cleaned += cleanup()
             except Exception:  # noqa: BLE001 - a failed cleanup must not break the tick
                 continue
-        problems = check(disk_path, tmp, now)
+        problems = check(disk_path, tmp, now, db_path=db_path)
     messages = []
     for problem in problems:
         if _should_alarm(db_path, problem.name, now):

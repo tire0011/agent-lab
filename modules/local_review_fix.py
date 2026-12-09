@@ -202,6 +202,7 @@ def _repair(adoption, tree, head, base, summary, experiment_id, elog, remaining,
         watchdog = service._get_test_watchdog_config()
         test_run = run_verification_test_monitored(
             command, cwd=str(tree), run_id=f"local-review-fix-{experiment_id}-{round_no}",
+            restrict_privileges=True,
             config=replace(watchdog, safety_cap_seconds=min(watchdog.safety_cap_seconds, remaining())),
             on_heartbeat=global_heartbeat_bridge(elog, "local_review_fix"),
         )
