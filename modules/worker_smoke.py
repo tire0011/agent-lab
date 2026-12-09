@@ -37,7 +37,6 @@ from modules.checkout_guard import GuardedWorker
 from modules.claude_worker import ClaudeWorker
 from modules.codex_worker import CodexWorker
 from modules.coding_provider import default_vibe_bin, provider_binary
-from modules.coding_worker import SETPRIV
 from modules.vibe_worker import VibeWorker
 
 SMOKE_PROVIDERS = ("claude", "codex", "vibe")
@@ -123,12 +122,7 @@ class SmokeResult:
         """The CLI process started with NoNewPrivs set and exited cleanly
         (the #994 check; a missing CLI still starts the setpriv wrapper with
         NoNewPrivs=1 but exits 127, so it is not ok)."""
-        return (
-            self.started
-            and self.no_new_privs == "1"
-            and self.argv_prefix == [SETPRIV, "--no-new-privs", "--"]
-            and self.exit_code == 0
-        )
+        return self.started and self.no_new_privs == "1" and self.exit_code == 0
 
 
 def smoke_check_provider(

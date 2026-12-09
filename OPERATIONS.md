@@ -766,22 +766,6 @@ the rollback itself failed (check `systemctl status llama-server` and
 interrupted. `--out` must be absent or empty, so a rerun after a crash needs
 a fresh directory; `summary.json` is written last and marks a completed run.
 
-### Post-merge verification for #994
-
-On the production VM, run from the deployed checkout as the Nexus service
-account (`agent`). Set `NEXUS_PROD_DB_SNAPSHOT` to a recent copy of the
-production database, then record the report with:
-
-```bash
-python3 scripts/verify_issue_994_followup.py --out issue-994-verification.json
-```
-
-Attach the JSON report to #994. Exit codes are `0` for all checks passed,
-`1` for a failed check, `2` for missing evidence, and `130` for interruption.
-A quiet boot or an absent tune snapshot can leave verification incomplete.
-Rerun after ordinary operation produces the missing evidence. The report
-includes the largest observed health tick gap and flags gaps over 20 minutes.
-
 ## Known limitations
 
 - External ChatGPT direct access to project HTTP endpoint was not reliable; do not depend on this path yet.
