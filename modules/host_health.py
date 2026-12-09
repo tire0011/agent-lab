@@ -22,6 +22,7 @@ health_tick_gap problem (the owner hears about it at most once a day).
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
@@ -275,15 +276,17 @@ def tick_cadence(db_path: str, *, limit: int = 1000) -> list[float]:
     it is safe to point at the production snapshot (NEXUS_PROD_DB_SNAPSHOT).
     """
     try:
-        with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)) as conn:
+        uri = Path(db_path).absolute().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=5)) as conn:
             rows = conn.execute(
-                "SELECT observed FROM host_health_ticks ORDER BY observed LIMIT ?",
+                "SELECT observed FROM host_health_ticks ORDER BY observed DESC LIMIT ?",
                 (limit + 1,),
             ).fetchall()
-    except (OSError, sqlite3.Error):
+        stamps = [float(row[0]) for row in reversed(rows)]
+    except (OSError, sqlite3.Error, TypeError, ValueError):
         return []
-    stamps = [float(row[0]) for row in rows]
-    return [later - earlier for earlier, later in zip(stamps, stamps[1:])]
+    gaps = [later - earlier for earlier, later in zip(stamps, stamps[1:])]
+    return gaps if all(math.isfinite(gap) and gap > 0 for gap in gaps) else []
 
 
 def _llama_server(now: datetime, service: str = LLAMA_SERVICE,

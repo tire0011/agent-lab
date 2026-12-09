@@ -46,9 +46,6 @@ class WorkerSmokeTests(unittest.TestCase):
         self.repo = self.root / "agent"
         self.repo.mkdir()
         _git(self.repo, "init", "-q")
-        (self.repo / "nexus_tick.py").write_text("original\\n")
-        _git(self.repo, "add", ".")
-        _git(self.repo, "commit", "-q", "-m", "init")
         self.wt = self.root / "wt"
         self.wt.mkdir()
         self.bin = self.root / "stub-cli"
@@ -60,6 +57,13 @@ class WorkerSmokeTests(unittest.TestCase):
         own = worker_smoke.no_new_privs(os.getpid())
         self.assertIn(own, ("0", "1"))
         self.assertIsNone(worker_smoke.no_new_privs(2 ** 22 + 12345))
+
+    def test_inherited_no_new_privs_without_wrapper_does_not_pass(self):
+        result = worker_smoke.SmokeResult(
+            "codex", "codex", started=True, no_new_privs="1",
+            argv_prefix=["codex", "exec"], exit_code=0,
+        )
+        self.assertFalse(result.ok)
 
     @unittest.skipUnless(sys.platform == "linux", "Linux NoNewPrivs + setpriv")
     def test_all_three_providers_start_with_no_new_privs_through_the_guard(self):
