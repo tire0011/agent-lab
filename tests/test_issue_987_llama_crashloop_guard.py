@@ -186,8 +186,7 @@ class StateOutsideTheCheckoutTests(LlamaModelHarness):
         match = re.search(r'^STATE_DIR="\$\{NEXUS_LLAMA_STATE_DIR:-([^}]+)\}"', source, re.M)
         self.assertIsNotNone(match, "STATE_DIR default not found in nexus-llama-model.sh")
         default = match.group(1)
-        self.assertTrue(default.startswith("/var/lib/nexus"),
-                        f"tune state must live outside the checkout, got {default}")
+        self.assertEqual(default, "/var/lib/nexus/llama")
 
     def test_a_failed_health_check_restores_env_and_dropin_from_the_state_dir(self):
         # The state dir here is a temp dir, i.e. outside any git checkout, so

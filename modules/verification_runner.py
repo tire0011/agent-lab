@@ -218,12 +218,14 @@ def run_verification_test_monitored(
     on_process: Callable[[subprocess.Popen | None], None] | None = None,
     tests_only_progress: bool = False,
     test_env: Mapping[str, str] | None = None,
+    restrict_privileges: bool = False,
 ) -> VerificationRunResult:
     """Run the verification tests under a progress-aware watchdog.
 
     *on_heartbeat* is called once per watchdog tick with the test heartbeat,
     so the caller can log a summary that keeps the global Nexus heartbeat
     alive. A failing callback is logged and never propagates.
+    Enable *restrict_privileges* for experiment code executed on the host.
     """
     config = config or WatchdogConfig.resolve()
     started = time.perf_counter()
@@ -255,7 +257,7 @@ def run_verification_test_monitored(
 
     try:
         original_argv = list(command)
-        argv = unprivileged_command(original_argv)
+        argv = unprivileged_command(original_argv) if restrict_privileges else original_argv
         if argv is not original_argv:
             # Preserve spawn failure reporting even though the launcher itself
             # can start and would otherwise return an ordinary test exit code.

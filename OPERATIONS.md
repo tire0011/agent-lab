@@ -728,6 +728,44 @@ Success is `speedup.edit >= 1.4`, a negative result below 1.2; also compare
 `draft_acceptance_rate` (llama-server reports `draft_n`/`draft_n_accepted` for
 n-gram speculation too) and `memory.before`/`after`.
 
+### Measuring the NICE knob under load (#976 knob, #986 measurement, #699)
+
+`nexus-llama-model tune NICE=-5..0` writes the systemd drop-in
+`/etc/systemd/system/llama-server.service.d/20-nice.conf` and restarts
+llama-server with the same snapshot/rollback as the MLOCK knob. Whether the
+knob is worth keeping is decided by measurement on the VM (#986, the deferred
+follow-up of #984): `scripts/measure_nice_knob.py` applies each NICE value,
+runs `scripts/bench_local_speed.py` three times per value with a pytest file
+running concurrently (the VM's 2 vCPUs are shared with the test run), applies
+the 10 % rule from #699 and leaves the winning value applied:
+
+    sudo python3 scripts/measure_nice_knob.py \
+        --url http://127.0.0.1:8080 --out /var/tmp/nice-bench-$(date +%s)
+
+Run it while Nexus is otherwise idle (every tune restarts llama-server).
+Output per run is `<out>/nice-<value>-run-<i>.json`, plus `<out>/summary.json`
+and `<out>/report.md` — the Markdown table to post on #699. The 10 % rule
+(modules/nice_knob_bench.py): keep NICE=-5 only if the mean generation tok/s
+improves by at least 10 % against NICE=0 and nothing else gets worse (prompt
+tok/s, failed prompts, minimum MemAvailable after, maximum llama-server RSS);
+otherwise the script tunes back to NICE=0. Command templates, run count,
+NICE values and the concurrent pytest file are overridable via CLI flags
+(`--tune-cmd`, `--bench-cmd`, `--load-cmd`, `--runs`, `--nice-values`,
+`--pytest-file`, `--load-cwd`, `--load-timeout`).
+
+Failure handling: the concurrent pytest runs in its own process group and is
+terminated and reaped after every bench, also when the bench crashes, times
+out, prints no/invalid JSON, the load wait times out, or the script gets
+Ctrl-C/SIGTERM. The pytest file must exist before anything is tuned, and a
+nonzero pytest exit aborts the measurement (such a run never counts). Any
+failure after the first tune - including a failed run/report/summary write
+and a failed final winner tune - rolls back to `NICE=0`. Exit codes: `0`
+completed, `1` failed (rolled back to `NICE=0`, or nothing tuned yet), `2`
+the rollback itself failed (check `systemctl status llama-server` and
+`/etc/systemd/system/llama-server.service.d/20-nice.conf` by hand), `130`
+interrupted. `--out` must be absent or empty, so a rerun after a crash needs
+a fresh directory; `summary.json` is written last and marks a completed run.
+
 ## Known limitations
 
 - External ChatGPT direct access to project HTTP endpoint was not reliable; do not depend on this path yet.
