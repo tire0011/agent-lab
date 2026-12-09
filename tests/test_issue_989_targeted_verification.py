@@ -341,6 +341,23 @@ class TestTargetedTestCommand(unittest.TestCase):
         targeted_test_env(base, "/wt")
         self.assertNotIn("PYTHONPATH", base)
 
+    def test_env_pins_mailbox_repo_path_when_missing(self):
+        # api.py requires AGENT_MAILBOX_REPO_PATH at import time; under
+        # `unittest discover` the full suite only gets it from conftest.py
+        # (pytest) or an alphabetically early test module, neither of which a
+        # targeted subset can rely on. The verification env strips the real
+        # mailbox path, so the targeted env must pin an isolated one.
+        env = targeted_test_env({}, "/wt")
+        mailbox = env.get("AGENT_MAILBOX_REPO_PATH")
+        self.assertTrue(mailbox, "targeted env must set AGENT_MAILBOX_REPO_PATH")
+        self.assertNotEqual(mailbox, "/agent")
+        # An explicitly provided isolated path is respected, and the base env
+        # is still not mutated.
+        base = {"AGENT_MAILBOX_REPO_PATH": "/tmp/isolated-mailbox"}
+        env = targeted_test_env(base, "/wt")
+        self.assertEqual(env["AGENT_MAILBOX_REPO_PATH"], "/tmp/isolated-mailbox")
+        self.assertEqual(base, {"AGENT_MAILBOX_REPO_PATH": "/tmp/isolated-mailbox"})
+
     def test_fallback_reason_constant_is_stable(self):
         self.assertEqual(FALLBACK_CHANGED_FILES_UNAVAILABLE, "changed_files_unavailable")
         selection = TargetedSelection((), f"{FALLBACK_CHANGED_FILES_UNAVAILABLE}: boom")

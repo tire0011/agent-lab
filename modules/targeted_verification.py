@@ -25,6 +25,7 @@ from __future__ import annotations
 import ast
 import os
 import re
+import tempfile
 
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -272,10 +273,19 @@ def targeted_test_env(base_env: dict[str, str], worktree_path: str | Path) -> di
     root as ``sys.path[0]``; this entry lets the bare test-module names resolve
     exactly as ``unittest discover -s tests`` resolves them, while ``tests.``-
     package imports keep working through the root on ``sys.path``.
+
+    ``AGENT_MAILBOX_REPO_PATH`` is also pinned to an isolated temporary
+    directory when absent: ``api.py`` requires it at import time, the full
+    suite gets it from ``tests/conftest.py`` (pytest) or from an early
+    alphabetically-sorted test module (``unittest discover``), but a targeted
+    subset may contain neither - and the verification environment strips the
+    variable because it names the real mailbox checkout.
     """
     env = dict(base_env)
     tests_dir = str(Path(worktree_path) / "tests")
     env["PYTHONPATH"] = os.pathsep.join(
         p for p in (tests_dir, env.get("PYTHONPATH", "")) if p
     )
+    if not env.get("AGENT_MAILBOX_REPO_PATH"):
+        env["AGENT_MAILBOX_REPO_PATH"] = tempfile.mkdtemp(prefix="nexus-targeted-mailbox-")
     return env
