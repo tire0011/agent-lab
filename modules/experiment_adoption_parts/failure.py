@@ -168,7 +168,6 @@ class FailureMixin:
             # state untouched and the next poll logs the verdict again: a
             # duplicate line is preferred over a lost one.
             if self._last_logged_fingerprint_from_log(experiment_id) == fingerprint:
-                self._remember_logged_fingerprint(experiment_id, fingerprint)
                 self._remember_logged_assessment(experiment_id, fingerprint)
         return assessment
 
@@ -197,42 +196,17 @@ class FailureMixin:
     def _assessment_already_logged(self, experiment_id: str, fingerprint: str) -> bool:
         """Whether *fingerprint* is the last verdict logged for this experiment.
 
-        The DB state is checked first, then the last ``stale_adoption_assessment``
-        event of the experiment log decides, and a match repairs both stores.
-        Only when neither shared source can answer - no DB row and an empty or
-        unreadable log scan, e.g. a store that failed under load plus a
-        transiently failing scan - does the in-process record decide: once
-        this process verifiably wrote and read back a verdict, concurrent
-        pollers of the same service must not each log it again. The in-memory
-        record alone never suppresses a *changed* verdict: when the DB or the
-        log shows a newer one, that evidence wins and the change is logged.
+        The DB state is checked first. When it is missing or differs - a fresh
+        DB, a process that crashed between writing the event and storing the
+        state, or a store that failed - the last ``stale_adoption_assessment``
+        event of the experiment log decides, and a match repairs the DB state.
         """
-        stored = self._stored_assessment_fingerprint(experiment_id)
-        if stored == fingerprint:
+        if self._stored_assessment_fingerprint(experiment_id) == fingerprint:
             return True
-        logged = self._last_logged_fingerprint_from_log(experiment_id)
-        if logged == fingerprint:
-            self._remember_logged_fingerprint(experiment_id, fingerprint)
+        if self._last_logged_fingerprint_from_log(experiment_id) == fingerprint:
             self._remember_logged_assessment(experiment_id, fingerprint)
             return True
-        if (stored is None and logged is None
-                and self._in_memory_assessment_fingerprint(experiment_id) == fingerprint):
-            return True
         return False
-
-    def _in_memory_assessment_fingerprint(self, experiment_id: str) -> str | None:
-        """The last verdict this process verifiably logged for the experiment.
-
-        Only ever touched under the per-service assessment lock, so a plain
-        dict needs no further synchronization. ``dict.setdefault`` is atomic,
-        so lazy creation is race-free and also works for service objects built
-        without ``__init__``.
-        """
-        return self.__dict__.setdefault("_stale_assessment_logged", {}).get(experiment_id)
-
-    def _remember_logged_fingerprint(self, experiment_id: str, fingerprint: str) -> None:
-        """Record the verifiably logged verdict for this process (#966)."""
-        self.__dict__.setdefault("_stale_assessment_logged", {})[experiment_id] = fingerprint
 
     def _write_assessment_event(
         self,

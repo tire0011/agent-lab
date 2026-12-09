@@ -20,17 +20,39 @@ Markdown report ready to post on issue #699:
         --load-cmd "python3 -m pytest {pytest_file} -q"
 
 Run it while Nexus is otherwise idle: every tune restarts llama-server.
-Only the Python standard library is used. Exit code 0 when the measurement
-completed (whatever the verdict), 1 on an operational failure (a refused
-tune, a bench that produced no JSON); the verdict is in summary.json and
-report.md.
+Only the Python standard library is used.
+
+Failure handling (review of the first attempt):
+
+- The concurrent pytest load is always terminated and reaped, whatever
+  happens to the bench next to it (exception, timeout, unparsable output,
+  Ctrl-C/SIGTERM) and also when waiting for the load itself times out.
+- The load must actually run and pass: the pytest file has to exist before
+  anything is tuned, and a nonzero load exit code (failed tests, no tests
+  collected, missing file) is an operational failure - such a run never
+  enters the 10 % decision.
+- Any failure after the first tune (a refused tune, bench, load, parse,
+  output write or the final winner tune) rolls llama-server back to the
+  known safe baseline NICE=0 before the error is reported. The load cleanup
+  runs before the rollback, so it also happens when the rollback fails.
+- The output directory must be absent or empty, so a second run cannot mix
+  its files with an earlier (possibly crashed) one; ``summary.json`` is
+  written last and atomically, it is the "measurement completed" marker.
+
+Exit codes: 0 when the measurement completed (whatever the verdict; the
+verdict is in summary.json and report.md), 1 on an operational failure after
+which NICE=0 was restored (or nothing was tuned yet), 2 when the rollback to
+NICE=0 itself failed (check llama-server by hand), 130 when interrupted
+(rolled back like a failure).
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import shlex
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -50,89 +72,208 @@ from modules.nice_knob_bench import (  # noqa: E402
 
 DEFAULT_NICE_VALUES = (0, -5)
 DEFAULT_PYTEST_FILE = "tests/test_benchmark.py"
+# The known safe value every failure rolls back to: no renice at all.
+SAFE_NICE = 0
+
+LOAD_TIMEOUT_SECONDS = 3600
+LOAD_STOP_GRACE_SECONDS = 10
 
 # A callable that applies one NICE value and returns (returncode, output).
 TuneFn = Callable[[int], tuple[int, str]]
 # A callable that runs one bench and returns (returncode, stdout).
 BenchFn = Callable[[str], tuple[int, str]]
-# The concurrent load: start returns a handle, wait returns its returncode.
+# The concurrent load: start returns a handle, wait returns its returncode
+# (and may raise, e.g. on a timeout), stop terminates and reaps it. stop must
+# be safe to call on a handle that already exited.
 LoadStartFn = Callable[[], Any]
 LoadWaitFn = Callable[[Any], int]
+LoadStopFn = Callable[[Any], None]
+
+
+class MeasurementError(RuntimeError):
+    """An operational failure; ``rollback_error`` is set when restoring
+    NICE=0 failed as well (the VM state is then unknown)."""
+
+    def __init__(self, message: str, *, rollback_error: str | None = None,
+                 rolled_back: bool = False):
+        super().__init__(message)
+        self.rollback_error = rollback_error
+        self.rolled_back = rolled_back
+
+
+def _prepare_out_dir(out_dir: Path) -> None:
+    if out_dir.exists():
+        if not out_dir.is_dir():
+            raise MeasurementError(f"--out {out_dir} exists and is not a directory")
+        if any(out_dir.iterdir()):
+            raise MeasurementError(
+                f"--out {out_dir} is not empty (an earlier run?); use a fresh directory")
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    tmp = path.with_name(f".{path.name}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+
+
+def _run_one(label: str, *, bench: BenchFn, load_start: LoadStartFn,
+             load_wait: LoadWaitFn, load_stop: LoadStopFn) -> tuple[dict[str, Any], int]:
+    """One bench with the load running next to it; returns (bench doc, load rc).
+
+    The load is stopped and reaped on every path that does not end with a
+    successful ``load_wait`` (and ``load_stop`` is idempotent, so calling it
+    after a finished load is harmless).
+    """
+    handle = load_start()
+    try:
+        rc, bench_out = bench(label)
+        load_rc = load_wait(handle)
+    finally:
+        load_stop(handle)
+    if load_rc != 0:
+        raise MeasurementError(
+            f"concurrent pytest load for '{label}' failed (exit {load_rc}); "
+            "the run is not valid under load and is not used")
+    if not bench_out.strip():
+        raise MeasurementError(f"bench '{label}' produced no output (exit {rc})")
+    try:
+        doc = json.loads(bench_out)
+    except json.JSONDecodeError as exc:
+        raise MeasurementError(f"bench '{label}' output is not JSON (exit {rc}): {exc}") from exc
+    if not isinstance(doc, dict):
+        raise MeasurementError(f"bench '{label}' output is not a JSON object (exit {rc})")
+    # bench_local_speed.py exits 1 when prompts failed; that is a measured
+    # result (counted as a regression by the 10 % rule). Any other nonzero
+    # exit without failed prompts in its JSON is an operational failure.
+    failed = ((doc.get("summary") or {}).get("all") or {}).get("failed") or 0
+    if rc != 0 and not failed:
+        raise MeasurementError(f"bench '{label}' failed (exit {rc}) without reporting failed prompts")
+    return doc, load_rc
+
+
+def _rollback(tune: TuneFn) -> str | None:
+    """Restore SAFE_NICE; returns an error description or None on success."""
+    try:
+        rc, output = tune(SAFE_NICE)
+    except BaseException as exc:  # noqa: BLE001 - report, never mask the original error
+        return f"rollback tune NICE={SAFE_NICE} raised {type(exc).__name__}: {exc}"
+    if rc != 0:
+        return f"rollback tune NICE={SAFE_NICE} failed (exit {rc}): {output.strip()[:500]}"
+    return None
 
 
 def run_measurement(*, url: str, nice_values: list[int], runs: int, out_dir: Path,
                     pytest_file: str, tune: TuneFn, bench: BenchFn,
-                    load_start: LoadStartFn, load_wait: LoadWaitFn) -> dict[str, Any]:
+                    load_start: LoadStartFn, load_wait: LoadWaitFn,
+                    load_stop: LoadStopFn, load_cwd: Path | None = None) -> dict[str, Any]:
     """Run the whole measurement; returns the summary document.
 
     The callables are injected so tests can drive this without a VM; the
-    CLI builds them from subprocesses. For each NICE value the tune is
-    applied first, then ``runs`` bench iterations, each with the load
-    started before the bench and awaited after it.
+    CLI builds them from subprocesses. Raises MeasurementError on an
+    operational failure; any exception (including KeyboardInterrupt) after
+    the first tune attempt first rolls back to NICE=0.
     """
-    out_dir.mkdir(parents=True, exist_ok=True)
-    summaries: list[SettingSummary] = []
-    last_applied: int | None = None
-    for value in nice_values:
-        rc, output = tune(value)
-        if rc != 0:
-            raise RuntimeError(f"tune NICE={value} failed (exit {rc}): {output.strip()[:500]}")
-        last_applied = value
-        samples: list[RunSample] = []
-        for i in range(1, runs + 1):
-            label = f"nice={value} run={i}"
-            handle = load_start()
-            rc, bench_out = bench(label)
-            load_rc = load_wait(handle)
-            if rc != 0 and not bench_out.strip():
-                raise RuntimeError(f"bench '{label}' produced no output (exit {rc})")
-            doc = json.loads(bench_out)
-            doc["label"] = label
-            doc["concurrent_pytest"] = {"file": pytest_file, "returncode": load_rc}
-            run_path = out_dir / f"nice-{value}-run-{i}.json"
-            run_path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
-            samples.append(RunSample.from_bench_json(doc, pytest_returncode=load_rc))
-        summaries.append(SettingSummary.from_samples(value, samples))
-    if len(summaries) < 2:
-        raise RuntimeError("need at least two NICE values (baseline and candidate)")
-    verdict = ten_percent_rule(summaries[0], summaries[1])
-    # Apply the winner: leave the decided NICE value configured.
-    if last_applied != verdict.winner_nice:
-        rc, output = tune(verdict.winner_nice)
-        if rc != 0:
-            raise RuntimeError(
-                f"tune NICE={verdict.winner_nice} failed (exit {rc}): {output.strip()[:500]}")
-    summary = {
-        "url": url,
-        "pytest_file": pytest_file,
-        "runs_per_setting": runs,
-        "settings": [
-            {
-                "nice": s.nice,
-                "output_tokens_per_second": {"mean": s.output_mean, "values": s.output_values},
-                "prompt_tokens_per_second_mean": s.prompt_mean,
-                "wall_seconds_mean": s.wall_mean,
-                "failed_total": s.failed_total,
-                "mem_available_after_min_mib": s.mem_available_min,
-                "llama_server_rss_after_max_mib": s.rss_max,
-                "pytest_returncodes": s.pytest_returncodes,
-            }
-            for s in summaries
-        ],
-        "verdict": {
-            "gen_improvement": verdict.gen_improvement,
-            "threshold": verdict.threshold,
-            "keep": verdict.keep,
-            "winner_nice": verdict.winner_nice,
-            "regressions": verdict.regressions,
-            "unknown": verdict.unknown,
-        },
-    }
-    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-    report = render_markdown_report(verdict, url=url, runs_per_setting=runs,
-                                    pytest_file=pytest_file)
-    (out_dir / "report.md").write_text(report, encoding="utf-8")
-    return summary
+    if len(nice_values) < 2:
+        raise MeasurementError("need at least two NICE values (baseline and candidate)")
+    if runs < 1:
+        raise MeasurementError("runs must be at least 1")
+    pytest_path = Path(pytest_file)
+    if not pytest_path.is_absolute():
+        pytest_path = (load_cwd or Path.cwd()) / pytest_path
+    if not pytest_path.is_file():
+        raise MeasurementError(f"pytest file {pytest_path} does not exist; nothing was tuned")
+    _prepare_out_dir(out_dir)
+
+    tuned = False  # set before the first tune: a failed tune may be half-applied
+    try:
+        summaries: list[SettingSummary] = []
+        last_applied: int | None = None
+        for value in nice_values:
+            tuned = True
+            rc, output = tune(value)
+            if rc != 0:
+                raise MeasurementError(
+                    f"tune NICE={value} failed (exit {rc}): {output.strip()[:500]}")
+            last_applied = value
+            samples: list[RunSample] = []
+            for i in range(1, runs + 1):
+                label = f"nice={value} run={i}"
+                doc, load_rc = _run_one(label, bench=bench, load_start=load_start,
+                                        load_wait=load_wait, load_stop=load_stop)
+                doc["label"] = label
+                doc["concurrent_pytest"] = {"file": pytest_file, "returncode": load_rc}
+                _write_atomic(out_dir / f"nice-{value}-run-{i}.json",
+                              json.dumps(doc, indent=2) + "\n")
+                samples.append(RunSample.from_bench_json(doc, pytest_returncode=load_rc))
+            summaries.append(SettingSummary.from_samples(value, samples))
+        verdict = ten_percent_rule(summaries[0], summaries[1])
+        # Apply the winner: leave the decided NICE value configured.
+        if last_applied != verdict.winner_nice:
+            rc, output = tune(verdict.winner_nice)
+            if rc != 0:
+                raise MeasurementError(
+                    f"tune NICE={verdict.winner_nice} failed (exit {rc}): {output.strip()[:500]}")
+        summary = {
+            "url": url,
+            "pytest_file": pytest_file,
+            "runs_per_setting": runs,
+            "applied_nice": verdict.winner_nice,
+            "settings": [
+                {
+                    "nice": s.nice,
+                    "output_tokens_per_second": {"mean": s.output_mean, "values": s.output_values},
+                    "prompt_tokens_per_second_mean": s.prompt_mean,
+                    "wall_seconds_mean": s.wall_mean,
+                    "failed_total": s.failed_total,
+                    "mem_available_after_min_mib": s.mem_available_min,
+                    "llama_server_rss_after_max_mib": s.rss_max,
+                    "pytest_returncodes": s.pytest_returncodes,
+                }
+                for s in summaries
+            ],
+            "verdict": {
+                "gen_improvement": verdict.gen_improvement,
+                "threshold": verdict.threshold,
+                "keep": verdict.keep,
+                "winner_nice": verdict.winner_nice,
+                "regressions": verdict.regressions,
+                "unknown": verdict.unknown,
+            },
+        }
+        report = render_markdown_report(verdict, url=url, runs_per_setting=runs,
+                                        pytest_file=pytest_file)
+        try:
+            _write_atomic(out_dir / "report.md", report)
+            # summary.json last: its presence marks a completed measurement.
+            _write_atomic(out_dir / "summary.json", json.dumps(summary, indent=2) + "\n")
+        except BaseException:
+            # A report without a summary would look like a result; drop it.
+            try:
+                (out_dir / "report.md").unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        return summary
+    except BaseException as exc:
+        if not tuned:
+            raise
+        rollback_error = _rollback(tune)
+        if isinstance(exc, MeasurementError):
+            exc.rollback_error = rollback_error
+            exc.rolled_back = rollback_error is None
+            raise
+        if isinstance(exc, Exception):
+            raise MeasurementError(f"{type(exc).__name__}: {exc}",
+                                   rollback_error=rollback_error,
+                                   rolled_back=rollback_error is None) from exc
+        # KeyboardInterrupt / SystemExit: keep the type, attach the outcome.
+        exc.rollback_error = rollback_error  # type: ignore[attr-defined]
+        raise
 
 
 def _subprocess_tune(tune_cmd: str) -> TuneFn:
@@ -151,13 +292,47 @@ def _subprocess_bench(bench_cmd: str, url: str) -> BenchFn:
     return bench
 
 
-def _subprocess_load(load_cmd: str, pytest_file: str) -> tuple[LoadStartFn, LoadWaitFn]:
+def stop_process(proc: subprocess.Popen, *, grace: float = LOAD_STOP_GRACE_SECONDS) -> None:
+    """Terminate and reap ``proc`` and its process group (pytest may spawn
+    children). Idempotent: a process that already exited is only reaped."""
+    if proc.poll() is not None:
+        return
+    for sig, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, None)):
+        try:
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            # Not a group leader (or not ours): signal the process itself.
+            try:
+                proc.send_signal(sig)
+            except ProcessLookupError:
+                pass
+        try:
+            proc.wait(timeout=wait)
+            return
+        except subprocess.TimeoutExpired:
+            continue
+
+
+def _subprocess_load(load_cmd: str, pytest_file: str, cwd: Path,
+                     timeout: float = LOAD_TIMEOUT_SECONDS
+                     ) -> tuple[LoadStartFn, LoadWaitFn, LoadStopFn]:
     def load_start() -> subprocess.Popen:
         cmd = shlex.split(load_cmd.replace("{pytest_file}", pytest_file))
-        return subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # Own session/process group so stop_process can take its children too.
+        return subprocess.Popen(cmd, cwd=str(cwd), stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, start_new_session=True)
+
     def load_wait(handle: subprocess.Popen) -> int:
-        return handle.wait(timeout=3600)
-    return load_start, load_wait
+        # A TimeoutExpired propagates; run_measurement's finally stops the load.
+        return handle.wait(timeout=timeout)
+
+    return load_start, load_wait, stop_process
+
+
+def _raise_keyboard_interrupt(signum, frame):  # pragma: no cover - signal glue
+    raise KeyboardInterrupt(f"signal {signum}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -168,8 +343,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--runs", type=int, default=RUNS_PER_SETTING,
                         help=f"bench runs per NICE value (default {RUNS_PER_SETTING})")
     parser.add_argument("--pytest-file", default=DEFAULT_PYTEST_FILE,
-                        help=f"pytest file run concurrently with each bench (default {DEFAULT_PYTEST_FILE})")
-    parser.add_argument("--out", type=Path, required=True, help="output directory for JSON and report.md")
+                        help=f"pytest file run concurrently with each bench (default {DEFAULT_PYTEST_FILE}); "
+                             "relative paths are resolved against --load-cwd")
+    parser.add_argument("--load-cwd", type=Path, default=_REPO_ROOT,
+                        help="working directory of the concurrent load (default: the repo root)")
+    parser.add_argument("--load-timeout", type=float, default=LOAD_TIMEOUT_SECONDS,
+                        help=f"seconds to wait for the load after each bench (default {LOAD_TIMEOUT_SECONDS})")
+    parser.add_argument("--out", type=Path, required=True,
+                        help="output directory for JSON and report.md (must be absent or empty)")
     parser.add_argument("--tune-cmd", default="sudo nexus-llama-model",
                         help="command template for the tune; 'tune NICE=<v>' is appended")
     parser.add_argument("--bench-cmd",
@@ -182,16 +363,36 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--runs must be at least 1")
     if len(args.nice_values) < 2:
         parser.error("--nice-values needs at least a baseline and a candidate")
-    load_start, load_wait = _subprocess_load(args.load_cmd, args.pytest_file)
+    load_start, load_wait, load_stop = _subprocess_load(
+        args.load_cmd, args.pytest_file, args.load_cwd, timeout=args.load_timeout)
+    # SIGTERM (systemd, timeout(1)) takes the same cleanup/rollback path as Ctrl-C.
+    previous_sigterm = signal.signal(signal.SIGTERM, _raise_keyboard_interrupt)
     try:
         summary = run_measurement(
             url=args.url, nice_values=args.nice_values, runs=args.runs, out_dir=args.out,
             pytest_file=args.pytest_file, tune=_subprocess_tune(args.tune_cmd),
             bench=_subprocess_bench(args.bench_cmd, args.url),
-            load_start=load_start, load_wait=load_wait)
-    except (RuntimeError, ValueError, OSError) as exc:
+            load_start=load_start, load_wait=load_wait, load_stop=load_stop,
+            load_cwd=args.load_cwd)
+    except MeasurementError as exc:
         print(f"measurement failed: {exc}", file=sys.stderr)
+        if exc.rollback_error:
+            print(f"ROLLBACK FAILED, llama-server NICE state unknown: {exc.rollback_error}",
+                  file=sys.stderr)
+            return 2
+        if exc.rolled_back:
+            print(f"rolled back to NICE={SAFE_NICE}", file=sys.stderr)
         return 1
+    except KeyboardInterrupt as exc:
+        rollback_error = getattr(exc, "rollback_error", None)
+        print("measurement interrupted", file=sys.stderr)
+        if rollback_error:
+            print(f"ROLLBACK FAILED, llama-server NICE state unknown: {rollback_error}",
+                  file=sys.stderr)
+            return 2
+        return 130
+    finally:
+        signal.signal(signal.SIGTERM, previous_sigterm)
     verdict = summary["verdict"]
     improvement = verdict["gen_improvement"]
     pct = f"{improvement * 100:+.1f} %" if improvement is not None else "n/a"

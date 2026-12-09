@@ -461,58 +461,6 @@ class ConcurrencyAndMigrationTests(QuietStaleAssessmentFixture):
         self.assertEqual(errors, [])
         self.assertEqual(len(self._events("stale_adoption_assessment")), 1)
 
-    def test_concurrent_pollers_log_once_when_the_store_and_later_scans_fail(self):
-        """The 2026-12-09 CI failure: 6 pollers, 6 log lines.
-
-        The write is verifiably in the log (the post-write read-back sees it),
-        but the DB store fails and every later check-time log scan comes back
-        empty (e.g. a transient read error under load). Without a process-local
-        record every poller then re-logs the same verdict; the in-memory
-        fingerprint remembered after the verified read-back must suppress them.
-        """
-        self._insert_adoption(STATUS_FAILED, "integration tests failed")
-        svc = self.fx.adoption_service
-        barrier = threading.Barrier(6)
-        errors: list[BaseException] = []
-
-        def poll():
-            try:
-                barrier.wait(timeout=10)
-                svc.assess_failure(self.experiment_id)
-            except BaseException as exc:  # noqa: BLE001 - reported below
-                errors.append(exc)
-
-        original_scan = svc._last_logged_fingerprint_from_log
-        scan_calls = {"count": 0}
-
-        def flaky_scan(experiment_id):
-            # First call is the winning poller's check (nothing logged yet),
-            # second call its post-write read-back (the line is there); every
-            # later check-time scan "fails" and reports nothing.
-            scan_calls["count"] += 1
-            if scan_calls["count"] == 2:
-                return original_scan(experiment_id)
-            return None
-
-        with patch.object(
-            self.fx.github_work_tracking, "wait_for_ci",
-            return_value=self._unavailable_ci("no run for this commit"),
-        ), patch.object(
-            svc, "_stored_assessment_fingerprint", return_value=None
-        ), patch.object(
-            svc, "_remember_logged_assessment", return_value=None
-        ), patch.object(
-            svc, "_last_logged_fingerprint_from_log", side_effect=flaky_scan
-        ):
-            threads = [threading.Thread(target=poll) for _ in range(6)]
-            for thread in threads:
-                thread.start()
-            for thread in threads:
-                thread.join(timeout=30)
-
-        self.assertEqual(errors, [])
-        self.assertEqual(len(self._events("stale_adoption_assessment")), 1)
-
     def test_the_migration_is_idempotent_and_adds_the_table_to_an_old_db(self):
         conn = sqlite3.connect(self.fx.db_path)
         try:

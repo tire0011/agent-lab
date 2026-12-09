@@ -751,7 +751,20 @@ tok/s, failed prompts, minimum MemAvailable after, maximum llama-server RSS);
 otherwise the script tunes back to NICE=0. Command templates, run count,
 NICE values and the concurrent pytest file are overridable via CLI flags
 (`--tune-cmd`, `--bench-cmd`, `--load-cmd`, `--runs`, `--nice-values`,
-`--pytest-file`).
+`--pytest-file`, `--load-cwd`, `--load-timeout`).
+
+Failure handling: the concurrent pytest runs in its own process group and is
+terminated and reaped after every bench, also when the bench crashes, times
+out, prints no/invalid JSON, the load wait times out, or the script gets
+Ctrl-C/SIGTERM. The pytest file must exist before anything is tuned, and a
+nonzero pytest exit aborts the measurement (such a run never counts). Any
+failure after the first tune - including a failed run/report/summary write
+and a failed final winner tune - rolls back to `NICE=0`. Exit codes: `0`
+completed, `1` failed (rolled back to `NICE=0`, or nothing tuned yet), `2`
+the rollback itself failed (check `systemctl status llama-server` and
+`/etc/systemd/system/llama-server.service.d/20-nice.conf` by hand), `130`
+interrupted. `--out` must be absent or empty, so a rerun after a crash needs
+a fresh directory; `summary.json` is written last and marks a completed run.
 
 ## Known limitations
 
