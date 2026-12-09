@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -22,6 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+from modules.coding_worker import unprivileged_command
 from modules.test_progress import (
     EVENT_END,
     EVENT_START,
@@ -252,8 +254,18 @@ def run_verification_test_monitored(
     )
 
     try:
+        original_argv = list(command)
+        argv = unprivileged_command(original_argv)
+        if argv is not original_argv:
+            # Preserve spawn failure reporting even though the launcher itself
+            # can start and would otherwise return an ordinary test exit code.
+            directory = Path(cwd).absolute()
+            executable = str(directory / command[0]) if "/" in command[0] else command[0]
+            search_path = os.pathsep.join(str(directory / entry) for entry in os.get_exec_path(env))
+            if shutil.which(executable, path=search_path) is None:
+                raise FileNotFoundError(f"test executable unavailable: {command[0]}")
         process = subprocess.Popen(  # noqa: S603 - fixed argv, never a shell
-            list(command), cwd=cwd, shell=False, env=env,
+            argv, cwd=cwd, shell=False, env=env,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             start_new_session=True,
         )

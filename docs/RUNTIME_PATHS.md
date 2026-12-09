@@ -64,6 +64,15 @@ Mailbox lock:
 /var/lib/nexus/mailbox.lock
 ```
 
+llama-server tune state (snapshot/rollback, #987 - deliberately outside the
+deployed checkout so the checkout guard can never stash it away):
+
+```text
+/var/lib/nexus/llama/llama-tune.snapshot
+/var/lib/nexus/llama/llama-tune.pending
+/var/lib/nexus/llama/llama-server.capabilities
+```
+
 ## Required mailbox configuration
 
 Mailbox path resolution fails when `AGENT_MAILBOX_REPO_PATH` is missing; it

@@ -95,7 +95,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-from modules.coding_worker import WorkerResult, validate_worker_config
+from modules.coding_worker import WorkerResult, validate_worker_config, worker_command
 from modules.experiment_handover import HANDOVER_HEADING
 from modules.llama_cpp_client import EARLY_STOP_REASONS, LlamaCppClient
 from modules.local_edit_format import EditDiff, EditFormatError, edits_to_diff
@@ -1492,7 +1492,7 @@ def run_named_tests_detail(working_dir: str, tests: list[str] | tuple[str, ...],
             commands.append([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", *pytest_tests])
         if unittest_tests:
             commands.append([sys.executable, "-B", "-m", "unittest", "-q", *unittest_tests])
-        results = [subprocess.run(command, cwd=working_dir, env=env, text=True,
+        results = [subprocess.run(worker_command(command), cwd=working_dir, env=env, text=True,
                                   capture_output=True, timeout=limit) for command in commands]
     except subprocess.TimeoutExpired:
         return f"named tests timed out after {limit:g}s: {', '.join(tests)}", max(1, len(tests))

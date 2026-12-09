@@ -423,6 +423,17 @@ class OperationsRegistry:
                 mutates_state=True,
                 controller_allowed=True,
             ),
+            "llama_model_tune": OperationSpec(
+                "llama_model_tune",
+                "llama-server mit Gesundheitsprüfung und automatischem Rollback konfigurieren. "
+                "Wird verweigert, solange ein Experiment aktiv ist.",
+                [OperationArgSpec("setting", "string",
+                                  "MLOCK=0, MLOCK=1 bei Unterstützung, NICE=-5..0 oder restore.",
+                                  required=True)],
+                ["llama", "local model", "tune", "mlock", "nice", "restore"],
+                mutates_state=True,
+                controller_allowed=True,
+            ),
             "request_from_owner": OperationSpec(
                 "request_from_owner",
                 "Den Owner per GitHub-Issue um etwas bitten, das Nexus selbst nicht bekommt "
@@ -1208,6 +1219,19 @@ class OperationsRegistry:
             pairs.append(f"{_LLAMA_SWITCH_KEYS[key]}={text}")
         result = self._run_command([*LLAMA_MODEL_COMMAND, "switch", *pairs], timeout=300)
         result.operation = "llama_model_switch"
+        return result
+
+    def _op_llama_model_tune(self, args: dict[str, Any]) -> OperationResult:
+        setting = str(args.get("setting") or "")
+        if set(args) != {"setting"} or not re.fullmatch(r"MLOCK=[01]|NICE=(-[1-5]|0)|restore", setting):
+            raise OperationValidationError("llama_model_tune erwartet MLOCK=0|1, NICE=-5..0 oder restore.")
+        active = self._active_experiment_ids()
+        if active:
+            raise OperationValidationError(
+                "llama_model_tune verweigert: Experiment aktiv (" + ", ".join(i[:8] for i in active[:5]) + ")."
+            )
+        result = self._run_command([*LLAMA_MODEL_COMMAND, "tune", setting], timeout=300)
+        result.operation = "llama_model_tune"
         return result
 
     def _op_install_tool(self, args: dict[str, Any]) -> OperationResult:

@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from modules.coding_worker import unprivileged_command
 from modules.experiment_adoption_service import (
     STATUS_ADOPTED,
     STATUS_ADOPTING,
@@ -401,9 +402,10 @@ def _gate_the_verification_spawn():
     gate = threading.Event()
     ready = threading.Event()
     original_popen = subprocess.Popen
+    verification_prefix = unprivileged_command([sys.executable, "-m", "unittest"])
 
     def blocking_spawn(args, **kwargs):
-        if isinstance(args, list) and args[:3] == [sys.executable, "-m", "unittest"]:
+        if isinstance(args, list) and args[:len(verification_prefix)] == verification_prefix:
             ready.set()
             gate.wait(5)
         return original_popen(args, **kwargs)

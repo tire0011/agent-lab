@@ -63,6 +63,7 @@ from modules.coding_worker import (
     truncate_output,
     validate_worker_config,
     watchdog_error,
+    worker_command,
 )
 
 _DEFAULT_MAX_OUTPUT_BYTES: int = 64 * 1024  # 64 KB
@@ -417,6 +418,7 @@ class ClaudeWorker:
 
             # A progress-watched run (#327) streams events so every step shows up.
             cmd = self._build_command(sandbox, output_schema, stream=stall_seconds is not None)
+            cmd = worker_command(cmd)
             # E.g. an MCP server and its pre-approved read tools for the planner (#384).
             cmd += list(extra_args or [])
 

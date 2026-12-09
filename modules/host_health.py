@@ -5,6 +5,11 @@
 free disk, free memory and leftover /tmp entries. On low disk Nexus first
 cleans up after itself; if a blocking problem remains, the tick starts no new
 work, and the owner hears about each problem at most once a day.
+
+2026-12-08 llama-server crash-looped for hours on an unsupported --mlock flag
+and nobody noticed (#987). A crash-looping or long-inactive llama-server is
+now a blocking health problem the same way: Nexus runs on that local model,
+so no new work while it is down.
 """
 
 from __future__ import annotations
@@ -12,6 +17,7 @@ from __future__ import annotations
 import os
 import shutil
 import sqlite3
+import subprocess
 import tempfile
 import time
 from dataclasses import dataclass
@@ -26,6 +32,14 @@ DISK_WARN_FREE_RATIO = 0.20
 DISK_WARN_FREE_BYTES = 5 * GB
 MEMORY_WARN_AVAILABLE_RATIO = 0.10
 TMP_WARN_ENTRIES = 5000
+# #987: llama-server health. Inactive (not "active") for longer than this, or
+# this many restarts, is a blocking problem: the local model is down or
+# crash-looping and Nexus runs on it.
+LLAMA_SERVICE = "llama-server"
+LLAMA_INACTIVE_LIMIT = timedelta(minutes=10)
+LLAMA_CRASH_RESTARTS = 5
+LLAMA_RESTART_WINDOW = timedelta(minutes=20)  # Covers the 15-minute tick cadence.
+SYSTEMD_RESTART_SCHEDULED = "5eb03494b6584870a536b337290809b3"
 # Own leftovers in the temp dir older than this are removed when disk is low.
 OWN_TMP_MAX_AGE_SECONDS = 2 * 86400
 MEMINFO = "/proc/meminfo"
@@ -75,10 +89,103 @@ def _tmp_entries(tmp: str) -> Problem | None:
     return None
 
 
-def check(disk_path: str = "/", tmp: str | None = None) -> list[Problem]:
+def _systemctl_show(service: str, properties: tuple[str, ...]) -> dict[str, str]:
+    """`systemctl show` as a key=value dict (empty when systemd is absent)."""
+    try:
+        done = subprocess.run(
+            ["systemctl", "show", service, *(f"--property={p}" for p in properties)],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    values: dict[str, str] = {}
+    for line in done.stdout.splitlines():
+        key, sep, value = line.partition("=")
+        if sep:
+            values[key.strip()] = value.strip()
+    return values
+
+
+def _parse_systemd_timestamp(text: str) -> datetime | None:
+    """Parse a `systemctl show` timestamp like 'Mon 2026-12-08 09:30:12 UTC'."""
+    text = text.strip()
+    if not text or text.startswith("n/a"):
+        return None
+    for fmt in ("%a %Y-%m-%d %H:%M:%S %Z", "%a %Y-%m-%d %H:%M:%S"):
+        try:
+            stamp = datetime.strptime(text, fmt)
+        except ValueError:
+            continue
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        return stamp
+    return None
+
+
+def _recent_llama_restarts(service: str, now: datetime) -> int | None:
+    """Count automatic restart jobs in this boot, even between health ticks."""
+    try:
+        done = subprocess.run(
+            ["journalctl", "--boot", "--no-pager", "--quiet", "--output=cat",
+             f"--unit={service}.service", f"--lines={LLAMA_CRASH_RESTARTS}",
+             f"--since=@{(now - LLAMA_RESTART_WINDOW).timestamp():.0f}",
+             f"--until=@{now.timestamp():.0f}", f"MESSAGE_ID={SYSTEMD_RESTART_SCHEDULED}"],
+            capture_output=True, text=True, timeout=15, check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return len(done.stdout.splitlines())
+
+
+def _llama_server(now: datetime, service: str = LLAMA_SERVICE) -> Problem | None:
+    """A crash-looping or long-inactive llama-server is a host problem (#987).
+
+    Never crash-looping silently again: 2026-12-08 the service restarted
+    hundreds of times on an unsupported --mlock flag while Nexus kept working.
+    """
+    props = _systemctl_show(service, ("LoadState", "ActiveState", "NRestarts", "StateChangeTimestamp"))
+    if props.get("LoadState", "not-found") == "not-found" or not props.get("ActiveState"):
+        return None  # no llama-server unit on this host
+    state = props["ActiveState"]
+    try:
+        restarts = int(props.get("NRestarts") or 0)
+    except ValueError:
+        restarts = 0
+    recent = _recent_llama_restarts(service, now)
+    if recent is not None and recent >= LLAMA_CRASH_RESTARTS:
+        return Problem(
+            "llama_server_crashloop",
+            f"llama-server is {state} with at least {recent} automatic restarts "
+            f"in the last {int(LLAMA_RESTART_WINDOW.total_seconds() // 60)} min (crash-looping)",
+            blocking=True,
+        )
+    if state != "active":
+        if recent is None and restarts >= LLAMA_CRASH_RESTARTS:
+            return Problem(
+                "llama_server_crashloop",
+                f"llama-server is {state} after {restarts} automatic restarts "
+                "(crash-looping? Recent journal unavailable)",
+                blocking=True,
+            )
+        changed = _parse_systemd_timestamp(props.get("StateChangeTimestamp", ""))
+        if changed is not None and now - changed > LLAMA_INACTIVE_LIMIT:
+            minutes = int((now - changed).total_seconds() // 60)
+            return Problem(
+                "llama_server_down",
+                f"llama-server is {state} for {minutes} min "
+                f"(systemctl is-active != active for more than {int(LLAMA_INACTIVE_LIMIT.total_seconds() // 60)} min)",
+                blocking=True,
+            )
+    return None
+
+
+def check(disk_path: str = "/", tmp: str | None = None,
+          now: datetime | None = None) -> list[Problem]:
     tmp = tmp or tempfile.gettempdir()
+    now = now or datetime.now(timezone.utc)
     checks: list[Callable[[], Problem | None]] = [
         lambda: _disk(disk_path), _memory, lambda: _tmp_entries(tmp),
+        lambda: _llama_server(now),
     ]
     problems = []
     for run in checks:
@@ -160,7 +267,7 @@ def run(db_path: str, *, disk_path: str = "/", tmp: str | None = None,
     """Check, clean up once if the disk is low, check again; owner messages
     for new problems (at most once a day each)."""
     now = now or datetime.now(timezone.utc)
-    problems = check(disk_path, tmp)
+    problems = check(disk_path, tmp, now)
     cleaned = 0
     if any(p.name in {"disk_low", "tmp_leftovers"} for p in problems):
         for cleanup in cleanups if cleanups is not None else [lambda: clean_own_tmp(tmp)]:
@@ -168,7 +275,7 @@ def run(db_path: str, *, disk_path: str = "/", tmp: str | None = None,
                 cleaned += cleanup()
             except Exception:  # noqa: BLE001 - a failed cleanup must not break the tick
                 continue
-        problems = check(disk_path, tmp)
+        problems = check(disk_path, tmp, now)
     messages = []
     for problem in problems:
         if _should_alarm(db_path, problem.name, now):
