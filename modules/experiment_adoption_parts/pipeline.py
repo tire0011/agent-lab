@@ -28,7 +28,17 @@ from modules.redaction import (
     bounded_lines,
     sanitized_reason,
 )
+from modules.targeted_verification import (
+    FALLBACK_CHANGED_FILES_UNAVAILABLE,
+    FALLBACK_EMPTY_SUBSET,
+    TargetedSelection,
+    select_targeted_test_files,
+    targeted_run_is_vacuous,
+    targeted_test_command,
+    targeted_test_env,
+)
 from modules.test_run_log import global_heartbeat_bridge
+from modules.verification_env import build_verification_test_env
 from modules.verification_runner import run_verification_test_monitored
 
 from modules.experiment_adoption_parts.core import (
@@ -305,10 +315,62 @@ class PipelineMixin:
                         ci_status=ci.status,
                         reason=ci.reason,
                     )
-                test_command_template = _TEST_COMMANDS[_DEFAULT_TEST_COMMAND_KEY]
-                test_command = [part.format(python=self.experiment_service.test_python_executable) for part in test_command_template]
+                # #989: on the VM the local fallback runs the targeted subset of
+                # the integrated change, not the full suite; CI stays the gate.
+                verification_mode = "full"
+                subset_size: int | None = None
+                fallback_reason: str | None = None
+                targeted_env: dict[str, str] | None = None
+                try:
+                    integrated_changed = self._git_stdout(
+                        ["diff", "--name-only", "--no-renames", "HEAD"],
+                        str(integration_path), elog,
+                    ).split()
+                    integrated_changed += self._git_stdout(
+                        ["ls-files", "--others", "--exclude-standard"],
+                        str(integration_path), elog,
+                    ).split()
+                    selection = select_targeted_test_files(integrated_changed, integration_path)
+                except Exception as exc:  # noqa: BLE001 - fall back to the full suite
+                    selection = TargetedSelection(
+                        (), f"{FALLBACK_CHANGED_FILES_UNAVAILABLE}: {type(exc).__name__}: {exc}"
+                    )
+                if selection.fallback_reason is not None:
+                    fallback_reason = selection.fallback_reason
+                    elog.info(
+                        "adoption", "targeted_tests_fallback",
+                        "Running the full local suite: no targeted subset could be computed",
+                        fallback_reason=fallback_reason,
+                    )
+                else:
+                    verification_mode = "targeted"
+                    subset_size = len(selection.test_files)
+                    elog.info(
+                        "adoption", "targeted_tests_selected",
+                        f"Running a targeted subset of {subset_size} test file(s) "
+                        "instead of the full suite on the VM",
+                        verification_mode=verification_mode,
+                        subset_size=subset_size,
+                        test_files=list(selection.test_files),
+                    )
+                if verification_mode == "targeted":
+                    test_command = [
+                        part.format(python=self.experiment_service.test_python_executable)
+                        for part in targeted_test_command(selection.test_files)
+                    ]
+                    # Bare test-module names resolve through tests/ on PYTHONPATH,
+                    # exactly as `unittest discover -s tests` loads them (#989).
+                    targeted_env = targeted_test_env(
+                        build_verification_test_env(), integration_path
+                    )
+                else:
+                    test_command_template = _TEST_COMMANDS[_DEFAULT_TEST_COMMAND_KEY]
+                    test_command = [part.format(python=self.experiment_service.test_python_executable) for part in test_command_template]
                 watchdog = self.experiment_service._get_test_watchdog_config()
-                expected_total = self.experiment_service._get_expected_test_total()
+                expected_total = (
+                    self.experiment_service._get_expected_test_total()
+                    if verification_mode == "full" else None
+                )
                 test_run = run_verification_test_monitored(
                     test_command,
                     cwd=str(integration_path),
@@ -316,12 +378,57 @@ class PipelineMixin:
                     restrict_privileges=True,
                     config=watchdog,
                     expected_total=expected_total,
+                    test_env=targeted_env,
                     # Same heartbeat propagation as experiment verification:
                     # one progress entry per watchdog tick in the global log,
                     # every per-test entry in the dedicated test log.
                     on_heartbeat=global_heartbeat_bridge(elog, "adoption"),
                 )
-                self.experiment_service._remember_test_total(test_run.tests_total)
+                if (
+                    verification_mode == "targeted"
+                    and test_run.exception is None
+                    and not test_run.timed_out
+                    and not test_run.process_died
+                    and targeted_run_is_vacuous(test_run.exit_code, test_run.tests_total)
+                ):
+                    # #989: a subset that collected no test verifies nothing (a
+                    # changed test file can hold only pytest-style bare
+                    # functions, which unittest does not collect; on Python >=
+                    # 3.12 that run even exits 5, on older versions 0). Its
+                    # exit code must not become a verdict, so fall back to the
+                    # full suite - exactly like experiment verification does.
+                    fallback_reason = (
+                        f"{FALLBACK_EMPTY_SUBSET}: targeted run collected 0 tests "
+                        f"(exit code {test_run.exit_code})"
+                    )
+                    elog.info(
+                        "adoption", "targeted_tests_fallback",
+                        "Targeted subset collected no tests; running the full local suite instead",
+                        fallback_reason=fallback_reason,
+                        subset_size=subset_size,
+                        exit_code=test_run.exit_code,
+                    )
+                    verification_mode = "full"
+                    subset_size = None
+                    targeted_env = None
+                    test_command_template = _TEST_COMMANDS[_DEFAULT_TEST_COMMAND_KEY]
+                    test_command = [
+                        part.format(python=self.experiment_service.test_python_executable)
+                        for part in test_command_template
+                    ]
+                    expected_total = self.experiment_service._get_expected_test_total()
+                    test_run = run_verification_test_monitored(
+                        test_command,
+                        cwd=str(integration_path),
+                        run_id=f"adoption-{experiment_id}",
+                        restrict_privileges=True,
+                        config=watchdog,
+                        expected_total=expected_total,
+                        test_env=None,
+                        on_heartbeat=global_heartbeat_bridge(elog, "adoption"),
+                    )
+                if verification_mode == "full":
+                    self.experiment_service._remember_test_total(test_run.tests_total)
                 test_exit_code = test_run.exit_code
                 test_output = test_run.output
                 verification_summary = f"local fallback integration tests passed (exit code {test_exit_code})"
@@ -337,6 +444,9 @@ class PipelineMixin:
                         stall_timeout_seconds=watchdog.stall_timeout_seconds,
                         safety_cap_seconds=watchdog.safety_cap_seconds,
                         test_log_path=test_run.test_log_path,
+                        verification_mode=verification_mode,
+                        subset_size=subset_size,
+                        fallback_reason=fallback_reason,
                         **(test_run.progress or {}),
                     )
                 elif test_run.process_died:
@@ -365,6 +475,9 @@ class PipelineMixin:
                         duration_ms=test_run.duration_ms,
                         exit_code=test_exit_code,
                         stdout=test_run.stdout, stderr=test_run.stderr,
+                        verification_mode=verification_mode,
+                        subset_size=subset_size,
+                        fallback_reason=fallback_reason,
                     )
 
             bounded_test_output = "\n".join(bounded_lines(test_output, max_lines=200))

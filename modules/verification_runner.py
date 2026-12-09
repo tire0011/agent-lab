@@ -356,7 +356,12 @@ def run_verification_test_monitored(
         parser.flush()
         stderr_text = parser.filtered_output
     stdout_text = "".join(stdout_chunks)
-    total_tests = parse_total_tests(stderr_text) or parse_total_tests(stdout_text)
+    # A reported "Ran 0 tests" is a real total (0), not a missing one: the `or`
+    # chain would drop it, and #989's vacuous-subset fallback depends on seeing
+    # the 0 on Python < 3.12, where that run exits 0 instead of 5.
+    total_tests = parse_total_tests(stderr_text)
+    if total_tests is None:
+        total_tests = parse_total_tests(stdout_text)
     tracker.set_total_tests(total_tests)
 
     exit_code = process.returncode
