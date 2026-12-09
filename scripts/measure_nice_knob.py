@@ -35,6 +35,9 @@ Failure handling (review of the first attempt):
   output write or the final winner tune) rolls llama-server back to the
   known safe baseline NICE=0 before the error is reported. The load cleanup
   runs before the rollback, so it also happens when the rollback fails.
+  A load cleanup failure aborts the measurement. When the bench or load
+  also failed, the cleanup failure is reported separately. Cleanup signals
+  the whole process group even when the load's main process already exited.
 - The output directory must be absent or empty, so a second run cannot mix
   its files with an earlier (possibly crashed) one; ``summary.json`` is
   written last and atomically, it is the "measurement completed" marker.
@@ -55,6 +58,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -122,38 +126,51 @@ def _write_atomic(path: Path, text: str) -> None:
 
 
 def _run_one(label: str, *, bench: BenchFn, load_start: LoadStartFn,
-             load_wait: LoadWaitFn, load_stop: LoadStopFn) -> tuple[dict[str, Any], int]:
-    """One bench with the load running next to it; returns (bench doc, load rc).
-
-    The load is stopped and reaped on every path that does not end with a
-    successful ``load_wait`` (and ``load_stop`` is idempotent, so calling it
-    after a finished load is harmless).
-    """
+             load_wait: LoadWaitFn, load_stop: LoadStopFn
+             ) -> tuple[dict[str, Any], int]:
+    """Run and validate one sample, always cleaning up the started load."""
     handle = load_start()
+    run_error = None
     try:
         rc, bench_out = bench(label)
         load_rc = load_wait(handle)
+        if load_rc != 0:
+            raise MeasurementError(
+                f"concurrent pytest load for '{label}' failed (exit {load_rc}); "
+                "the run is not valid under load and is not used")
+        if not bench_out.strip():
+            raise MeasurementError(f"bench '{label}' produced no output (exit {rc})")
+        try:
+            doc = json.loads(bench_out)
+        except json.JSONDecodeError as exc:
+            raise MeasurementError(f"bench '{label}' output is not JSON (exit {rc}): {exc}") from exc
+        if not isinstance(doc, dict):
+            raise MeasurementError(f"bench '{label}' output is not a JSON object (exit {rc})")
+        # bench_local_speed.py exits 1 when prompts failed; that is a measured
+        # result (counted as a regression by the 10 % rule). Any other nonzero
+        # exit without failed prompts in its JSON is an operational failure.
+        failed = ((doc.get("summary") or {}).get("all") or {}).get("failed") or 0
+        if rc != 0 and not failed:
+            raise MeasurementError(f"bench '{label}' failed (exit {rc}) without reporting failed prompts")
+        return doc, load_rc
+    except BaseException as exc:
+        run_error = exc
+        raise
     finally:
-        load_stop(handle)
-    if load_rc != 0:
-        raise MeasurementError(
-            f"concurrent pytest load for '{label}' failed (exit {load_rc}); "
-            "the run is not valid under load and is not used")
-    if not bench_out.strip():
-        raise MeasurementError(f"bench '{label}' produced no output (exit {rc})")
-    try:
-        doc = json.loads(bench_out)
-    except json.JSONDecodeError as exc:
-        raise MeasurementError(f"bench '{label}' output is not JSON (exit {rc}): {exc}") from exc
-    if not isinstance(doc, dict):
-        raise MeasurementError(f"bench '{label}' output is not a JSON object (exit {rc})")
-    # bench_local_speed.py exits 1 when prompts failed; that is a measured
-    # result (counted as a regression by the 10 % rule). Any other nonzero
-    # exit without failed prompts in its JSON is an operational failure.
-    failed = ((doc.get("summary") or {}).get("all") or {}).get("failed") or 0
-    if rc != 0 and not failed:
-        raise MeasurementError(f"bench '{label}' failed (exit {rc}) without reporting failed prompts")
-    return doc, load_rc
+        try:
+            load_stop(handle)
+        except Exception as exc:
+            if run_error is None:
+                raise
+            print(f"warning: stopping the concurrent load for '{label}' failed: "
+                  f"{type(exc).__name__}: {exc}", file=sys.stderr)
+        except BaseException:
+            # An interruption takes precedence, but the CLI must still report
+            # any earlier error because it only prints the interruption status.
+            if run_error is not None:
+                print(f"run '{label}' failed before cleanup was interrupted: "
+                      f"{type(run_error).__name__}: {run_error}", file=sys.stderr)
+            raise
 
 
 def _rollback(tune: TuneFn) -> str | None:
@@ -203,10 +220,12 @@ def run_measurement(*, url: str, nice_values: list[int], runs: int, out_dir: Pat
             samples: list[RunSample] = []
             for i in range(1, runs + 1):
                 label = f"nice={value} run={i}"
-                doc, load_rc = _run_one(label, bench=bench, load_start=load_start,
-                                        load_wait=load_wait, load_stop=load_stop)
+                doc, load_rc = _run_one(
+                    label, bench=bench, load_start=load_start,
+                    load_wait=load_wait, load_stop=load_stop)
                 doc["label"] = label
-                doc["concurrent_pytest"] = {"file": pytest_file, "returncode": load_rc}
+                doc["concurrent_pytest"] = {"file": pytest_file, "returncode": load_rc,
+                                            "load_stop_error": None}
                 _write_atomic(out_dir / f"nice-{value}-run-{i}.json",
                               json.dumps(doc, indent=2) + "\n")
                 samples.append(RunSample.from_bench_json(doc, pytest_returncode=load_rc))
@@ -292,27 +311,67 @@ def _subprocess_bench(bench_cmd: str, url: str) -> BenchFn:
     return bench
 
 
-def stop_process(proc: subprocess.Popen, *, grace: float = LOAD_STOP_GRACE_SECONDS) -> None:
-    """Terminate and reap ``proc`` and its process group (pytest may spawn
-    children). Idempotent: a process that already exited is only reaped."""
-    if proc.poll() is not None:
-        return
-    for sig, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, None)):
-        try:
-            os.killpg(proc.pid, sig)
-        except ProcessLookupError:
-            pass
-        except OSError:
-            # Not a group leader (or not ours): signal the process itself.
-            try:
-                proc.send_signal(sig)
-            except ProcessLookupError:
-                pass
-        try:
-            proc.wait(timeout=wait)
-            return
-        except subprocess.TimeoutExpired:
+def _signal_group(proc: subprocess.Popen, sig: int) -> bool:
+    """Signal the dedicated group, returning False if it has disappeared."""
+    try:
+        os.killpg(proc.pid, sig)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def _group_has_live_members(pgid: int) -> bool:
+    """Linux killpg(0) also finds groups containing only unreaped zombies."""
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdecimal():
             continue
+        try:
+            stat = (entry / "stat").read_bytes()
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # process exited during the scan
+        # The command name can contain spaces and parentheses.
+        state, _, group = stat.rsplit(b")", 1)[1].split()[:3]
+        if int(group) == pgid and state not in (b"Z", b"X"):
+            return True
+    return False
+
+
+def _wait_for_group(proc: subprocess.Popen, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while True:
+        leader_exited = proc.poll() is not None
+        if not _signal_group(proc, 0) or (
+            leader_exited and not _group_has_live_members(proc.pid)
+        ):
+            proc.poll()
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(0.05, remaining))
+
+
+def _kill_group(proc: subprocess.Popen) -> None:
+    _signal_group(proc, signal.SIGKILL)
+    if not _wait_for_group(proc, 5):
+        raise MeasurementError(f"live processes remain in load group {proc.pid} after SIGKILL")
+
+
+def stop_process(proc: subprocess.Popen, *, grace: float = LOAD_STOP_GRACE_SECONDS) -> None:
+    """Stop the dedicated load group and reap its leader, with bounded waits."""
+    try:
+        _signal_group(proc, signal.SIGTERM)
+        if not _wait_for_group(proc, grace):
+            _kill_group(proc)
+    except KeyboardInterrupt:
+        # A first interruption during cleanup skips the remaining grace period.
+        # Finish terminating the load before rolling back and reporting it.
+        try:
+            _kill_group(proc)
+        except Exception as exc:
+            print(f"warning: stopping interrupted load group {proc.pid} failed: "
+                  f"{type(exc).__name__}: {exc}", file=sys.stderr)
+        raise
 
 
 def _subprocess_load(load_cmd: str, pytest_file: str, cwd: Path,
