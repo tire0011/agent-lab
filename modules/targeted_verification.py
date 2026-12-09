@@ -55,6 +55,22 @@ FALLBACK_EMPTY_SUBSET = "empty_subset"
 FALLBACK_SCAN_FAILED = "scan_failed"
 FALLBACK_CHANGED_FILES_UNAVAILABLE = "changed_files_unavailable"
 
+#: unittest's exit code when no tests were collected at all. Python >= 3.12
+#: exits 5 for a "Ran 0 tests" run; older versions exit 0, so the zero-test
+#: total has to be checked as well (see :func:`targeted_run_is_vacuous`).
+UNITTEST_NO_TESTS_EXIT_CODE = 5
+
+
+def targeted_run_is_vacuous(exit_code: int | None, tests_total: int | None) -> bool:
+    """Whether a targeted subset run executed no test at all.
+
+    Such a run verifies nothing - a changed test file can legitimately hold
+    only pytest-style bare functions, which ``unittest`` does not collect - so
+    its exit code must never be read as a pass or a failure. The caller falls
+    back to the full suite instead.
+    """
+    return tests_total == 0 or exit_code == UNITTEST_NO_TESTS_EXIT_CODE
+
 # Test files larger than this are scanned with the regex fallback only; the AST
 # is exact but a huge generated file would slow the scan for nothing.
 _AST_MAX_BYTES = 2 * 1024 * 1024

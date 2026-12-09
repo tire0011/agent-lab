@@ -22,11 +22,13 @@ from modules.targeted_verification import (
     SHARED_INFRASTRUCTURE_FILES,
     SMOKE_TEST_FILES,
     TargetedSelection,
+    UNITTEST_NO_TESTS_EXIT_CODE,
     imported_module_names,
     is_shared_infrastructure,
     is_test_file,
     module_name_for_path,
     select_targeted_test_files,
+    targeted_run_is_vacuous,
     targeted_test_command,
     targeted_test_env,
     test_file_module as module_of_test_file,
@@ -344,6 +346,26 @@ class TestTargetedTestCommand(unittest.TestCase):
         selection = TargetedSelection((), f"{FALLBACK_CHANGED_FILES_UNAVAILABLE}: boom")
         self.assertTrue(selection.is_fallback)
         self.assertEqual(TargetedSelection(("tests/test_a.py",), None).test_files, ("tests/test_a.py",))
+
+
+class TestVacuousTargetedRun(unittest.TestCase):
+    """A targeted subset that collects no test must fall back to the full
+    suite, never read its exit code as a verdict (#989)."""
+
+    def test_no_tests_exit_code_is_5(self):
+        self.assertEqual(UNITTEST_NO_TESTS_EXIT_CODE, 5)
+
+    def test_zero_tests_total_is_vacuous_on_any_python(self):
+        # Python < 3.12 exits 0 after "Ran 0 tests"; >= 3.12 exits 5.
+        self.assertTrue(targeted_run_is_vacuous(0, 0))
+        self.assertTrue(targeted_run_is_vacuous(5, 0))
+        self.assertTrue(targeted_run_is_vacuous(5, None))
+
+    def test_real_subset_run_is_not_vacuous(self):
+        self.assertFalse(targeted_run_is_vacuous(0, 12))
+        self.assertFalse(targeted_run_is_vacuous(1, 12))
+        self.assertFalse(targeted_run_is_vacuous(0, None))
+        self.assertFalse(targeted_run_is_vacuous(None, None))
 
 
 if __name__ == "__main__":
