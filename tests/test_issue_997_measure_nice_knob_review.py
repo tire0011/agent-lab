@@ -1,24 +1,4 @@
-"""Review follow-up for #986 (#997): harden ``scripts/measure_nice_knob.py``.
-
-The review of PR #995 found two reliability gaps in the measurement harness,
-both fixed here:
-
-1. ``stop_process`` returned as soon as the main load process had exited,
-   without signalling its process group - pytest children still running
-   after a successful ``load_wait`` (or after a crash of the main process)
-   were left behind. It now signals the whole group via ``os.killpg`` even
-   when ``proc.poll() is not None`` and still reaps the main process.
-2. ``_run_one`` let a ``load_stop`` exception raised in the ``finally``
-   block replace the original bench/load error. The stop error is now
-   caught, logged to stderr and recorded as ``load_stop_error`` in the
-   run's ``concurrent_pytest`` metadata; the original error and the rollback
-   to NICE=0 are preserved.
-
-The third review point - running the measurement itself on the VM (three
-runs each with NICE=0 and NICE=-5 under concurrent pytest) and posting
-``report.md`` on #699 - needs the merged change plus VM access and is not
-part of this repo change.
-"""
+"""Process-group cleanup and error handling regressions for #997."""
 
 from __future__ import annotations
 
@@ -26,16 +6,19 @@ import contextlib
 import io
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from scripts import measure_nice_knob  # noqa: E402
 from scripts.measure_nice_knob import (  # noqa: E402
     SAFE_NICE,
     MeasurementError,
@@ -48,41 +31,92 @@ from tests.test_issue_986_nice_measurement import FakeWorld  # noqa: E402
 class StopProcessGroupTests(unittest.TestCase):
     """stop_process must signal the group even if the leader already exited."""
 
-    @staticmethod
-    def _alive(pid):
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return False
-        return True
+    def _start_group(self, *, leader_exits=False):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        pidfile = Path(tmp.name) / "child.pid"
+        child_script = """
+import os
+import signal
+import sys
+import time
+from pathlib import Path
 
-    @staticmethod
-    def _wait_dead(pid, timeout=5):
-        deadline = time.monotonic() + timeout
-        while StopProcessGroupTests._alive(pid) and time.monotonic() < deadline:
-            time.sleep(0.05)
-        return not StopProcessGroupTests._alive(pid)
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+Path(sys.argv[1]).write_text(str(os.getpid()))
+time.sleep(60)
+"""
+        proc = subprocess.Popen(
+            ["bash", "-c",
+             '"$1" -c "$2" "$3" & ' + ("exit 0" if leader_exits else "wait"),
+             "bash", sys.executable, child_script, str(pidfile)],
+            start_new_session=True,
+        )
+        self.addCleanup(stop_process, proc, grace=0)
+        deadline = time.monotonic() + 5
+        while not pidfile.exists() or not pidfile.read_text():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.01)
+        return proc, int(pidfile.read_text())
+
+    def _assert_child_exited(self, child):
+        try:
+            stat = Path(f"/proc/{child}/stat").read_bytes()
+        except FileNotFoundError:
+            return
+        self.assertIn(stat.rsplit(b")", 1)[1].split()[0], (b"Z", b"X"))
 
     def test_kills_children_that_outlived_the_main_process(self):
-        # bash backgrounds a sleep and exits immediately; the sleep stays in
-        # bash's process group. The old stop_process returned early here and
-        # the sleep survived.
-        with tempfile.TemporaryDirectory() as tmp:
-            pidfile = Path(tmp) / "child.pid"
-            proc = subprocess.Popen(
-                ["bash", "-c", f"sleep 60 & echo $! > {pidfile}"],
-                start_new_session=True)
-            deadline = time.monotonic() + 10
-            while not pidfile.exists() or not pidfile.read_text().strip():
-                self.assertLess(time.monotonic(), deadline)
-                time.sleep(0.05)
-            child = int(pidfile.read_text())
-            proc.wait(timeout=10)  # the main process is gone ...
-            self.assertIsNotNone(proc.poll())
-            self.assertTrue(self._alive(child), "test setup: child should be running")
-            stop_process(proc, grace=5)
-            self.assertIsNotNone(proc.returncode)  # still reaped
-            self.assertTrue(self._wait_dead(child), "child of the exited load survived")
+        proc, child = self._start_group(leader_exits=True)
+        self.assertEqual(proc.wait(timeout=5), 0)
+        stop_process(proc, grace=0.1)
+        self._assert_child_exited(child)
+        stop_process(proc, grace=0.1)
+
+    def test_escalates_when_leader_exits_during_grace(self):
+        proc, child = self._start_group()
+        self.assertIsNone(proc.poll())
+        stop_process(proc, grace=0.1)
+        self.assertEqual(proc.returncode, -signal.SIGTERM)
+        self._assert_child_exited(child)
+
+    def test_interrupt_during_grace_kills_group_and_propagates(self):
+        proc, child = self._start_group()
+        real_sleep = time.sleep
+        with patch.object(measure_nice_knob.time, "sleep") as sleep:
+            def interrupt_once(delay):
+                if sleep.call_count == 1:
+                    raise KeyboardInterrupt
+                real_sleep(delay)
+            sleep.side_effect = interrupt_once
+            with self.assertRaises(KeyboardInterrupt):
+                stop_process(proc)
+        self.assertIsNotNone(proc.returncode)
+        self._assert_child_exited(child)
+
+    def test_signalling_permission_error_propagates(self):
+        proc = subprocess.Popen(["true"], start_new_session=True)
+        proc.wait(timeout=5)
+        for denied_signal in (signal.SIGTERM, 0, signal.SIGKILL):
+            with self.subTest(denied_signal=denied_signal):
+                def killpg(pgid, sig):
+                    self.assertEqual(pgid, proc.pid)
+                    if sig == denied_signal:
+                        raise PermissionError("group access denied")
+                with patch.object(measure_nice_knob.os, "killpg", side_effect=killpg), \
+                     patch.object(measure_nice_knob, "_group_has_live_members", return_value=True):
+                    with self.assertRaisesRegex(PermissionError, "group access denied"):
+                        stop_process(proc, grace=0)
+
+    def test_live_group_after_kill_deadline_is_an_error(self):
+        proc = subprocess.Popen(["true"], start_new_session=True)
+        proc.wait(timeout=5)
+        with patch.object(measure_nice_knob.os, "killpg") as killpg, \
+             patch.object(measure_nice_knob, "_group_has_live_members", return_value=True), \
+             patch.object(measure_nice_knob.time, "monotonic", side_effect=[0, 0, 0, 5]):
+            with self.assertRaisesRegex(MeasurementError, "live processes remain"):
+                stop_process(proc, grace=0)
+        killpg.assert_any_call(proc.pid, signal.SIGKILL)
 
     def test_reaps_an_exited_leader_without_children_without_waiting(self):
         proc = subprocess.Popen(["true"], start_new_session=True)
@@ -136,7 +170,7 @@ class LoadStopErrorTests(unittest.TestCase):
 
     def test_stop_error_does_not_mask_the_bench_error_and_rolls_back(self):
         world = FakeWorld({0: 3.0, -5: 3.3})
-        self._failing_bench(world, -5, OSError("bench crashed"))
+        self._failing_bench(world, 0, OSError("bench crashed"), run=1)
         self._raising_load_stop(world, RuntimeError("stop blew up"))
         result, stderr = self._call(world)
         # The reported root cause is the bench error, not the stop error.
@@ -146,7 +180,7 @@ class LoadStopErrorTests(unittest.TestCase):
         # The stop error was logged separately.
         self.assertIn("stop blew up", stderr)
         # Rollback semantics are intact.
-        self.assertEqual(world.tunes(), [0, -5, SAFE_NICE])
+        self.assertEqual(world.tunes(), [0, SAFE_NICE])
         self.assertTrue(result.rolled_back)
         self.assertIsNone(result.rollback_error)
         self.assertEqual(world.running_loads, set())
@@ -167,21 +201,44 @@ class LoadStopErrorTests(unittest.TestCase):
         self.assertEqual(world.tunes(), [0, SAFE_NICE])
         self.assertEqual(world.running_loads, set())
 
-    def test_stop_error_on_a_successful_run_is_recorded_not_fatal(self):
+    def test_stop_error_on_a_successful_sample_aborts_and_rolls_back(self):
         world = FakeWorld({0: 3.0, -5: 3.3})
         self._raising_load_stop(world, RuntimeError("stop blew up"))
-        summary, stderr = self._call(world)
-        # The measurement still completes and decides normally.
-        self.assertIsInstance(summary, dict)
-        self.assertTrue(summary["verdict"]["keep"])
-        self.assertIn("stop blew up", stderr)
-        self.assertEqual(world.running_loads, set())
-        # Every run file records the stop error in its metadata.
-        for value in ("0", "-5"):
-            for i in (1, 2, 3):
-                doc = json.loads((self.out / f"nice-{value}-run-{i}.json").read_text())
-                self.assertEqual(doc["concurrent_pytest"]["returncode"], 0)
-                self.assertIn("stop blew up", doc["concurrent_pytest"]["load_stop_error"])
+        result, _ = self._call(world)
+        self.assertIsInstance(result, MeasurementError)
+        self.assertIn("stop blew up", str(result))
+        self.assertTrue(result.rolled_back)
+        self.assertEqual(world.tunes(), [0, SAFE_NICE])
+        self.assertEqual(list(self.out.iterdir()), [])
+
+    def test_stop_error_does_not_mask_nonzero_returncodes(self):
+        for load_rc, expected in ((7, "concurrent pytest load"), (0, "bench 'nice=0 run=1'")):
+            with self.subTest(load_rc=load_rc):
+                world = FakeWorld({0: 3.0, -5: 3.3})
+                world.bench = lambda label: (8, "{}")
+                world.load_wait = lambda handle: load_rc
+                self._raising_load_stop(world, RuntimeError("stop blew up"))
+                result, stderr = self._call(world)
+                self.assertIsInstance(result, MeasurementError)
+                self.assertIn(expected, str(result))
+                self.assertIn(f"exit {load_rc or 8}", str(result))
+                self.assertIn("stop blew up", stderr)
+                self.assertTrue(result.rolled_back)
+
+    def test_interrupt_during_cleanup_aborts_and_rolls_back(self):
+        for bench_fails in (False, True):
+            with self.subTest(bench_fails=bench_fails):
+                world = FakeWorld({0: 3.0, -5: 3.3})
+                if bench_fails:
+                    self._failing_bench(world, 0, OSError("bench crashed"), run=1)
+                self._raising_load_stop(world, KeyboardInterrupt("signal 15"))
+                result, stderr = self._call(world)
+                self.assertIsInstance(result, KeyboardInterrupt)
+                self.assertIsNone(result.rollback_error)
+                self.assertEqual(world.tunes(), [0, SAFE_NICE])
+                self.assertEqual(list(self.out.iterdir()), [])
+                if bench_fails:
+                    self.assertIn("bench crashed", stderr)
 
     def test_clean_runs_record_a_null_load_stop_error(self):
         world = FakeWorld({0: 3.0, -5: 3.3})

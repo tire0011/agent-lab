@@ -624,10 +624,10 @@ class RealProcessCleanupTests(unittest.TestCase):
     @staticmethod
     def _alive(pid):
         try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
+            stat = Path(f"/proc/{pid}/stat").read_bytes()
+        except FileNotFoundError:
             return False
-        return True
+        return stat.rsplit(b")", 1)[1].split()[0] not in (b"Z", b"X")
 
     def test_stop_process_kills_the_group_and_reaps(self):
         with tempfile.TemporaryDirectory() as tmp:
