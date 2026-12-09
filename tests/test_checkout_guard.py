@@ -97,6 +97,26 @@ class GuardTests(unittest.TestCase):
         self.assertRegex(worker.status, r"NoNewPrivs:[ \t]+1")
         self.assertEqual(worker_command(command), command)
 
+    @unittest.skipUnless(sys.platform == "linux", "Linux privilege restriction")
+    def test_guard_scope_is_restored_after_failed_start_or_interruption(self):
+        command = [sys.executable, "-c", "print('started')"]
+
+        class ProbeWorker(FakeWorker):
+            def run(self, *args, **kwargs):
+                subprocess.run(worker_command(command), check=True, capture_output=True)
+                return super().run(*args, **kwargs)
+
+        worker = ProbeWorker()
+        with mock.patch("modules.coding_worker.SETPRIV", str(self.wt / "missing-setpriv")):
+            with self.assertRaises(FileNotFoundError):
+                self.run_guarded(worker)
+            self.assertIs(worker_command(command), command)
+        with mock.patch.object(worker, "run", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_guarded(worker)
+        self.assertIs(worker_command(command), command)
+        self.assertTrue(self.run_guarded(worker).success)
+
     def test_writing_into_the_deployed_checkout_fails_the_run_and_is_stashed(self):
         result = self.run_guarded(FakeWorker(write_to=self.repo))
         self.assertFalse(result.success)

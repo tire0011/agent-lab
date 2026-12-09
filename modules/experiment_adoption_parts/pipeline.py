@@ -313,6 +313,7 @@ class PipelineMixin:
                     test_command,
                     cwd=str(integration_path),
                     run_id=f"adoption-{experiment_id}",
+                    restrict_privileges=True,
                     config=watchdog,
                     expected_total=expected_total,
                     # Same heartbeat propagation as experiment verification:

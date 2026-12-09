@@ -45,6 +45,9 @@ BASE_ENV_PASSTHROUGH: frozenset[str] = frozenset(
 )
 
 
+SETPRIV = "/usr/bin/setpriv"
+
+
 _experiment_worker = ContextVar("experiment_worker", default=False)
 
 
@@ -59,9 +62,9 @@ def restrict_experiment_worker():
 
 
 def unprivileged_command(command: list[str]) -> list[str]:
-    # Linux descendants inherit no_new_privs, including Bash and test probes.
+    """Prevent privilege gains in Linux experiment subprocesses and descendants."""
     if sys.platform == "linux":
-        return ["/usr/bin/setpriv", "--no-new-privs", "--", *command]
+        return [SETPRIV, "--no-new-privs", "--", *command]
     return command
 
 

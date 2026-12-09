@@ -130,6 +130,11 @@ class LlamaServerHealthTests(unittest.TestCase):
         llama.start()
         self.addCleanup(llama.stop)
         self.now = datetime(2026, 12, 8, 15, 0, tzinfo=timezone.utc)
+        self.boot_id = self.root / "boot-id"
+        self.boot_id.write_text("test-boot")
+        boot = mock.patch.object(host_health, "BOOT_ID", self.boot_id)
+        boot.start()
+        self.addCleanup(boot.stop)
 
     def run_check(self, props, *, recent=0, **kwargs):
         kwargs.setdefault("now", self.now)
@@ -163,7 +168,9 @@ class LlamaServerHealthTests(unittest.TestCase):
     def test_recent_restart_query_uses_boot_unit_message_id_and_bounded_window(self):
         with mock.patch.object(host_health, "_journal_readable", return_value=True), \
                 mock.patch.object(host_health.subprocess, "run") as process:
-            process.return_value.stdout = "Scheduled restart job\n" * 5
+            process.return_value.stdout = "1765206000.123456 host systemd[1]: Scheduled restart job\n" * 5
+            process.return_value.stdout += "                     message continuation\n"
+            process.return_value.stderr = ""
             self.assertEqual(host_health._recent_llama_restarts("llama-server", self.now), 5)
         command = process.call_args.args[0]
         self.assertIn("--boot", command)
@@ -185,7 +192,27 @@ class LlamaServerHealthTests(unittest.TestCase):
         # entries; empty must be None so the NRestarts fallback can run.
         with mock.patch.object(host_health, "_journal_readable", return_value=True), \
                 mock.patch.object(host_health.subprocess, "run") as process:
-            process.return_value.stdout = ""
+            for stdout, stderr in (
+                ("", ""),
+                ("-- No entries --\n", "No journal files were opened due to insufficient permissions."),
+            ):
+                with self.subTest(stdout=stdout, stderr=stderr):
+                    process.return_value.stdout = stdout
+                    process.return_value.stderr = stderr
+                    self.assertIsNone(host_health._recent_llama_restarts("llama-server", self.now))
+
+    def test_no_entries_is_confirmed_by_current_boot_system_journal_access(self):
+        no_entries = subprocess.CompletedProcess([], 0, "-- No entries --\n", "")
+        manager_entry = subprocess.CompletedProcess([], 0, '{"_PID":"1"}\n', "")
+        with mock.patch.object(host_health, "_journal_readable", return_value=True), \
+                mock.patch.object(host_health.subprocess, "run") as process:
+            process.side_effect = [no_entries, manager_entry]
+            self.assertEqual(host_health._recent_llama_restarts("llama-server", self.now), 0)
+            self.assertIn("_PID=1", process.call_args.args[0])
+            self.assertIn("--boot", process.call_args.args[0])
+            process.side_effect = [no_entries, no_entries]
+            self.assertIsNone(host_health._recent_llama_restarts("llama-server", self.now))
+            process.side_effect = [no_entries, subprocess.TimeoutExpired("journalctl", 15)]
             self.assertIsNone(host_health._recent_llama_restarts("llama-server", self.now))
 
     def test_a_failed_journal_query_is_unknown(self):
@@ -197,14 +224,49 @@ class LlamaServerHealthTests(unittest.TestCase):
                 mock.patch.object(host_health.subprocess, "run", side_effect=OSError("no journalctl")):
             self.assertIsNone(host_health._recent_llama_restarts("llama-server", self.now))
 
-    def test_an_unknown_recent_count_lets_the_nrestarts_fallback_run(self):
-        # Crash-looping but the journal is unreadable/empty: recent is None,
-        # so the cumulative NRestarts fallback flags it instead of missing it.
-        result = self.run_check({"LoadState": "loaded", "ActiveState": "failed",
-                                 "NRestarts": "137", "StateChangeTimestamp": "Mon 2026-12-08 14:59:00 UTC"},
-                                recent=None)
-        self.assertEqual([p.name for p in result.blocking], ["llama_server_crashloop"])
-        self.assertIn("137 automatic restarts", result.messages[0])
+    def counter_check(self, count, minutes=0, *, state="active", recent=None):
+        return self.run_check({
+            "LoadState": "loaded", "ActiveState": state, "NRestarts": str(count),
+            "StateChangeTimestamp": "Tue 2026-12-08 14:59:00 UTC",
+        }, recent=recent, now=self.now + timedelta(minutes=minutes))
+
+    def test_active_crash_loop_uses_recent_counter_growth_and_repeats_safely(self):
+        self.assertEqual(self.counter_check(137, recent=0).problems, [])
+        self.assertEqual(self.counter_check(139, 5).problems, [])
+        self.assertEqual(self.counter_check(142, 15, recent=0).problems, [])
+        self.assertEqual(self.counter_check(142, 16).blocking[0].name, "llama_server_crashloop")
+        repeated = self.counter_check(142, 16)
+        self.assertEqual(repeated.blocking[0].name, "llama_server_crashloop")
+        self.assertEqual(repeated.messages, [])
+        self.assertEqual(self.counter_check(143, 16).blocking[0].name, "llama_server_crashloop")
+        self.assertEqual(self.counter_check(143, 36).problems, [])
+
+    def test_old_restarts_preserve_inactivity_grace_with_or_without_journal(self):
+        self.assertEqual(self.counter_check(137, state="inactive", recent=0).problems, [])
+        self.assertEqual(self.counter_check(137, 1, state="inactive").problems, [])
+        self.assertEqual(self.counter_check(137, 12, state="inactive").blocking[0].name,
+                         "llama_server_down")
+
+    def test_counter_reset_and_reboot_discard_observations(self):
+        self.counter_check(2)
+        self.counter_check(0, 5)
+        self.assertEqual(self.counter_check(4, 10).problems, [])
+        self.boot_id.write_text("another-boot")
+        self.assertEqual(self.counter_check(137, 15).problems, [])
+
+    def test_failed_sample_insert_rolls_back_pruning_and_retry_recovers(self):
+        self.counter_check(2)
+        self.counter_check(4, 5)
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("""
+                CREATE TRIGGER reject_sample BEFORE INSERT ON host_restart_samples
+                BEGIN SELECT RAISE(ABORT, 'interrupted sample'); END
+            """)
+        self.assertEqual(self.counter_check(9, 21).problems, [])
+        with sqlite3.connect(self.db) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM host_restart_samples").fetchone(), (2,))
+            conn.execute("DROP TRIGGER reject_sample")
+        self.assertEqual(self.counter_check(9, 21).blocking[0].name, "llama_server_crashloop")
 
     def test_an_active_server_with_unknown_recent_count_and_old_restarts_is_no_problem(self):
         # NRestarts is cumulative and does not reset on recovery; with the

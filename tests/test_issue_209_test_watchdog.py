@@ -332,10 +332,34 @@ class MonitoredRunTests(unittest.TestCase):
     def test_experiment_verification_cannot_gain_privileges(self):
         result = run_verification_test_monitored(
             ["cat", "/proc/self/status"], cwd=str(self.log_dir), run_id="probe-privileges",
-            config=FAST, test_log_dir=self.log_dir,
+            config=FAST, test_log_dir=self.log_dir, restrict_privileges=True,
         )
         self.assertEqual(result.exit_code, 0)
         self.assertRegex(result.stdout, r"NoNewPrivs:[ \t]+1")
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux privilege restriction")
+    def test_only_experiment_verification_needs_setpriv(self):
+        def run(*command, restricted=False):
+            return run_verification_test_monitored(
+                command, cwd=str(self.log_dir), run_id="retry-privileges",
+                config=FAST, test_log_dir=self.log_dir, restrict_privileges=restricted,
+            )
+
+        parent_status = Path("/proc/self/status").read_text()
+        expected = next(line for line in parent_status.splitlines() if line.startswith("NoNewPrivs:"))
+        with patch("modules.coding_worker.SETPRIV", str(self.log_dir / "missing-setpriv")):
+            failed = run("cat", "/proc/self/status", restricted=True)
+            self.assertIsInstance(failed.exception, FileNotFoundError)
+            self.assertIn("missing-setpriv", failed.stderr)
+            for _ in range(2):
+                ordinary = run("cat", "/proc/self/status")
+                self.assertEqual(ordinary.exit_code, 0)
+                self.assertIn(expected, ordinary.stdout.splitlines())
+        crashed = run("sh", "-c", "echo partial; kill -KILL $$", restricted=True)
+        self.assertIsNone(crashed.exit_code)
+        self.assertIn("killed by signal 9", crashed.stderr)
+        self.assertIn("partial", crashed.stdout)
+        self.assertEqual(run("true", restricted=True).exit_code, 0)
 
     def test_progressing_suite_runs_far_past_the_stall_timeout(self):
         """Six tests, each shorter than the stall timeout, total longer than
