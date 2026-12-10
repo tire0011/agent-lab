@@ -155,20 +155,34 @@ def parse_changed_paths(diff: str) -> set[str] | None:
     (Git quotes unusual paths; a path with a space splits ambiguously) makes
     the whole result ``None``, so a caller can never run a subset that
     silently misses a changed file.
+
+    The paths themselves come from the public ``timing_check.changed_paths``
+    (#1008), which reads the ``diff --git`` headers and the ``+++`` side. The
+    strict line check here guards it: it must find exactly the same header
+    and ``+++`` paths, otherwise (a refactor of ``timing_check`` changed what
+    it extracts, or a line ending such as ``\\r`` splits the two parsers) the
+    result is ``None`` and the caller runs the full suite. ``---`` lines,
+    which ``timing_check`` does not read, add the old side of a plain
+    unified diff (a deletion without a ``diff --git`` header).
     """
-    paths: set[str] = set()
+    header_paths: set[str] = set()
+    old_side: set[str] = set()
     for line in diff.splitlines():
         if line.startswith("diff --git "):
             match = _STRICT_HEADER.match(line)
             if match is None:
                 return None
-            paths.update(match.groups())
+            header_paths.update(match.groups())
         elif line.startswith(("--- ", "+++ ")):
             match = _FILE_LINE.match(line)
             if match is None:
                 return None
             if match.group(1):
-                paths.add(match.group(1))
+                (old_side if line.startswith("---") else header_paths).add(match.group(1))
+    public = timing_check.changed_paths(diff)
+    if not isinstance(public, (set, frozenset)) or set(public) != header_paths:
+        return None
+    paths = set(public) | old_side
     return paths or None
 
 
