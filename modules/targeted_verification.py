@@ -62,10 +62,12 @@ SMOKE_TESTS: tuple[str, ...] = (
     "tests/test_issue_356_tick_timer_setup.py",
 )
 
-#: A change to any path starting with one of these prefixes steers every test
-#: run, so a targeted subset would not be representative: fall back to the
-#: full suite. The ``endswith`` match covers the same files in subdirectories
-#: (``tests/conftest.py``, ``live_tests/conftest.py``).
+#: A change to any path containing one of these entries as a whole path
+#: component steers every test run, so a targeted subset would not be
+#: representative: fall back to the full suite. Besides the repo root
+#: (``pyproject.toml``, ``requirements/...``) this also covers the same names
+#: in subdirectories (``tests/conftest.py``, ``live_tests/conftest.py``,
+#: ``foo/modules/run_store``); see ``is_shared_infrastructure`` (#1008).
 SHARED_INFRASTRUCTURE_PREFIXES: tuple[str, ...] = (
     "conftest.py",
     "sitecustomize.py",
@@ -117,10 +119,25 @@ class Selection:
 
 
 def is_shared_infrastructure(path: str) -> bool:
-    """Whether a repo-relative changed path steers every test run."""
-    normalized = str(PurePosixPath(path))
+    """Whether a repo-relative changed path steers every test run.
+
+    A path matches when an entry of ``SHARED_INFRASTRUCTURE_PREFIXES``
+    appears in it as a whole path component: at the repo root
+    (``pyproject.toml``), as a leading directory (``requirements/base.txt``),
+    or as a component in a subdirectory (``tests/conftest.py``,
+    ``foo/modules/run_store``). The match is on component boundaries only, so
+    ``requirements2/x.txt`` or ``myrequirements/x.txt`` do not match.
+
+    Matching in subdirectories goes beyond a root-only prefix list, but it
+    only ever causes an extra full-suite fallback, never an unrepresentative
+    subset, so it is kept deliberately (#1008).
+    """
+    normalized = "/" + str(PurePosixPath(path))
     return any(
-        normalized.startswith(prefix) or ("/" + prefix) in ("/" + normalized)
+        normalized == "/" + prefix
+        or normalized.startswith("/" + prefix + "/")
+        or normalized.endswith("/" + prefix)
+        or ("/" + prefix + "/") in normalized
         for prefix in SHARED_INFRASTRUCTURE_PREFIXES
     )
 
@@ -238,7 +255,7 @@ def scan_test_tree(repo: str | os.PathLike[str]) -> dict[str, set[str]]:
 
 
 def _importers(changed: str, tree: dict[str, set[str]]) -> set[str]:
-    modules = timing_check._module_names(changed)
+    modules = timing_check.module_names(changed)
     return {
         test for test, imports in tree.items()
         if any(name == module or name.startswith(module + ".") for name in imports for module in modules)
