@@ -174,7 +174,12 @@ class LatestRestartLookupTests(unittest.TestCase):
         self.assertEqual((status, ts), ("found", 1765290000.123456))
         argv = run.call_args.args[0]
         self.assertIn(f"MESSAGE_ID={host_health.SYSTEMD_RESTART_SCHEDULED}", argv)
-        self.assertIn("--boot", argv)
+        # #1001: the lookup spans all boots within the restart window, not
+        # just the current boot, so a restart before a reboot is found too.
+        self.assertNotIn("--boot", argv)
+        since = (NOW - host_health.LLAMA_RESTART_WINDOW).timestamp()
+        self.assertIn(f"--since=@{since:.0f}", argv)
+        self.assertIn(f"--until=@{NOW.timestamp():.0f}", argv)
 
     def test_no_entries(self):
         self.assertEqual(self.run_lookup("-- No entries --\n")[0], ("none", None))

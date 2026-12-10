@@ -9,6 +9,8 @@ Run on the production VM as the Nexus user. Records, as one JSON report:
 2. That ``modules/host_health._recent_llama_restarts`` really finds the
    llama-server restart journal entries for the Nexus user (live journalctl,
    no mocks), and that the llama tune state lives under /var/lib/nexus/llama.
+   The fallback restart lookup spans all boots within LLAMA_RESTART_WINDOW
+   (#1001), so a restart before the current boot is still detectable.
 3. The actual health tick cadence from the recorded ``host_health_ticks``
    samples, to confirm the 20-minute LLAMA_RESTART_WINDOW still covers it
    (a wider gap can hide a crash loop from the NRestarts fallback, #994).
@@ -136,13 +138,19 @@ def skipped_worker_smoke() -> dict:
 # --- 2a. llama-server restart journal --------------------------------------
 
 def latest_llama_restart(service: str, now: datetime) -> tuple[str, float | None]:
-    """The newest scheduled-restart journal entry of *service* in this boot.
+    """The newest scheduled-restart journal entry of *service* within the
+    LLAMA_RESTART_WINDOW, across all boots (#1001).
 
-    Returns ``("found", unix_ts)``, ``("none", None)`` when the journal has no
-    such entry, or ``("error", None)`` when the query itself failed.
+    Searching only the current boot (``--boot``) stays ``none`` after a reboot
+    until a new restart happens, so the lookup spans every boot but only inside
+    the window the detector itself covers. Returns ``("found", unix_ts)``,
+    ``("none", None)`` when the journal has no such entry, or ``("error",
+    None)`` when the query itself failed.
     """
-    command = ["journalctl", "--system", "--boot", "--no-pager", "--output=short-unix",
-               f"--until=@{now.timestamp():.0f}", f"--unit={service}.service",
+    since = (now - host_health.LLAMA_RESTART_WINDOW).timestamp()
+    command = ["journalctl", "--system", "--no-pager", "--output=short-unix",
+               f"--since=@{since:.0f}", f"--until=@{now.timestamp():.0f}",
+               f"--unit={service}.service",
                "--lines=1", f"MESSAGE_ID={host_health.SYSTEMD_RESTART_SCHEDULED}"]
     try:
         done = subprocess.run(command, env={**os.environ, "LC_ALL": "C"},
@@ -168,9 +176,9 @@ def journal_report(now: datetime, *, user: str | None = None,
 
     ``passed`` only for a positive match as the Nexus user: either restarts
     inside the current window, or - on a quiet host - the detector replayed at
-    the newest restart entry of this boot finds it. A readable journal without
-    any restart entry is ``incomplete``; a restart entry the detector misses
-    is ``failed``.
+    the newest restart entry within the window (across all boots, #1001) finds
+    it. A readable journal without any restart entry is ``incomplete``; a
+    restart entry the detector misses is ``failed``.
     """
     user = user or current_user()
     report: dict[str, Any] = {
@@ -202,7 +210,8 @@ def journal_report(now: datetime, *, user: str | None = None,
     if lookup == "none":
         # Readable, but nothing to match: not a confirmation (#994 review).
         report.update(outcome=INCOMPLETE, status="no_matching_entries",
-                      detail="no llama-server restart entry in this boot; rerun after one")
+                      detail="no llama-server restart entry within the window across all "
+                             "boots; rerun after one")
         return report
     at = datetime.fromtimestamp(stamp + 1, tz=timezone.utc)
     replay = host_health._recent_llama_restarts(service, at)
