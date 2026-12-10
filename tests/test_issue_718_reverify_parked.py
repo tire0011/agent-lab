@@ -195,7 +195,10 @@ class ReverifyParkedTests(unittest.TestCase):
     def test_verifier_routes_soft_findings_to_the_reviewer(self) -> None:
         self._parked_feature_branch()
         reverify_parked("exp", service=self.service, issue_is_open=lambda _n: True)
-        self.assertEqual(self.service.verify_kwargs, [{"soft_findings_to_reviewer": True}])
+        self.assertEqual(
+            self.service.verify_kwargs,
+            [{"soft_findings_to_reviewer": True, "verification_kind": "reverification"}],
+        )
 
     def test_rebases_onto_fetched_origin_main_not_stale_local_main(self) -> None:
         self._parked_feature_branch()

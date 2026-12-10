@@ -170,6 +170,21 @@ run continues for as long as tests keep starting and finishing.
   ends `needs_review` with the classification in
   `baseline_test_classifications_json`; a test that passes on base, or whose
   base run shows nothing about it, is a `regression` and keeps the old outcome.
+- `NEXUS_TARGETED_VERIFICATION` (default on; only `0` turns it off) - targeted
+  local verification (#989). When the VM verifies locally (GitHub CI
+  unavailable) or re-verifies a parked experiment, it runs only the
+  `tests/test*.py` files selected by `modules.targeted_verification` from all
+  paths changed since the experiment's base commit (committed and uncommitted):
+  changed tests, tests importing a changed module, plus a smoke set. They run
+  as explicit paths through the same unittest loader as `unittest discover -s
+  tests -v`, so test IDs and the watchdog stream are unchanged; zero collected
+  tests is exit 5. The full suite runs as before when the switch is `0`, a
+  custom test command is configured, or the selection falls back
+  (`shared_infrastructure`, `parse_error`, `unmapped_change`, `unsafe_tree`,
+  `empty_selection`, `no_base_commit`, `diff_unavailable`). Each local run logs
+  one `verification_subset` event (`subset_size`, `fallback_reason`,
+  `runtime_seconds`). A subset run never updates the remembered full-suite
+  test total. The GitHub CI `unittest` check stays the merge gate.
 - `NEXUS_TIMING_CHECK` (default on; only `0` turns it off, and then there is
   no second run) - slow-machine check (#681, #689). Once the normal tests are
   green (locally or on GitHub CI), `modules.timing_check.affected_tests` picks

@@ -336,8 +336,13 @@ def reverify_parked(
                     # findings go to the reviewer at adoption (#519), not to a
                     # hard needs_review stop.
                     options = {"abort_on_test_stall": True} if isolated else {}
+                    # The local test run selects its subset against
+                    # ``base_commit_sha`` (= main_sha above), i.e. the whole
+                    # rebased main..branch change (#989 part 2); the kind
+                    # labels its one ``verification_subset`` event.
                     result = service._verify(
-                        experiment_id, str(worktree), soft_findings_to_reviewer=True, **options,
+                        experiment_id, str(worktree), soft_findings_to_reviewer=True,
+                        verification_kind="reverification", **options,
                     )
                 except HungTest:
                     raise

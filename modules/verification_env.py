@@ -140,6 +140,10 @@ def build_verification_test_env(base_env: Mapping[str, str] | None = None) -> di
     env["NEXUS_LOG_RETENTION"] = "0"
     # Nor start the outlook (outlook).
     env["NEXUS_OUTLOOK"] = "0"
+    # A test that drives ``_verify`` in a throwaway repo runs its suite in full,
+    # as under pytest where tests/conftest.py assigns the same (#989 part 2):
+    # under unittest discovery conftest.py does not execute.
+    env["NEXUS_TARGETED_VERIFICATION"] = "0"
     run_tmp = new_test_tmp_dir()
     for name in ("TMPDIR", "TEMP", "TMP"):
         env[name] = str(run_tmp)

@@ -193,6 +193,13 @@ os.environ["LOCAL_MODEL_STREAM"] = "0"
 os.environ["NEXUS_TIMING_CHECK"] = "0"
 # Its local repair (#711) would call the real llama-server; its tests opt in.
 os.environ["NEXUS_TIMING_LOCAL_REPAIR"] = "0"
+# The targeted verification subset (#989 part 2) is on by default in
+# production verification. Suite tests drive ``_verify`` against throwaway
+# repositories whose new test files hold no unittest-collectable test, so a
+# subset run collects zero tests - exit 0 on Python <= 3.11, but exit 5
+# (no tests ran) on 3.12+. Run the full suite here; the wiring tests opt in.
+# Assigned, not setdefault: a shell that exports it must not change results.
+os.environ["NEXUS_TARGETED_VERIFICATION"] = "0"
 
 # The tick's host check (modules/host_health) would look at - and on low disk
 # clean - this machine's own temp dir. Tests of the check call it directly.

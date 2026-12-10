@@ -99,6 +99,8 @@ class VerificationEnvSecretExclusionTests(unittest.TestCase):
         self.assertEqual(built.pop("NEXUS_WEEKLY_REVIEW"), "0")
         self.assertEqual(built.pop("NEXUS_LOG_RETENTION"), "0")
         self.assertEqual(built.pop("NEXUS_OUTLOOK"), "0")
+        # #989 part 2: nested verifications inside the suite run in full.
+        self.assertEqual(built.pop("NEXUS_TARGETED_VERIFICATION"), "0")
         run_tmp = {built.pop(name) for name in ("TMPDIR", "TEMP", "TMP")}
         self.assertEqual(len(run_tmp), 1)  # one own temp dir per run
         self.assertEqual(built, {
