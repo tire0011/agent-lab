@@ -345,8 +345,9 @@ def _owner_is_dead(host: str, pid: int, started: str) -> bool:
     return actual is None or actual != started
 
 
-def _acquire_global_lease(conn: sqlite3.Connection, duration: float) -> GlobalLease | None:
-    """Acquire the one replay lease, reclaiming only an expired, provably dead owner."""
+def _acquire_global_lease(conn: sqlite3.Connection, duration: float, *,
+                          recover_dead_owner: bool = False) -> GlobalLease | None:
+    """Acquire the replay lease. Explicit retries can reclaim a proven-dead owner immediately."""
     token = uuid.uuid4().hex
     host, pid = socket.gethostname(), os.getpid()
     started = _process_started(pid)
@@ -361,7 +362,7 @@ def _acquire_global_lease(conn: sqlite3.Connection, duration: float) -> GlobalLe
             expired = str(row["lease_expires_at"]) <= _iso(now)
             dead = _owner_is_dead(str(row["owner_host"]), int(row["owner_pid"]),
                                   str(row["owner_started"]))
-            if not (expired and dead):
+            if not (dead and (expired or recover_dead_owner)):
                 conn.execute("COMMIT")
                 return None
             orphan = str(row["worktree_path"]) if row["worktree_path"] else None

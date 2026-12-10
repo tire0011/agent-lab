@@ -21,11 +21,19 @@ the base commit, then the case's merged tests run and the normal
 ``local_replay_units`` row is written with ``host='home-gpu'``. The PC only
 drafts text; Nexus applies the edit and the tests decide. Unanswered jobs write
 no row; a malformed reply writes a format-failure row, as the VM path does.
+
+``--arm off|on`` (#1017, part 1 of #707) runs the SR-grammar probe arm: it sets
+``NEXUS_LOCAL_SR_GRAMMAR=0``/``1`` for the duration of the run only and labels
+the rows with the variant ``sr_off``/``sr_on``. Other seeds append ``_s<seed>``.
+``--resume`` skips units with a scored row for the selected arm and seed,
+so a run interrupted by a tick or a reboot can continue where it stopped.
+:func:`modules.sr_grammar_probe.compare` compares the two arms' rows.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import logging
@@ -44,6 +52,7 @@ if str(ROOT) not in sys.path:
 from modules import home_gpu  # noqa: E402
 from modules import local_shadow_replay as lsr  # noqa: E402
 from modules import local_shadow_replay_hunks as lsh  # noqa: E402
+from modules import sr_grammar  # noqa: E402
 from modules.home_gpu import jobs as home_gpu_jobs  # noqa: E402
 from modules.home_gpu.collect import _ensure_schema as _ensure_home_gpu_schema  # noqa: E402
 from modules.home_gpu.collect import collect_replies  # noqa: E402
@@ -55,18 +64,6 @@ logger = logging.getLogger(__name__)
 KIND = "hunk_replay"
 HOST_VM = lsh.HOST_VM
 HOST_HOME_GPU = lsh.HOST_HOME_GPU
-
-#: Appended to the micro-task prompt: the PC answers in one shot, so it must
-#: return the edit as SEARCH/REPLACE blocks, not prose.
-REPLY_INSTRUCTIONS = (
-    "\n\nReply with the edit only, as SEARCH/REPLACE blocks for the file named above "
-    "(<<<<<<< SEARCH / ======= / >>>>>>> REPLACE), no explanation."
-)
-
-CASE_SUBMITTING = "submitting"
-CASE_SUBMITTED = "submitted"
-CASE_FALLBACK = "fallback"
-CASE_COLLECTED = "collected"
 
 # The case table lives next to the replay tables; created on demand so a
 # database whose schema predates #858 works too. Individual statements on
@@ -556,6 +553,173 @@ def collect_home_gpu_hunks(
         conn.close()
 
 
+# ---- SR grammar probe arms (#1017, part 1 of #707) ---------------------------
+
+#: Variant label per ``--arm``: the two arms of the #707 probe.
+ARM_VARIANTS = {"off": "sr_off", "on": "sr_on"}
+#: ``NEXUS_LOCAL_SR_GRAMMAR`` value per ``--arm``, set only inside the run.
+ARM_ENV_VALUES = {"off": "0", "on": "1"}
+#: Keep the canonical arm labels for the default seed.
+DEFAULT_SEED = 42
+
+
+@contextlib.contextmanager
+def _arm_environment(arm: str):
+    """Set ``NEXUS_LOCAL_SR_GRAMMAR`` for *arm* for the run only.
+
+    The previous value (or its absence) is restored afterwards, even when the
+    run raises, so the probe never leaks its arm into the surrounding process.
+    """
+    name = sr_grammar.ENV_SR_GRAMMAR
+    old = os.environ.get(name)
+    os.environ[name] = ARM_ENV_VALUES[arm]
+    try:
+        yield
+    finally:
+        if old is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = old
+
+
+def stored_unit_keys(db_path: str, experiment_id: str, variant: str, *,
+                     host: str = HOST_VM) -> set[tuple[str, str]]:
+    """The ``(file, symbol)`` pairs that have a scored row for the seed-specific variant."""
+    conn = init_db(db_path)
+    try:
+        return {(str(row[0]), str(row[1])) for row in conn.execute(
+            "SELECT file, symbol FROM local_replay_units "
+            "WHERE experiment_id=? AND prompt_variant=? AND host=? AND status=?",
+            (experiment_id, variant, host, lsh.UNIT_SCORED),
+        )}
+    finally:
+        conn.close()
+
+
+def pending_cases(experiment_id: str, *, repo_root: str, db_path: str, variant: str,
+                  host: str = HOST_VM, resume: bool = False) -> dict[str, list[dict[str, Any]]]:
+    """The hunk cases of *experiment_id*, split into ``todo`` and ``done``.
+
+    Without *resume* every case is todo. With *resume* a case is ``done`` when
+    its (experiment_id, file, symbol) has a scored row for this variant and seed.
+    """
+    cases = resolve_cases(experiment_id, repo_root=repo_root, db_path=db_path)
+    if not resume:
+        return {"todo": cases, "done": []}
+    done_keys = stored_unit_keys(db_path, experiment_id, variant, host=host)
+    todo, done = [], []
+    for case in cases:
+        unit = case["unit"]
+        (done if (unit.file, unit.symbol) in done_keys else todo).append(case)
+    return {"todo": todo, "done": done}
+
+
+class _SeededReplayClient(lsr._UsageCountingClient):
+    def __init__(self, seed: int):
+        super().__init__(timeout=min(lsr.offline_local_call_timeout_seconds(), lsh.unit_timeout_seconds()))
+        self.seed = seed
+
+    async def chat_completion(self, messages, temperature=0.0, max_tokens=1024, **kwargs):
+        kwargs["seed"] = self.seed
+        return await super().chat_completion(messages, temperature, max_tokens, **kwargs)
+
+
+def replay_unit(experiment_id: str, unit: lsh.HunkUnit, *, variant: str, repo_root: str,
+                db_path: str, seed: int | None = None) -> dict[str, Any]:
+    """Return the requested unit's row, or its execution status if no score was written."""
+    key = (unit.file, unit.symbol)
+    summary = lsh.replay_hunks(
+        experiment_id, repo_root=repo_root, db_path=db_path, variant=variant,
+        unit_key=key, client=_SeededReplayClient(seed) if seed is not None else None,
+    )
+    if summary is None:
+        return {"status": "busy"}
+    for row in summary["units"]:
+        if (row["file"], row["symbol"]) == key:
+            if row["status"] != lsh.UNIT_RUNNING or not summary["error"]:
+                return row
+            break
+    return {"status": "error", "error": summary["error"] or "unit row was not written"}
+
+
+def run_arm(
+    experiment_ids: list[str],
+    *,
+    arm: str | None = None,
+    seed: int = DEFAULT_SEED,
+    resume: bool = False,
+    db_path: str = DEFAULT_DB_PATH,
+    repo_root: str = str(ROOT),
+    variant: str | None = None,
+    host: str = HOST_VM,
+    runner: Callable[..., Any] | None = None,
+    max_units: int | None = None,
+) -> dict[str, Any]:
+    """Run one SR-grammar probe arm (#1017): the runner is called per todo unit only.
+
+    With *arm* ``off``/``on`` the run executes inside :func:`_arm_environment`,
+    so ``NEXUS_LOCAL_SR_GRAMMAR`` is ``0``/``1`` while the runner runs and the
+    previous value is restored afterwards; the variant label is ``sr_off``/
+    ``sr_on``. With *resume* every unit that already has a scored row for this variant
+    and seed is skipped and reported under ``done``.
+    """
+    if arm is not None and arm not in ARM_VARIANTS:
+        raise ValueError(f"arm must be one of {sorted(ARM_VARIANTS)}, got {arm!r}")
+    variant = ARM_VARIANTS.get(arm or "") or variant or lsr.prompt_variant()
+    if arm is not None and seed != DEFAULT_SEED:
+        variant = f"{variant}_s{seed}"
+    if arm is None and seed != DEFAULT_SEED:
+        raise ValueError("a custom seed requires an arm")
+    if host != HOST_VM and runner is None:
+        raise ValueError("the default arm runner only supports the VM host")
+    run = runner or replay_unit
+    report: dict[str, Any] = {"arm": arm, "variant": variant, "seed": seed if arm is not None else None,
+                              "resume": bool(resume), "host": host, "experiments": []}
+    environment = _arm_environment(arm) if arm is not None else contextlib.nullcontext()
+    with environment:
+        for experiment_id in experiment_ids:
+            entry: dict[str, Any] = {"experiment_id": experiment_id, "units": [], "done": []}
+            report["experiments"].append(entry)
+            try:
+                pending = pending_cases(experiment_id, repo_root=repo_root, db_path=db_path,
+                                        variant=variant, host=host, resume=resume)
+            except Exception as exc:  # noqa: BLE001 - one bad experiment must not stop the others
+                logger.warning("sr grammar probe: %s: %s", experiment_id, exc)
+                entry["error"] = f"{type(exc).__name__}: {exc}"
+                continue
+            for case in pending["todo"][:max_units]:
+                unit = case["unit"]
+                record = {"experiment_id": experiment_id, "file": unit.file, "symbol": unit.symbol}
+                entry["units"].append(record)
+                try:
+                    summary = run(experiment_id, unit, variant=variant, repo_root=repo_root,
+                                  db_path=db_path, seed=seed if arm is not None else None)
+                    result = summary or {}
+                    record["status"] = result.get("status", "error")
+                    if result.get("error"):
+                        record["error"] = result["error"]
+                except Exception as exc:  # noqa: BLE001 - one bad unit must not stop the others
+                    logger.warning("sr grammar probe: %s %s:%s failed: %s",
+                                   experiment_id, unit.file, unit.symbol, exc)
+                    record["status"] = "error"
+                    record["error"] = f"{type(exc).__name__}: {exc}"
+            entry["done"] = [{"experiment_id": experiment_id, "file": case["unit"].file,
+                              "symbol": case["unit"].symbol} for case in pending["done"]]
+    return report
+
+#: Appended to the micro-task prompt: the PC answers in one shot, so it must
+#: return the edit as SEARCH/REPLACE blocks, not prose.
+REPLY_INSTRUCTIONS = (
+    "\n\nReply with the edit only, as SEARCH/REPLACE blocks for the file named above "
+    "(<<<<<<< SEARCH / ======= / >>>>>>> REPLACE), no explanation."
+)
+
+CASE_SUBMITTING = "submitting"
+CASE_SUBMITTED = "submitted"
+CASE_FALLBACK = "fallback"
+CASE_COLLECTED = "collected"
+
+
 # ---- CLI -----------------------------------------------------------------------
 
 def _default_mailbox_dir() -> str | None:
@@ -580,7 +744,21 @@ def main(argv: list[str] | None = None) -> int:
                         help="write the mailbox job file without committing/pushing it")
     parser.add_argument("--max-units", type=int, default=None,
                         help="vm mode: at most this many new units per experiment")
+    parser.add_argument("--arm", choices=tuple(ARM_VARIANTS), default=None,
+                        help="SR grammar probe arm (#1017): set NEXUS_LOCAL_SR_GRAMMAR=0/1 for "
+                             "this run only and label the rows sr_off/sr_on")
+    parser.add_argument("--resume", action="store_true",
+                        help="skip scored units for this variant and seed")
+    parser.add_argument("--seed", type=int, default=DEFAULT_SEED,
+                        help="generation seed for the arm run (default: %(default)s)")
     args = parser.parse_args(argv)
+
+    if args.seed != DEFAULT_SEED and args.arm is None:
+        parser.error("--seed requires --arm")
+    if (args.arm is not None or args.resume) and (args.collect or args.via != HOST_VM):
+        parser.error("--arm and --resume are only supported for VM replay")
+    if args.max_units is not None and args.max_units < 0:
+        parser.error("--max-units must be nonnegative")
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 
@@ -603,6 +781,17 @@ def main(argv: list[str] | None = None) -> int:
             args.experiments, db_path=args.db_path, repo_root=args.repo_root,
             mailbox_dir=args.mailbox_dir, variant=args.variant, deadline_s=args.deadline_s,
             commit=not args.no_commit,
+        )
+        print(json.dumps(report, indent=2, default=str))
+        return 0
+
+    if args.arm is not None or args.resume:
+        if not args.experiments:
+            parser.error("--arm/--resume need at least one experiment id")
+        report = run_arm(
+            args.experiments, arm=args.arm, seed=args.seed, resume=args.resume,
+            db_path=args.db_path, repo_root=args.repo_root, variant=args.variant,
+            max_units=args.max_units,
         )
         print(json.dumps(report, indent=2, default=str))
         return 0
