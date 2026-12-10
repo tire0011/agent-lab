@@ -17,6 +17,12 @@ LLAMA_RESTART_WINDOW, so a tick gap wider than the window can hide an active
 crash loop when the journal is unreadable. Every health check is therefore
 recorded, and a gap beyond the window is reported as a non-blocking
 health_tick_gap problem (the owner hears about it at most once a day).
+
+2026-12-10 (#1001, review follow-up for #994): a gap that crosses a boot-id
+change (VM reboot, planned downtime, first tick after a deploy) is expected,
+not a blind spot - after a reboot the journal and the NRestarts counter start
+fresh anyway. health_tick_gap warnings therefore ignore gaps between ticks
+recorded under different boot ids; gaps inside one boot still warn.
 """
 
 from __future__ import annotations
@@ -51,6 +57,8 @@ LLAMA_CRASH_RESTARTS = 5
 LLAMA_RESTART_WINDOW = timedelta(minutes=20)  # Covers the 15-minute tick cadence.
 # #994: health-tick cadence is recorded so a gap wider than LLAMA_RESTART_WINDOW
 # - under which the NRestarts fallback can miss a crash loop - is visible.
+# #1001: gaps that cross a boot-id change (reboot, planned downtime) are
+# expected and never warn.
 HEALTH_TICK_RETENTION = timedelta(days=8)
 SYSTEMD_RESTART_SCHEDULED = "5eb03494b6584870a536b337290809b3"
 BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
@@ -251,19 +259,41 @@ def _recent_counter_growth(db_path: str, service: str, now: datetime, count: int
         return 0
 
 
+def _ensure_health_tick_table(conn: sqlite3.Connection) -> None:
+    """Create host_health_ticks with its boot_id column, migrating older
+    databases whose table predates the column (#1001)."""
+    conn.execute("CREATE TABLE IF NOT EXISTS host_health_ticks "
+                 "(observed REAL PRIMARY KEY, boot_id TEXT)")
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(host_health_ticks)")}
+    if "boot_id" not in columns:
+        conn.execute("ALTER TABLE host_health_ticks ADD COLUMN boot_id TEXT")
+
+
 def _record_health_tick(db_path: str, now: datetime) -> float | None:
-    """Record this health check; seconds since the previous one (None on the
-    first tick or when the store cannot be written). Never raises."""
+    """Record this health check; seconds since the previous tick (None on the
+    first tick or when the store cannot be written). Never raises.
+
+    #1001: None is also returned when the previous tick was recorded under a
+    different boot id - a gap across a reboot is expected, so it must not
+    raise a health_tick_gap warning. Rows migrated from before the boot_id
+    column have NULL there and count as a different boot (one quiet tick
+    after an upgrade, never a false alarm).
+    """
     try:
+        boot_id = BOOT_ID.read_text().strip()
         stamp = now.timestamp()
         cutoff = (now - HEALTH_TICK_RETENTION).timestamp()
         with closing(sqlite3.connect(db_path, timeout=1)) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
-            conn.execute("CREATE TABLE IF NOT EXISTS host_health_ticks (observed REAL PRIMARY KEY)")
-            latest, = conn.execute("SELECT MAX(observed) FROM host_health_ticks").fetchone()
+            _ensure_health_tick_table(conn)
+            latest = conn.execute(
+                "SELECT observed, boot_id FROM host_health_ticks ORDER BY observed DESC LIMIT 1"
+            ).fetchone()
             conn.execute("DELETE FROM host_health_ticks WHERE observed < ?", (cutoff,))
-            conn.execute("INSERT OR IGNORE INTO host_health_ticks VALUES (?)", (stamp,))
-            return None if latest is None else stamp - latest
+            conn.execute("INSERT OR IGNORE INTO host_health_ticks VALUES (?, ?)", (stamp, boot_id))
+            if latest is None or latest[1] != boot_id:
+                return None
+            return stamp - latest[0]
     except (OSError, sqlite3.Error):
         return None
 
