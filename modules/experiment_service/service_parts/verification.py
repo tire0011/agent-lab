@@ -26,7 +26,7 @@ from modules.implementation_dispatch import run_dispatch
 from modules.review_size_stats import DiffSize, parse_numstat
 from modules.redaction import redact_outbound
 from modules.run_store import get_setting, replace_failure_triage, set_setting
-from modules.targeted_verification import select_tests
+from modules.targeted_verification import is_discoverable_test, select_tests
 from modules.test_run_log import global_heartbeat_bridge
 from modules import gate_self_repair as gate_self_repair_module
 from modules import timing_check as timing_check_module
@@ -90,23 +90,45 @@ def targeted_verification_enabled() -> bool:
     return os.environ.get(TARGETED_VERIFICATION_ENV_VAR, "1").strip() != "0"
 
 
-def _with_selected_paths(test_command: list[str], paths: list[str]) -> list[str]:
-    """Add the selected test *paths* to a test command as explicit selectors.
+# Fallback reasons the service adds to the selector's own (modules.targeted_verification).
+SUBSET_FALLBACK_DISABLED = "disabled"  # NEXUS_TARGETED_VERIFICATION=0
+SUBSET_FALLBACK_UNSUPPORTED_COMMAND = "unsupported_command"  # a configured custom command
+SUBSET_FALLBACK_NO_BASE_COMMIT = "no_base_commit"
+SUBSET_FALLBACK_DIFF_UNAVAILABLE = "diff_unavailable"
+SUBSET_FALLBACK_SELECTION_ERROR = "selection_error"
 
-    A pytest-style command takes them as trailing paths. ``unittest discover``
-    cannot - a trailing positional would override its start directory - so for
-    a discover command each selected test file is passed as a ``-k`` module
-    pattern instead, keeping discovery (and the usual test ids) intact.
+# The targeted run: the same loader, start/top-level directory, runner and
+# verbosity as ``python -m unittest discover -s tests -v``, restricted to the
+# explicit test paths in argv. The test IDs, the ``-v`` stream the watchdog
+# parses and the "Ran N tests" summary therefore match the full suite exactly.
+# Inline (``-c``), so it never depends on a file in the checkout under test.
+# Zero tests run (and none skipped) is exit 5, never a pass - on every Python.
+_TARGETED_UNITTEST_SOURCE = """\
+import os, sys, unittest
+suite = unittest.TestSuite()
+for path in sys.argv[1:]:
+    start, name = os.path.split(path)
+    suite.addTests(unittest.TestLoader().discover(start, pattern=name, top_level_dir=start))
+runner = unittest.TextTestRunner(verbosity=2, warnings=None if sys.warnoptions else "default")
+result = runner.run(suite)
+if result.testsRun == 0 and not result.skipped:
+    sys.exit(5)
+sys.exit(0 if result.wasSuccessful() else 1)
+"""
+
+
+def targeted_test_command(python: str, paths: list[str]) -> list[str]:
+    """The production test command for a targeted run over explicit *paths*.
+
+    Every path must be a ``tests/test*.py`` file the full suite discovers;
+    anything else raises, so a caller can never run a file outside the suite.
     """
-    if "discover" not in test_command:
-        return [*test_command, *paths]
-    selectors: list[str] = []
+    if not paths:
+        raise ValueError("a targeted run needs at least one test path")
     for path in paths:
-        module = PurePosixPath(path).with_suffix("").as_posix().replace("/", ".")
-        if module.startswith("tests."):
-            module = module[len("tests."):]
-        selectors.extend(["-k", module])
-    return [*test_command, *selectors]
+        if not is_discoverable_test(path):
+            raise ValueError(f"not a test file of the full suite: {path!r}")
+    return [python, "-c", _TARGETED_UNITTEST_SOURCE, *paths]
 
 
 # #711: one local repair attempt for a drift-only timing-check failure.
@@ -1463,22 +1485,104 @@ class VerificationMixin:
         )
         return remaining, fixed_files, (diff_stat, diff_text)
 
-    def _targeted_subset(
-        self, diff: str, worktree_path: str,
-    ) -> tuple[list[str], str | None]:
-        """``(test_paths, fallback_reason)`` for a targeted local test run (#989 part 2).
+    def _uses_default_test_command(self) -> bool:
+        """Whether the local run is the built-in ``unittest discover`` suite.
 
-        Empty paths with a ``fallback_reason`` mean the full suite must run
-        because the subset cannot be trusted; empty paths with ``None`` mean
-        targeted verification is switched off (``NEXUS_TARGETED_VERIFICATION=0``)
-        and the full suite runs exactly as before.
+        Only that invocation has a targeted equivalent; a configured custom
+        command (a benchmark, another runner) always runs exactly as given.
+        """
+        default = _TEST_COMMANDS.get(_DEFAULT_TEST_COMMAND_KEY)
+        return self.test_command is None or list(self.test_command) == default
+
+    def _targeted_changed_paths(
+        self, base_commit: str, worktree_path: str, elog: ExperimentLogger,
+    ) -> list[str]:
+        """Every path differing from *base_commit*, committed or not (#989).
+
+        Staged in a throwaway index like :meth:`_verification_diff`, so new
+        files count too - but against the experiment base rather than ``HEAD``,
+        so work an experiment already committed is included. ``-z`` keeps
+        unusual paths (spaces, quotes, non-ASCII) lossless. Raises when the
+        complete list cannot be obtained.
+        """
+        with tempfile.TemporaryDirectory(prefix="experiment-git-index-") as index_dir:
+            index_env = dict(os.environ)
+            index_env["GIT_INDEX_FILE"] = str(Path(index_dir) / "index")
+
+            def git(args: list[str]) -> subprocess.CompletedProcess:
+                return _run_git(
+                    args, cwd=worktree_path, env=index_env, elog=elog, phase="verifying",
+                )
+
+            git(["read-tree", "HEAD"]).check_returncode()
+            git(["add", "-A"]).check_returncode()
+            proc = git(["diff", "--cached", "--name-only", "--no-renames", "-z", base_commit])
+            proc.check_returncode()
+        return [path for path in str(proc.stdout).split("\0") if path]
+
+    def _plan_test_subset(
+        self, experiment_id: str, worktree_path: str, elog: ExperimentLogger,
+    ) -> tuple[list[str], str | None]:
+        """``(test_paths, fallback_reason)`` for a local test run (#989 part 2).
+
+        Non-empty paths: run exactly those via :func:`targeted_test_command`.
+        Empty paths: run the configured full suite unchanged; the reason says
+        why (``disabled`` for the kill switch). Never raises.
         """
         if not targeted_verification_enabled():
-            return [], None
-        selection = select_tests(diff, worktree_path)
+            return [], SUBSET_FALLBACK_DISABLED
+        if not self._uses_default_test_command():
+            return [], SUBSET_FALLBACK_UNSUPPORTED_COMMAND
+        try:
+            base_commit = self.get_experiment(experiment_id).base_commit_sha
+        except Exception:  # noqa: BLE001 - no subset without a known base
+            base_commit = None
+        if not base_commit:
+            return [], SUBSET_FALLBACK_NO_BASE_COMMIT
+        try:
+            changed = self._targeted_changed_paths(base_commit, worktree_path, elog)
+        except Exception as exc:  # noqa: BLE001 - an incomplete diff runs the full suite
+            elog.warning(
+                "verifying", "verification_subset_diff_failed",
+                "Could not list the changed paths against the experiment base; "
+                "running the full suite", exc=exc,
+            )
+            return [], SUBSET_FALLBACK_DIFF_UNAVAILABLE
+        try:
+            selection = select_tests(None, worktree_path, changed_paths=changed)
+        except Exception:  # noqa: BLE001 - the selector already falls back; belt and braces
+            return [], SUBSET_FALLBACK_SELECTION_ERROR
         if selection.is_fallback:
-            return [], selection.fallback_reason
-        return list(selection.tests), None
+            return [], str(selection.fallback_reason)
+        paths = list(selection.tests)
+        if not paths or not all(is_discoverable_test(path) for path in paths):
+            return [], SUBSET_FALLBACK_SELECTION_ERROR
+        return paths, None
+
+    @staticmethod
+    def _log_verification_subset(
+        elog: ExperimentLogger,
+        subset_paths: list[str],
+        fallback_reason: str | None,
+        runtime_seconds: float,
+        verification_kind: str,
+        completed: bool,
+    ) -> None:
+        """The one ``verification_subset`` event of a local test run (#989)."""
+        elog.info(
+            "verifying", "verification_subset",
+            (
+                f"Ran {len(subset_paths)} selected test file(s)" if subset_paths
+                else f"Ran the full suite ({fallback_reason})"
+            ) + ("" if completed else "; the test runner raised"),
+            subset_size=len(subset_paths),
+            # "" (not None) for a targeted run, so the field is always present.
+            fallback_reason=fallback_reason or "",
+            runtime_seconds=round(max(0.0, runtime_seconds), 3),
+            verification_kind=verification_kind,
+            tests=", ".join(subset_paths),
+            completed=completed,
+        )
 
     def _verify(
         self,
@@ -1491,6 +1595,7 @@ class VerificationMixin:
         soft_findings_to_reviewer: bool | None = None,
         abort_on_test_stall: bool = False,
         allow_timing_model_calls: bool = True,
+        verification_kind: str = "verification",
     ) -> Experiment:
         if elog is None:
             elog = self.get_experiment_logger(experiment_id)
@@ -1645,13 +1750,18 @@ class VerificationMixin:
                 test_output = f"{test_output}\n{ci_failure_detail}"
         else:
             watchdog = self._get_test_watchdog_config()
-            expected_total = self._get_expected_test_total()
-            # #989 part 2: on the VM, run only the selected test subset -
+            # #989 part 2: on the VM, run only the selected test files -
             # unless the kill switch is set or the selection falls back to
-            # the full suite.
-            subset_paths, subset_fallback = self._targeted_subset(full_diff, worktree_path)
-            if subset_paths:
-                test_command = _with_selected_paths(test_command, subset_paths)
+            # the full suite, which then runs exactly as configured.
+            subset_paths, subset_fallback = self._plan_test_subset(
+                experiment_id, worktree_path, elog,
+            )
+            targeted_run = bool(subset_paths)
+            if targeted_run:
+                test_command = targeted_test_command(self.test_python_executable, subset_paths)
+            # The remembered total is the full suite's; a subset neither uses
+            # nor overwrites it, so progress stays honest for the next full run.
+            expected_total = None if targeted_run else self._get_expected_test_total()
             elog.info(
                 "verifying", "local_tests_fallback_started",
                 "Running local verification because matching GitHub CI was unavailable",
@@ -1669,31 +1779,29 @@ class VerificationMixin:
                 expected_total_tests=expected_total,
             )
             subset_started = time.monotonic()
-            test_run = run_verification_test_monitored(
-                test_command,
-                cwd=worktree_path,
-                run_id=experiment_id,
-                restrict_privileges=True,
-                config=watchdog,
-                expected_total=expected_total,
-                tests_only_progress=abort_on_test_stall,
-                # Publishing the test heartbeat into this experiment's log keeps the global Nexus
-                # heartbeat alive during a long suite; per-test entries stay in the dedicated test log.
-                on_heartbeat=global_heartbeat_bridge(elog, "verifying"),
-                on_process=lambda process: self._track_process(experiment_id, process),
-            )
-            # One event per local verification/re-verification run (#989 part 2):
-            # how many paths the subset had, why (or whether) it fell back, and
-            # how long the run took.
-            elog.info(
-                "verifying", "verification_subset",
-                f"Verification ran {len(subset_paths)} selected test path(s)"
-                + (f"; full suite because {subset_fallback}" if subset_fallback else ""),
-                subset_size=len(subset_paths),
-                # "" (not None) so the field is always present in the event.
-                fallback_reason=subset_fallback or "",
-                runtime_seconds=round(time.monotonic() - subset_started, 3),
-            )
+            subset_completed = False
+            try:
+                test_run = run_verification_test_monitored(
+                    test_command,
+                    cwd=worktree_path,
+                    run_id=experiment_id,
+                    restrict_privileges=True,
+                    config=watchdog,
+                    expected_total=expected_total,
+                    tests_only_progress=abort_on_test_stall,
+                    # Publishing the test heartbeat into this experiment's log keeps the global Nexus
+                    # heartbeat alive during a long suite; per-test entries stay in the dedicated test log.
+                    on_heartbeat=global_heartbeat_bridge(elog, "verifying"),
+                    on_process=lambda process: self._track_process(experiment_id, process),
+                )
+                subset_completed = True
+            finally:
+                # Exactly one event per local verification/re-verification run
+                # (#989 part 2), also when the runner raises.
+                self._log_verification_subset(
+                    elog, subset_paths, subset_fallback,
+                    time.monotonic() - subset_started, verification_kind, subset_completed,
+                )
             if abort_on_test_stall and test_run.stalled:
                 test_id = test_run.aborted_test_id
                 reason = test_id or "no active unittest reported"
@@ -1709,7 +1817,8 @@ class VerificationMixin:
             test_exit_code = test_run.exit_code
             test_output = test_run.output
             test_timed_out = test_run.timed_out
-            self._remember_test_total(test_run.tests_total)
+            if not targeted_run:
+                self._remember_test_total(test_run.tests_total)
 
             baseline_classifications = self._classify_failures_against_base(
                 experiment_id, worktree_path, test_run, elog,
