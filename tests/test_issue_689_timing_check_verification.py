@@ -74,8 +74,12 @@ class TimingCheckVerificationTests(unittest.TestCase):
         )
         quality.start()
         self.addCleanup(quality.stop)
-        # The local repair (#711) is tested in its own file.
-        repair = patch.dict("os.environ", {"NEXUS_TIMING_LOCAL_REPAIR": "0"})
+        # The local repair (#711) and the targeted subset (#989 part 2) are
+        # tested in their own files; keep them out of the timing-check tests.
+        repair = patch.dict(
+            "os.environ",
+            {"NEXUS_TIMING_LOCAL_REPAIR": "0", "NEXUS_TARGETED_VERIFICATION": "0"},
+        )
         repair.start()
         self.addCleanup(repair.stop)
 
