@@ -11,12 +11,13 @@ did not cover the same units.
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import os
 import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -256,6 +257,147 @@ class TestArmEnvironment:
                                          repo_root=str(ROOT), runner=runner)
         assert os.environ.get(sr_grammar.ENV_SR_GRAMMAR) is None
         assert report["experiments"][0]["units"][0]["status"] == "error"
+
+
+def test_unscored_units_are_missing_even_when_both_arms_have_rows():
+    scored = row("exp1", "pkg/a.py", "a")
+    interrupted = dict(row("exp1", "pkg/b.py", "b"), status="running")
+    failed = dict(interrupted, status="error")
+    verdict = compare([scored, interrupted], [scored, failed])
+    assert verdict.verdict == VERDICT_INCOMPLETE
+    assert verdict.missing_units == ["exp1:pkg/b.py:b"]
+    assert verdict.unit_pass_rate_off == verdict.unit_pass_rate_on == 1
+
+
+def test_resume_isolated_by_seed(tmp_path, monkeypatch):
+    db_path = _fixture_db(tmp_path, variant="sr_off")
+    _fixture_db(tmp_path, variant="sr_off_s7", done=("b",))
+    monkeypatch.setattr(hunk_replay, "resolve_cases", lambda *a, **kw: _fake_cases("a", "b"))
+    runner = MagicMock(return_value={"status": "scored"})
+    report = hunk_replay.run_arm(["exp1"], arm="off", seed=7, resume=True,
+                                db_path=db_path, runner=runner)
+    runner.assert_called_once()
+    assert runner.call_args.args[1].symbol == "a"
+    assert runner.call_args.kwargs["seed"] == 7
+    assert report["variant"] == "sr_off_s7"
+    assert [unit["symbol"] for unit in report["experiments"][0]["done"]] == ["b"]
+
+
+def test_seed_reaches_chat_completion():
+    complete = AsyncMock(return_value={"choices": [{"message": {"content": "stub"}}]})
+    with patch.object(hunk_replay.lsr._UsageCountingClient, "chat_completion", complete):
+        assert asyncio.run(hunk_replay._SeededReplayClient(7).complete("stub")) == "stub"
+    assert complete.call_args.kwargs["seed"] == 7
+
+
+@pytest.fixture
+def stub_replay(tmp_path, monkeypatch):
+    lsh, lsr = hunk_replay.lsh, hunk_replay.lsr
+    cases = _fake_cases("a", "b")
+    monkeypatch.setattr(hunk_replay, "resolve_cases", lambda *a, **kw: cases)
+    monkeypatch.setattr(lsr, "_load", lambda *a: (
+        {"base_commit_sha": "base", "goal": "goal"},
+        {"integrated_commit_sha": "new", "experiment_commit_sha": "new"},
+    ))
+    monkeypatch.setattr(lsr, "merged_range", lambda *a: ("old", "new"))
+    monkeypatch.setattr(lsr, "_git", lambda *a: SimpleNamespace(stdout="summary"))
+    monkeypatch.setattr(lsr, "merged_test_changes", lambda *a: [])
+    monkeypatch.setattr(lsr, "_create_worktree", MagicMock(return_value=str(tmp_path)))
+    monkeypatch.setattr(lsr, "remove_worktree", lambda *a: None)
+    monkeypatch.setattr(lsh, "hunk_units", lambda *a: [case["unit"] for case in cases])
+    monkeypatch.setattr(lsh, "unit_test_files", lambda *a: [])
+    score = MagicMock(return_value=lsh.UnitOutcome(status="scored"))
+    monkeypatch.setattr(lsh, "_score_unit", score)
+    return score
+
+
+def test_real_runner_resumes_after_interrupt_and_scoring_error(tmp_path, monkeypatch, stub_replay):
+    db_path = _fixture_db(tmp_path, variant="sr_on", done=())
+    monkeypatch.setenv(sr_grammar.ENV_SR_GRAMMAR, "previous")
+    opts = {"arm": "on", "resume": True, "db_path": db_path}
+    stub_replay.side_effect = [hunk_replay.lsh.UnitOutcome(status="scored"), KeyboardInterrupt()]
+    with pytest.raises(KeyboardInterrupt):
+        hunk_replay.run_arm(["exp1"], **opts)
+    assert os.environ[sr_grammar.ENV_SR_GRAMMAR] == "previous"
+
+    conn = sqlite3.connect(db_path)
+    assert conn.execute("SELECT symbol, status FROM local_replay_units ORDER BY symbol").fetchall() == [
+        ("a", "scored"), ("b", "running"),
+    ]
+    with conn:
+        conn.execute("UPDATE local_replay_unit_runs SET status='done'")
+    stub_replay.side_effect = RuntimeError("unit scorer failed")
+    report = hunk_replay.run_arm(["exp1"], **opts)["experiments"][0]
+    assert [(unit["symbol"], unit["status"]) for unit in report["units"]] == [("b", "error")]
+    assert "unit scorer failed" in report["units"][0]["error"]
+
+    with conn:
+        conn.execute("UPDATE local_replay_unit_runs SET status='error'")
+    stub_replay.side_effect = None
+    report = hunk_replay.run_arm(["exp1"], **opts)["experiments"][0]
+    assert [(unit["symbol"], unit["status"]) for unit in report["units"]] == [("b", "scored")]
+    assert [call.args[2].symbol for call in stub_replay.call_args_list] == ["a", "b", "b", "b"]
+    assert conn.execute("SELECT status FROM local_replay_unit_runs").fetchone() == ("done",)
+    assert conn.execute("SELECT attempts FROM local_replay_units WHERE symbol='b'").fetchone() == (3,)
+
+    report = hunk_replay.run_arm(["exp1"], **opts)["experiments"][0]
+    assert not report["units"]
+    assert len(report["done"]) == 2
+    assert stub_replay.call_count == 4
+    conn.close()
+
+
+def test_setup_failure_after_claim_is_reported_and_retried(tmp_path, stub_replay):
+    db_path = _fixture_db(tmp_path, done=("a",))
+    opts = {"arm": "off", "resume": True, "db_path": db_path}
+    create = hunk_replay.lsr._create_worktree
+    create.side_effect = OSError("setup failed")
+    report = hunk_replay.run_arm(["exp1"], **opts)["experiments"][0]
+    assert report["units"][0]["status"] == "error"
+    assert "setup failed" in report["units"][0]["error"]
+    stub_replay.assert_not_called()
+    create.side_effect = None
+    report = hunk_replay.run_arm(["exp1"], **opts)["experiments"][0]
+    assert [(unit["symbol"], unit["status"]) for unit in report["units"]] == [("b", "scored")]
+    stub_replay.assert_called_once()
+
+
+def test_resume_respects_live_lease_and_recovers_dead_owner(tmp_path, monkeypatch, stub_replay):
+    db_path = _fixture_db(tmp_path, done=("a",))
+    lsr = hunk_replay.lsr
+    conn = lsr._connect(db_path)
+    try:
+        assert lsr._acquire_global_lease(conn, 3600) is not None
+        opts = {"arm": "off", "resume": True, "db_path": db_path}
+        report = hunk_replay.run_arm(["exp1"], **opts)["experiments"][0]
+        assert report["units"][0]["status"] == "busy"
+        stub_replay.assert_not_called()
+
+        monkeypatch.setattr(lsr, "_owner_is_dead", lambda *args: True)
+        report = hunk_replay.run_arm(["exp1"], **opts)["experiments"][0]
+        assert report["units"][0]["status"] == "scored"
+        stub_replay.assert_called_once()
+        assert conn.execute("SELECT COUNT(*) FROM local_replay_lease").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+def test_interrupt_during_finalization_rolls_back_last_score(tmp_path, stub_replay):
+    db_path = _fixture_db(tmp_path, done=("a",))
+    opts = {"arm": "off", "resume": True, "db_path": db_path}
+    with patch.object(hunk_replay.lsh, "_finish_run", side_effect=KeyboardInterrupt):
+        with pytest.raises(KeyboardInterrupt):
+            hunk_replay.run_arm(["exp1"], **opts)
+    conn = sqlite3.connect(db_path)
+    try:
+        assert conn.execute("SELECT status FROM local_replay_units WHERE symbol='b'").fetchone() == ("running",)
+        assert conn.execute("SELECT status FROM local_replay_unit_runs").fetchone() == ("running",)
+    finally:
+        conn.close()
+
+    report = hunk_replay.run_arm(["exp1"], **opts)["experiments"][0]
+    assert report["units"][0]["status"] == "scored"
+    assert [call.args[2].symbol for call in stub_replay.call_args_list] == ["b", "b"]
 
 
 if __name__ == "__main__":

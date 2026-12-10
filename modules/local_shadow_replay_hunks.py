@@ -607,7 +607,7 @@ def _finish_run(conn: sqlite3.Connection, experiment_id: str, variant: str, stat
 
 
 def _claim_unit(conn: sqlite3.Connection, experiment_id: str, variant: str, unit: HunkUnit,
-                model: str, *, host: str = HOST_VM) -> bool:
+                model: str, *, host: str = HOST_VM, retry_unscored: bool = False) -> bool:
     """True when this unit should run now; finished units and spent retries say False.
 
     Only the holder of the global replay lease calls this, so a ``running``
@@ -618,7 +618,8 @@ def _claim_unit(conn: sqlite3.Connection, experiment_id: str, variant: str, unit
     try:
         row = conn.execute(f"SELECT status, attempts FROM local_replay_units WHERE {_UNIT_KEY}", key).fetchone()
         now = lsr._iso(lsr._utcnow())
-        if row is not None and row["status"] != UNIT_RUNNING:
+        if row is not None and (row["status"] == UNIT_SCORED or
+                                (not retry_unscored and row["status"] != UNIT_RUNNING)):
             conn.execute("COMMIT")
             return False
         if row is None:
@@ -627,7 +628,7 @@ def _claim_unit(conn: sqlite3.Connection, experiment_id: str, variant: str, unit
                 "model, status, attempts, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)",
                 (*key, model, UNIT_RUNNING, now),
             )
-        elif int(row["attempts"] or 0) >= MAX_UNIT_ATTEMPTS:
+        elif not retry_unscored and int(row["attempts"] or 0) >= MAX_UNIT_ATTEMPTS:
             conn.execute(
                 f"UPDATE local_replay_units SET status=?, error=?, finished_at=? WHERE {_UNIT_KEY}",
                 (UNIT_ERROR, f"interrupted {int(row['attempts'])} times before the unit finished",
@@ -636,11 +637,12 @@ def _claim_unit(conn: sqlite3.Connection, experiment_id: str, variant: str, unit
             conn.execute("COMMIT")
             return False
         else:
-            logger.warning("hunk replay: retrying interrupted unit %s %s:%s",
+            logger.warning("hunk replay: retrying unscored unit %s %s:%s",
                            experiment_id, unit.file, unit.symbol)
             conn.execute(
-                f"UPDATE local_replay_units SET attempts=attempts+1, created_at=?, model=? WHERE {_UNIT_KEY}",
-                (now, model, *key),
+                f"UPDATE local_replay_units SET attempts=attempts+1, created_at=?, model=?, "
+                f"status=?, error=NULL, finished_at=NULL WHERE {_UNIT_KEY}",
+                (now, model, UNIT_RUNNING, *key),
             )
         conn.execute("COMMIT")
         return True
@@ -711,6 +713,16 @@ def stored_units(conn: sqlite3.Connection, experiment_id: str, variant: str, *,
         "ORDER BY id",
         (experiment_id, variant, host),
     ).fetchall()]
+
+
+def _all_units_finished(conn: sqlite3.Connection, experiment_id: str, variant: str,
+                        units: list[HunkUnit], *, scored_only: bool) -> bool:
+    stored = {(row["file"], row["symbol"]): row["status"]
+              for row in stored_units(conn, experiment_id, variant)}
+    statuses = (stored.get((unit.file, unit.symbol)) for unit in units)
+    if scored_only:
+        return all(status == UNIT_SCORED for status in statuses)
+    return all(status not in (None, UNIT_RUNNING) for status in statuses)
 
 
 def _summary(conn: sqlite3.Connection, experiment_id: str, variant: str, ran: int, *,
@@ -832,9 +844,12 @@ def replay_hunks(
     worker_factory: Callable[[Any], Any] | None = None,
     test_runner: Callable[[str, list[str], float], lsr.MergedTestRun] | None = None,
     max_units: int | None = None,
+    unit_key: tuple[str, str] | None = None,
     _global_lease: lsr.GlobalLease | None = None,
 ) -> dict[str, Any] | None:
     """Score the merged units of one experiment; at most *max_units* new ones.
+
+    With *unit_key*, score only that (file, symbol), retrying unscored rows.
 
     Returns the experiment summary (run status and every stored unit row), or
     ``None`` when another replay holds the global lease. Raises ``ValueError``
@@ -844,7 +859,9 @@ def replay_hunks(
     variant = variant or lsr.prompt_variant()
     conn = lsr._connect(db_path)
     owned_lease = _global_lease is None
-    lease = _global_lease or lsr._acquire_global_lease(conn, lsr.lease_seconds())
+    lease = _global_lease or lsr._acquire_global_lease(
+        conn, lsr.lease_seconds(), recover_dead_owner=unit_key is not None,
+    )
     if lease is None:
         conn.close()
         return None
@@ -854,7 +871,17 @@ def replay_hunks(
         row, adoption = lsr._load(conn, experiment_id)
         existing = _run_row(conn, experiment_id, variant)
         if existing is not None and existing["status"] in FINISHED_RUN_STATUSES:
-            return _summary(conn, experiment_id, variant, 0)
+            finished = _summary(conn, experiment_id, variant, 0)
+            if unit_key is None or any(
+                (unit["file"], unit["symbol"]) == unit_key and unit["status"] == UNIT_SCORED
+                for unit in finished["units"]
+            ):
+                return finished
+            conn.execute(
+                "UPDATE local_replay_unit_runs SET status=?, error=NULL, finished_at=NULL "
+                "WHERE experiment_id=? AND prompt_variant=?",
+                (RUN_RUNNING, experiment_id, variant),
+            )
         _start_run(conn, experiment_id, variant)
         new: str | None = None
         try:
@@ -866,6 +893,11 @@ def replay_hunks(
                 _finish_run(conn, experiment_id, variant, RUN_NO_UNITS, merged_commit=new,
                             error="the merged diff changes no non-test Python code")
                 return _summary(conn, experiment_id, variant, 0)
+            selected = units if unit_key is None else [
+                unit for unit in units if (unit.file, unit.symbol) == unit_key
+            ]
+            if not selected:
+                raise ValueError(f"hunk unit {unit_key!r} is absent from the merged diff")
             summary = lsr._git(repo_root, ["show", "-s", "--format=%s", new]).stdout.strip()
             title = issue_title(str(row["goal"] or ""))
             test_changes = lsr.merged_test_changes(repo_root, old, new)
@@ -875,10 +907,11 @@ def replay_hunks(
             baseline: dict[str, lsr.MergedTestRun] = {}
             worktree: str | None = None
             try:
-                for unit in units:
+                for unit in selected:
                     if max_units is not None and ran >= max_units:
                         break
-                    if not _claim_unit(conn, experiment_id, variant, unit, model):
+                    if not _claim_unit(conn, experiment_id, variant, unit, model,
+                                       retry_unscored=unit_key is not None):
                         continue
                     if worktree is None:
                         worktree = lsr._create_worktree(repo_root, new, db_path=db_path,
@@ -898,13 +931,22 @@ def replay_hunks(
                         logger.warning("hunk replay %s %s:%s failed: %s",
                                        experiment_id, unit.file, unit.symbol, exc)
                         outcome = UnitOutcome(status=UNIT_ERROR, error=f"{type(exc).__name__}: {exc}")
-                    _store_unit(conn, experiment_id, variant, unit, outcome)
+                    if unit_key is None:
+                        _store_unit(conn, experiment_id, variant, unit, outcome)
+                    else:
+                        # Commit the unit and run completion together so a resume
+                        # can skip an already scored final unit.
+                        conn.execute("BEGIN IMMEDIATE")
+                        with conn:
+                            _store_unit(conn, experiment_id, variant, unit, outcome)
+                            if _all_units_finished(conn, experiment_id, variant, units, scored_only=True):
+                                _finish_run(conn, experiment_id, variant, RUN_DONE,
+                                            units=len(units), merged_commit=new)
             finally:
                 if worktree is not None:
                     lsr.remove_worktree(repo_root, worktree)
                     lsr._set_lease_worktree(db_path, lease.token, None)
-            stored = {(u["file"], u["symbol"]): u["status"] for u in stored_units(conn, experiment_id, variant)}
-            if all(stored.get((u.file, u.symbol)) not in (None, UNIT_RUNNING) for u in units):
+            if _all_units_finished(conn, experiment_id, variant, units, scored_only=unit_key is not None):
                 _finish_run(conn, experiment_id, variant, RUN_DONE, units=len(units), merged_commit=new)
         except Exception as exc:  # stored, so a broken case is not retried every tick
             message = str(exc) if isinstance(exc, lsr.ReplayError) else f"{type(exc).__name__}: {exc}"

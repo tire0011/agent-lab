@@ -11,7 +11,9 @@ was blocked on exactly that: 10 off rows vs 6 on rows).
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
+from math import isclose, isfinite
+from statistics import mean
 from typing import Any, Iterable, Mapping
 
 VERDICT_ON = "on"
@@ -23,27 +25,38 @@ VERDICT_INCOMPLETE = "incomplete"
 MAX_TOKENS_PER_SECOND_DROP = 0.20
 
 
+UnitKey = tuple[str, str, str]
+
+
 def unit_id(row: Mapping[str, Any]) -> str:
-    """The stable id of one probed unit: ``experiment_id:file:symbol``."""
-    return f"{row.get('experiment_id')}:{row.get('file')}:{row.get('symbol')}"
+    """Render a unit key for reports."""
+    return ":".join(str(row[field]) for field in ("experiment_id", "file", "symbol"))
 
 
-def _unit_set(rows: Iterable[Mapping[str, Any]]) -> dict[str, Mapping[str, Any]]:
-    return {unit_id(row): row for row in rows}
+def _index(rows: Iterable[Mapping[str, Any]]) -> tuple[dict[UnitKey, str], dict[UnitKey, dict[str, Any]]]:
+    expected = {}
+    scored = {}
+    for raw_row in rows:
+        row = dict(raw_row)
+        key = (row["experiment_id"], row["file"], row["symbol"])
+        expected[key] = unit_id(row)
+        if row.get("status", "scored") == "scored":
+            scored[key] = row
+    return expected, scored
 
 
-def _mean(values: list[float]) -> float | None:
-    return round(sum(values) / len(values), 6) if values else None
-
-
-def _arm_metrics(rows: list[Mapping[str, Any]]) -> dict[str, float | None]:
-    return {
-        "format_round_rate": _mean([float(r.get("format_rounds") or 0) for r in rows]),
-        "unit_pass_rate": _mean([1.0 if r.get("tests_passed") else 0.0 for r in rows]),
-        "generation_tokens_per_second": _mean(
-            [float(r["generation_tokens_per_second"]) for r in rows
-             if r.get("generation_tokens_per_second") is not None]),
-    }
+def _arm_metrics(rows: Iterable[Mapping[str, Any]]) -> tuple[float | None, float | None, float | None]:
+    rows = list(rows)
+    if not rows:
+        return None, None, None
+    rates = [float(row["generation_tokens_per_second"]) for row in rows
+             if row.get("generation_tokens_per_second") is not None]
+    rates = [rate for rate in rates if isfinite(rate) and rate > 0]
+    return (
+        mean(float(row.get("format_rounds") or 0) for row in rows),
+        mean(bool(row.get("tests_passed")) for row in rows),
+        mean(rates) if rates else None,
+    )
 
 
 @dataclass(frozen=True)
@@ -78,43 +91,21 @@ def compare(rows_off: Iterable[Mapping[str, Any]],
     The verdict is ``off`` when the on arm's tok/s dropped by more than 20 %
     relative to the off arm without a strictly higher pass rate, otherwise
     ``on``. Unless both arms cover exactly the same unit set the verdict is
-    ``incomplete`` and ``missing_units`` holds the sorted symmetric
-    difference of the two unit id sets.
+    ``incomplete`` and ``missing_units`` lists each observed unit missing a score in either arm.
     """
-    off = _unit_set(rows_off)
-    on = _unit_set(rows_on)
-    missing = sorted(set(off).symmetric_difference(set(on)))
-    metrics_off = _arm_metrics(list(off.values()))
-    metrics_on = _arm_metrics(list(on.values()))
+    expected_off, off = _index(rows_off)
+    expected_on, on = _index(rows_on)
+    expected = expected_off | expected_on
+    missing = expected.keys() - (off.keys() & on.keys())
+    format_off, pass_off, tps_off = _arm_metrics(off.values())
+    format_on, pass_on, tps_on = _arm_metrics(on.values())
     verdict = Verdict(
-        verdict=VERDICT_INCOMPLETE,
-        format_round_rate_off=metrics_off["format_round_rate"],
-        format_round_rate_on=metrics_on["format_round_rate"],
-        unit_pass_rate_off=metrics_off["unit_pass_rate"],
-        unit_pass_rate_on=metrics_on["unit_pass_rate"],
-        generation_tokens_per_second_off=metrics_off["generation_tokens_per_second"],
-        generation_tokens_per_second_on=metrics_on["generation_tokens_per_second"],
-        missing_units=missing,
+        VERDICT_INCOMPLETE, format_off, format_on, pass_off, pass_on, tps_off, tps_on,
+        sorted(expected[key] for key in missing),
     )
-    if missing:
+    if missing or tps_off is None or tps_on is None:
         return verdict
-    tps_off = metrics_off["generation_tokens_per_second"]
-    tps_on = metrics_on["generation_tokens_per_second"]
-    if not off or tps_off is None or tps_on is None or tps_off <= 0:
-        # No comparable measurement: no verdict, same as an unequal unit set.
-        return verdict
-    drop = (tps_off - tps_on) / tps_off
-    pass_off = metrics_off["unit_pass_rate"] or 0.0
-    pass_on = metrics_on["unit_pass_rate"] or 0.0
-    slower = drop > MAX_TOKENS_PER_SECOND_DROP
+    cutoff = tps_off * (1 - MAX_TOKENS_PER_SECOND_DROP)
+    slower = tps_on < cutoff and not isclose(tps_on, cutoff, rel_tol=1e-15)
     better = pass_on > pass_off
-    return Verdict(
-        verdict=VERDICT_OFF if slower and not better else VERDICT_ON,
-        format_round_rate_off=metrics_off["format_round_rate"],
-        format_round_rate_on=metrics_on["format_round_rate"],
-        unit_pass_rate_off=metrics_off["unit_pass_rate"],
-        unit_pass_rate_on=metrics_on["unit_pass_rate"],
-        generation_tokens_per_second_off=tps_off,
-        generation_tokens_per_second_on=tps_on,
-        missing_units=[],
-    )
+    return replace(verdict, verdict=VERDICT_OFF if slower and not better else VERDICT_ON)
