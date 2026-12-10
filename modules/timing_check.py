@@ -26,24 +26,14 @@ _SUMMARY_HEADER = re.compile(r"^=+ short test summary info =+$", re.MULTILINE)
 TAIL_MAX_LINES = 40
 
 
-def changed_paths(diff: str) -> set[str]:
-    """Every path a unified git *diff* touches (both sides of each header).
-
-    Public because other modules build on it (#1008): ``targeted_verification``
-    and ``failure_triage`` map changed paths to test impact, so a refactor of
-    this module must not silently break them.
-    """
+def _changed_paths(diff: str) -> set[str]:
     paths: set[str] = set()
     for match in _DIFF_PATH.finditer(diff):
         paths.update(value for value in match.groups() if value)
     return paths
 
 
-def module_names(path: str) -> set[str]:
-    """The dotted module names a changed Python *path* stands for.
-
-    Public for the same reason as ``changed_paths`` (#1008).
-    """
+def _module_names(path: str) -> set[str]:
     parsed = PurePosixPath(path)
     if parsed.suffix != ".py":
         return set()
@@ -80,12 +70,12 @@ def affected_tests(diff: str, repo: str | os.PathLike[str]) -> list[str]:
     """Return changed tests and tests which import a changed Python module."""
 
     root = Path(repo)
-    changed = changed_paths(diff)
+    changed = _changed_paths(diff)
     selected = {
         path for path in changed
         if _is_test(PurePosixPath(path)) and (root / path).is_file()
     }
-    modules = set().union(*(module_names(path) for path in changed)) if changed else set()
+    modules = set().union(*(_module_names(path) for path in changed)) if changed else set()
     if modules:
         for candidate in root.rglob("*.py"):
             try:
