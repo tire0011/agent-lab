@@ -195,7 +195,7 @@ def _changed_module_names(changed_files: Iterable[str]) -> set[str]:
     """Dotted module names of the changed Python files (timing_check's mapping)."""
     names: set[str] = set()
     for path in changed_files:
-        names |= timing_check.module_names(str(path))
+        names |= timing_check._module_names(str(path))
     return names
 
 

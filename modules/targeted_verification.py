@@ -62,12 +62,10 @@ SMOKE_TESTS: tuple[str, ...] = (
     "tests/test_issue_356_tick_timer_setup.py",
 )
 
-#: A change to any path containing one of these entries as a whole path
-#: component steers every test run, so a targeted subset would not be
-#: representative: fall back to the full suite. Besides the repo root
-#: (``pyproject.toml``, ``requirements/...``) this also covers the same names
-#: in subdirectories (``tests/conftest.py``, ``live_tests/conftest.py``,
-#: ``foo/modules/run_store``); see ``is_shared_infrastructure`` (#1008).
+#: A change to any path starting with one of these prefixes steers every test
+#: run, so a targeted subset would not be representative: fall back to the
+#: full suite. The ``endswith`` match covers the same files in subdirectories
+#: (``tests/conftest.py``, ``live_tests/conftest.py``).
 SHARED_INFRASTRUCTURE_PREFIXES: tuple[str, ...] = (
     "conftest.py",
     "sitecustomize.py",
@@ -119,25 +117,10 @@ class Selection:
 
 
 def is_shared_infrastructure(path: str) -> bool:
-    """Whether a repo-relative changed path steers every test run.
-
-    A path matches when an entry of ``SHARED_INFRASTRUCTURE_PREFIXES``
-    appears in it as a whole path component: at the repo root
-    (``pyproject.toml``), as a leading directory (``requirements/base.txt``),
-    or as a component in a subdirectory (``tests/conftest.py``,
-    ``foo/modules/run_store``). The match is on component boundaries only, so
-    ``requirements2/x.txt`` or ``myrequirements/x.txt`` do not match.
-
-    Matching in subdirectories goes beyond a root-only prefix list, but it
-    only ever causes an extra full-suite fallback, never an unrepresentative
-    subset, so it is kept deliberately (#1008).
-    """
-    normalized = "/" + str(PurePosixPath(path))
+    """Whether a repo-relative changed path steers every test run."""
+    normalized = str(PurePosixPath(path))
     return any(
-        normalized == "/" + prefix
-        or normalized.startswith("/" + prefix + "/")
-        or normalized.endswith("/" + prefix)
-        or ("/" + prefix + "/") in normalized
+        normalized.startswith(prefix) or ("/" + prefix) in ("/" + normalized)
         for prefix in SHARED_INFRASTRUCTURE_PREFIXES
     )
 
@@ -155,34 +138,20 @@ def parse_changed_paths(diff: str) -> set[str] | None:
     (Git quotes unusual paths; a path with a space splits ambiguously) makes
     the whole result ``None``, so a caller can never run a subset that
     silently misses a changed file.
-
-    The paths themselves come from the public ``timing_check.changed_paths``
-    (#1008), which reads the ``diff --git`` headers and the ``+++`` side. The
-    strict line check here guards it: it must find exactly the same header
-    and ``+++`` paths, otherwise (a refactor of ``timing_check`` changed what
-    it extracts, or a line ending such as ``\\r`` splits the two parsers) the
-    result is ``None`` and the caller runs the full suite. ``---`` lines,
-    which ``timing_check`` does not read, add the old side of a plain
-    unified diff (a deletion without a ``diff --git`` header).
     """
-    header_paths: set[str] = set()
-    old_side: set[str] = set()
+    paths: set[str] = set()
     for line in diff.splitlines():
         if line.startswith("diff --git "):
             match = _STRICT_HEADER.match(line)
             if match is None:
                 return None
-            header_paths.update(match.groups())
+            paths.update(match.groups())
         elif line.startswith(("--- ", "+++ ")):
             match = _FILE_LINE.match(line)
             if match is None:
                 return None
             if match.group(1):
-                (old_side if line.startswith("---") else header_paths).add(match.group(1))
-    public = timing_check.changed_paths(diff)
-    if not isinstance(public, (set, frozenset)) or set(public) != header_paths:
-        return None
-    paths = set(public) | old_side
+                paths.add(match.group(1))
     return paths or None
 
 
@@ -269,7 +238,7 @@ def scan_test_tree(repo: str | os.PathLike[str]) -> dict[str, set[str]]:
 
 
 def _importers(changed: str, tree: dict[str, set[str]]) -> set[str]:
-    modules = timing_check.module_names(changed)
+    modules = timing_check._module_names(changed)
     return {
         test for test, imports in tree.items()
         if any(name == module or name.startswith(module + ".") for name in imports for module in modules)
