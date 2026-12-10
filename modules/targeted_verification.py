@@ -10,9 +10,11 @@ Whenever the subset cannot be trusted, ``select_tests`` returns a
 
 * ``shared_infrastructure`` - the diff touches files that steer every test
   run (see ``SHARED_INFRASTRUCTURE_PREFIXES``),
-* ``parse_failed`` - the diff is not blank but yields no recognizable
-  changed paths (or scanning raised),
-* ``empty_selection`` - nothing selectable remained.
+* ``parse_error`` - the diff is not text, or not blank but yields no
+  recognizable changed paths, or scanning the tree raised,
+* ``empty_selection`` - the diff is empty/whitespace-only, or it selects no
+  changed or importing test (the smoke set alone never counts as a
+  selection).
 
 This module is deliberately pure: it only reads the diff and the repo tree,
 and wires nothing into the verification runner.
@@ -51,7 +53,7 @@ SHARED_INFRASTRUCTURE_PREFIXES: tuple[str, ...] = (
 
 # Fallback reasons, stable strings for logs and tests.
 FALLBACK_SHARED_INFRASTRUCTURE = "shared_infrastructure"
-FALLBACK_PARSE_FAILED = "parse_failed"
+FALLBACK_PARSE_ERROR = "parse_error"
 FALLBACK_EMPTY_SELECTION = "empty_selection"
 
 
@@ -88,17 +90,25 @@ def select_tests(diff: str, repo: str | os.PathLike[str]) -> Selection:
     caller to run the full suite instead.
     """
     root = Path(repo)
+    if not isinstance(diff, str):
+        return Selection([], FALLBACK_PARSE_ERROR)
+    if not diff.strip():
+        # Nothing changed: decide before the smoke set is added, otherwise
+        # smoke tests alone would pose as a targeted selection (#1004 review).
+        return Selection([], FALLBACK_EMPTY_SELECTION)
     try:
         changed = timing_check._changed_paths(diff)
+        if not changed:
+            # Not blank, but no diff path lines: not a diff we can read.
+            return Selection([], FALLBACK_PARSE_ERROR)
         if any(is_shared_infrastructure(path) for path in changed):
             return Selection([], FALLBACK_SHARED_INFRASTRUCTURE)
-        if diff.strip() and not changed:
-            # Not blank, but no diff path lines: not a diff we can read.
-            return Selection([], FALLBACK_PARSE_FAILED)
-        selected = set(timing_check.affected_tests(diff, root))
+        affected = timing_check.affected_tests(diff, root)
+        if not affected:
+            # The smoke set alone never verifies the change itself.
+            return Selection([], FALLBACK_EMPTY_SELECTION)
+        selected = set(affected)
         selected.update(smoke for smoke in SMOKE_TESTS if (root / smoke).is_file())
     except Exception:  # a failed selection must fall back, never crash verification
-        return Selection([], FALLBACK_PARSE_FAILED)
-    if not selected:
-        return Selection([], FALLBACK_EMPTY_SELECTION)
+        return Selection([], FALLBACK_PARSE_ERROR)
     return Selection(sorted(selected), None)
