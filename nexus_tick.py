@@ -962,7 +962,11 @@ def _run_tick(args: argparse.Namespace) -> int:
         _reconcile_stale_claims(args.db_path)
         from modules.main_guard import guard_main
 
-        reverted = guard_main(args.repo_root)
+        guard_conn = sqlite3.connect(args.db_path, timeout=5)
+        try:
+            reverted = guard_main(args.repo_root, conn=guard_conn)
+        finally:
+            guard_conn.close()
         if reverted:
             logger.warning("main guard: %s", reverted)
             _events.append(reverted)
