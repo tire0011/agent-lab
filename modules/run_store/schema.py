@@ -416,6 +416,7 @@ def init_db(db_path: str = DEFAULT_DB_PATH) -> sqlite3.Connection:
     _migrate_known_drift_tests(conn)
     _migrate_experiment_lessons(conn)
     _migrate_failure_triage(conn)
+    _migrate_main_ci_reruns(conn)
     conn.commit()
     with conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -441,6 +442,13 @@ def _migrate_known_drift_tests(conn: sqlite3.Connection) -> None:
 def _migrate_experiment_lessons(conn: sqlite3.Connection) -> None:
     """#715: lessons learned from failed-then-fixed experiment pairs."""
     from modules.experiment_lessons import ensure_schema
+
+    ensure_schema(conn)
+
+
+def _migrate_main_ci_reruns(conn: sqlite3.Connection) -> None:
+    """#1026 (part 2 of #1022): per-merge rerun state for the main-CI rerun guard."""
+    from modules.main_ci_rerun import ensure_schema
 
     ensure_schema(conn)
 
