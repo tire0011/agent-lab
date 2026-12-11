@@ -94,7 +94,12 @@ def _run(
 ) -> subprocess.CompletedProcess | None:
     timeout = _CALL_TIMEOUT
     if deadline is not None:
-        timeout = min(timeout, max(0.0, deadline - monotonic()))
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            # The deadline is already spent: do not even start the child,
+            # subprocess.run would launch it before applying timeout=0.
+            return None
+        timeout = min(timeout, remaining)
     try:
         proc = runner(argv, cwd=cwd, capture_output=True, text=True, timeout=timeout, check=False)
     except Exception:
@@ -192,6 +197,12 @@ def fetch_attempt(
         if log_proc is None:
             return conclusion, None
         failed |= failing_tests(log_proc.stdout or "")
+    # The deadline may have expired while the final failed-job log was being
+    # fetched or parsed, or while parsing a jobs listing with no failed jobs
+    # (the loop above never runs then); fail safe instead of returning a
+    # set that was completed after the budget ran out.
+    if monotonic() >= deadline:
+        return conclusion, None
     return conclusion, failed
 
 
