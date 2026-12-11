@@ -73,19 +73,45 @@ def decide(
 # Nothing calls these yet; the guard wires them in later.
 
 
-def _run(runner: Runner, argv: list[str], cwd: str) -> subprocess.CompletedProcess:
-    return runner(argv, cwd=cwd, capture_output=True, text=True, timeout=120, check=False)
+def _run(runner: Runner, argv: list[str], cwd: str) -> subprocess.CompletedProcess | None:
+    try:
+        proc = runner(argv, cwd=cwd, capture_output=True, text=True, timeout=120, check=False)
+    except Exception:
+        return None
+    return proc if proc.returncode == 0 else None
 
 
 def request_rerun(runner: Runner, repo_root: str, run_id: int | str) -> bool:
-    """POST ``rerun-failed-jobs`` for run *run_id*; False on a nonzero exit."""
+    """POST ``rerun-failed-jobs`` once and report whether it succeeded."""
     proc = _run(
         runner,
         ["gh", "api", "-X", "POST",
          f"repos/{{owner}}/{{repo}}/actions/runs/{run_id}/rerun-failed-jobs"],
         repo_root,
     )
-    return proc.returncode == 0
+    return proc is not None
+
+
+def _failed_job_ids(stdout: str) -> list[int]:
+    """Decode the separate JSON objects emitted by ``gh api --paginate``."""
+    remaining = stdout.strip()
+    if not remaining:
+        raise ValueError("missing jobs pages")
+    decoder = json.JSONDecoder()
+    failed_ids = []
+    while remaining:
+        page, end = decoder.raw_decode(remaining)
+        remaining = remaining[end:].lstrip()
+        if not isinstance(page, dict) or not isinstance(page.get("jobs"), list):
+            raise ValueError("invalid jobs page")
+        for job in page["jobs"]:
+            if not isinstance(job, dict) or not isinstance(job.get("conclusion"), str):
+                raise ValueError("invalid job")
+            if job["conclusion"] == "failure":
+                if type(job.get("id")) is not int:
+                    raise ValueError("invalid failed job id")
+                failed_ids.append(job["id"])
+    return failed_ids
 
 
 def fetch_attempt(
@@ -101,7 +127,7 @@ def fetch_attempt(
     """
     base = f"repos/{{owner}}/{{repo}}/actions/runs/{run_id}"
     proc = _run(runner, ["gh", "api", f"{base}/attempts/{attempt}"], repo_root)
-    if proc.returncode != 0:
+    if proc is None:
         return None, None
     try:
         payload = json.loads(proc.stdout or "null")
@@ -110,23 +136,25 @@ def fetch_attempt(
     if not isinstance(payload, dict) or payload.get("status") != "completed":
         return None, None
     conclusion = payload.get("conclusion")
-    jobs_proc = _run(runner, ["gh", "api", f"{base}/attempts/{attempt}/jobs"], repo_root)
-    if jobs_proc.returncode != 0:
+    if not isinstance(conclusion, str) or not conclusion:
+        return None, None
+    jobs_proc = _run(
+        runner, ["gh", "api", f"{base}/attempts/{attempt}/jobs", "--paginate"], repo_root
+    )
+    if jobs_proc is None:
         return conclusion, None
     try:
-        jobs = (json.loads(jobs_proc.stdout or "null") or {}).get("jobs") or []
-    except (ValueError, AttributeError):
+        failed_ids = _failed_job_ids(jobs_proc.stdout or "")
+    except ValueError:
         return conclusion, None
     failed: set[str] = set()
-    for job in jobs:
-        if not isinstance(job, dict) or job.get("conclusion") != "failure":
-            continue
+    for job_id in failed_ids:
         log_proc = _run(
             runner,
-            ["gh", "api", f"repos/{{owner}}/{{repo}}/actions/jobs/{job.get('id')}/logs"],
+            ["gh", "api", f"repos/{{owner}}/{{repo}}/actions/jobs/{job_id}/logs"],
             repo_root,
         )
-        if log_proc.returncode != 0:
+        if log_proc is None:
             return conclusion, None
         failed |= failing_tests(log_proc.stdout or "")
     return conclusion, failed
