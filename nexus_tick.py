@@ -962,7 +962,17 @@ def _run_tick(args: argparse.Namespace) -> int:
         _reconcile_stale_claims(args.db_path)
         from modules.main_guard import guard_main
 
-        reverted = guard_main(args.repo_root)
+        try:
+            guard_conn: sqlite3.Connection | None = sqlite3.connect(args.db_path, timeout=5)
+        except sqlite3.Error as exc:
+            # Without the rerun state the guard falls back to reverting directly.
+            logger.warning("main guard: database unavailable: %s", exc)
+            guard_conn = None
+        try:
+            reverted = guard_main(args.repo_root, conn=guard_conn)
+        finally:
+            if guard_conn is not None:
+                guard_conn.close()
         if reverted:
             logger.warning("main guard: %s", reverted)
             _events.append(reverted)
