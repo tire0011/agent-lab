@@ -4,11 +4,12 @@ The parsing/decision half is pure: :func:`failing_tests` and :func:`decide`
 take the Actions log text and the rerun conclusion as plain values. The
 runner half (#1032, part 3 of #1022) fetches that data from GitHub through the
 same ``runner`` callable as ``main_guard.guard_main`` (:func:`fetch_attempt`,
-:func:`request_rerun`); nothing calls them yet. The state half persists one
-``main_ci_reruns`` row per merge SHA in the run_store SQLite database
-(created by :func:`ensure_schema`, wired into ``run_store.init_db``), so a
-main-CI rerun is claimed and decided exactly once even across processes:
-part 2 of #1022, not yet wired into the guard.
+:func:`request_rerun`). The state half persists one ``main_ci_reruns`` row per
+merge SHA in the run_store SQLite database (created by :func:`ensure_schema`,
+wired into ``run_store.init_db``), so a main-CI rerun is claimed and decided
+exactly once even across processes. ``main_guard.process_pending`` (#1033)
+drives all three every tick for each pending row; nothing creates pending
+rows yet, so that pass is inert until claims exist.
 """
 
 from __future__ import annotations
@@ -242,19 +243,36 @@ def pending(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     ]
 
 
-def record_decision(conn: sqlite3.Connection, merge_sha: str, state: str) -> bool:
-    """Store the outcome for *merge_sha*; False if it was not pending.
+def set_decision(conn: sqlite3.Connection, merge_sha: str, state: str) -> bool:
+    """Update the row without managing a transaction; False if not pending.
 
     Only a ``pending`` row is updated, so a decision is recorded exactly once
-    and a later (possibly conflicting) call cannot overwrite it.
+    and a later (possibly conflicting) call cannot overwrite it. Callers that
+    need the decision and another write (e.g. the flaky activity event) to
+    commit together wrap this in their own ``with conn:`` block.
     """
     if state not in DECISION_STATES:
         raise ValueError(f"unknown rerun decision: {state!r}")
+    cursor = conn.execute(
+        "UPDATE main_ci_reruns SET state = ?, decided_at = ? "
+        "WHERE merge_sha = ? AND state = 'pending'",
+        (state, _utcnow(), merge_sha),
+    )
+    return cursor.rowcount == 1
+
+
+def record_decision(conn: sqlite3.Connection, merge_sha: str, state: str) -> bool:
+    """Store the outcome for *merge_sha* in its own transaction."""
     conn.execute(f"PRAGMA busy_timeout = {_BUSY_TIMEOUT_MS}")
     with conn:
-        cursor = conn.execute(
-            "UPDATE main_ci_reruns SET state = ?, decided_at = ? "
-            "WHERE merge_sha = ? AND state = 'pending'",
-            (state, _utcnow(), merge_sha),
-        )
-    return cursor.rowcount == 1
+        return set_decision(conn, merge_sha, state)
+
+
+def claimed_shas(conn: sqlite3.Connection) -> set[str]:
+    """Every merge SHA with a rerun row, in any state.
+
+    The guard's rerun path is authoritative for these merges: the legacy
+    tip check must not revert one whose rerun is waiting or was kept flaky.
+    """
+    cursor = conn.execute("SELECT merge_sha FROM main_ci_reruns")
+    return {str(row[0]) for row in cursor.fetchall()}

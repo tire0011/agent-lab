@@ -29,7 +29,9 @@ class FakeRunner:
         argv = list(argv)
         self.calls.append(argv)
         code, out = 0, ""
-        if argv[:3] == ["gh", "pr", "list"]:
+        if argv[:3] == ["git", "rev-parse", "origin/main"]:
+            out = SHA + "\n"
+        elif argv[:3] == ["gh", "pr", "list"]:
             out = json.dumps(self.open_prs)
         elif argv[:3] == ["gh", "pr", "create"] and not self._fails(argv):
             self.open_prs.append({"number": 4242})

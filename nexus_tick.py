@@ -875,6 +875,25 @@ def _notify(repo_root: str, messages: list[str]) -> None:
         logger.warning("notify: comment failed: %s", exc)
 
 
+def _guard_main_with_store(db_path: str, repo_root: str, runner=subprocess.run) -> str | None:
+    """Run the main guard with the tick's run-store connection.
+
+    Passing the connection lets ``guard_main`` revisit pending main-CI rerun
+    rows every tick (#1033); with no pending rows this changes nothing. The
+    connection is opened directly (no full schema migration) and only the
+    guard's own table is ensured.
+    """
+    from modules.main_ci_rerun import ensure_schema
+    from modules.main_guard import guard_main
+
+    conn = sqlite3.connect(db_path, timeout=5)
+    try:
+        ensure_schema(conn)
+        return guard_main(repo_root, runner=runner, conn=conn)
+    finally:
+        conn.close()
+
+
 def _record_tick_start(db_path: str, started_at: datetime) -> None:
     """Keep and log the maximum interval ending in the last three days."""
     if db_path == ":memory:":
@@ -960,9 +979,7 @@ def _run_tick(args: argparse.Namespace) -> int:
         if not args.integration_only:
             _record_tick_start(args.db_path, tick_start)
         _reconcile_stale_claims(args.db_path)
-        from modules.main_guard import guard_main
-
-        reverted = guard_main(args.repo_root)
+        reverted = _guard_main_with_store(args.db_path, args.repo_root)
         if reverted:
             logger.warning("main guard: %s", reverted)
             _events.append(reverted)

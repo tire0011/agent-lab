@@ -1,23 +1,31 @@
-"""A Nexus merge that turned main red is reverted."""
+"""A Nexus merge that turned main red is reverted (#410), and guard_main
+revisits pending rerun rows first when given a run-store connection (#1033)."""
 
 from __future__ import annotations
 
 import json
 import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 
+import modules.run_store as run_store
+from modules.main_ci_rerun import claim_rerun
 from modules.main_guard import guard_main
 
 
 class FakeRunner:
-    def __init__(self, message, conclusion="failure", fail_on=None):
+    def __init__(self, message, conclusion="failure", fail_on=None, fetched_sha="abc123"):
         self.message, self.conclusion, self.fail_on = message, conclusion, fail_on
+        self.fetched_sha = fetched_sha
         self.calls = []
 
     def __call__(self, argv, **_kwargs):
         self.calls.append(argv)
         out, code = "", 0
-        if argv[:2] == ["gh", "api"] and argv[2].endswith("commits/main"):
+        if argv[:3] == ["git", "rev-parse", "origin/main"]:
+            out = self.fetched_sha + "\n"
+        elif argv[:2] == ["gh", "api"] and argv[2].endswith("commits/main"):
             out = json.dumps({"sha": "abc123", "commit": {"message": self.message}})
         elif argv[:2] == ["gh", "api"]:
             out = json.dumps({"workflow_runs": [
@@ -71,6 +79,44 @@ class MainGuardTests(unittest.TestCase):
         runner = FakeRunner(NEXUS, fail_on=["git", "push"])
         self.assertIn("automatic revert failed", guard_main("/repo", runner=runner))
         self.assertFalse(runner.ran("gh", "issue", "reopen"))
+
+    def test_a_non_tip_commit_is_never_reverted(self):
+        # origin/main moved past the red Nexus merge between the API lookup
+        # and the revert's own fetch: the revert must abort.
+        runner = FakeRunner(NEXUS, fetched_sha="def456")
+        self.assertIn("automatic revert failed", guard_main("/repo", runner=runner))
+        self.assertFalse(runner.ran("git", "revert"))
+        self.assertFalse(runner.ran("gh", "pr", "merge"))
+
+
+class GuardMainWithStoreTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        self.conn = run_store.init_db(str(Path(self.temp_dir.name) / "agent.db"))
+        self.addCleanup(self.conn.close)
+
+    def test_a_claimed_merge_is_left_to_the_rerun_path(self):
+        # The tip's rerun row is claimed and still waiting, so the legacy tip
+        # check must not revert the red merge even though CI failed.
+        claim_rerun(self.conn, "abc123", 42, {"tests/test_a.py::test_1"})
+        runner = FakeRunner(NEXUS)
+        self.assertIsNone(guard_main("/repo", runner=runner, conn=self.conn))
+        self.assertFalse(runner.ran("git", "revert"))
+
+    def test_an_unclaimed_red_tip_is_still_reverted(self):
+        claim_rerun(self.conn, "ddd999", 43, {"tests/test_a.py::test_1"})
+        runner = FakeRunner(NEXUS)
+        self.assertIn("Reverted Nexus merge abc123", guard_main("/repo", runner=runner, conn=self.conn))
+        self.assertTrue(runner.ran("git", "revert", "--no-edit", "abc123"))
+
+    def test_without_a_conn_only_the_legacy_tip_check_runs(self):
+        claim_rerun(self.conn, "abc123", 42, {"tests/test_a.py::test_1"})
+        runner = FakeRunner(NEXUS)
+        self.assertIn("Reverted Nexus merge abc123", guard_main("/repo", runner=runner))
+        row = self.conn.execute(
+            "SELECT state FROM main_ci_reruns WHERE merge_sha = 'abc123'").fetchone()
+        self.assertEqual(row[0], "pending")
 
 
 if __name__ == "__main__":

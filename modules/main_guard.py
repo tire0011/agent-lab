@@ -8,6 +8,12 @@ undone.
 The revert goes through a pull request (branch ``nexus/revert-<sha>``, PR,
 squash merge), never a direct push, so main can be protected by a ruleset that
 requires pull requests.
+
+Every tick also revisits pending main-CI rerun rows (``main_ci_reruns``,
+claimed in #1026): the second attempt of the failed run is fetched (#1032),
+:func:`modules.main_ci_rerun.decide` picks wait/keep_flaky/revert, and the
+outcome is recorded once. Nothing creates pending rows yet (#1033), so this
+is inert until claims exist.
 """
 
 from __future__ import annotations
@@ -15,14 +21,19 @@ from __future__ import annotations
 import json
 import logging
 import re
+import sqlite3
 import subprocess
 import tempfile
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 logger = logging.getLogger(__name__)
 
 NEXUS_TRAILER = "Nexus-Experiment:"
 _WORKFLOW = "tests.yml"
+# A rerun that still has not finished after this long is treated as a real
+# failure and the merge is reverted instead of waiting forever.
+_RERUN_TIMEOUT = timedelta(hours=2)
 
 Runner = Callable[..., subprocess.CompletedProcess]
 
@@ -38,13 +49,42 @@ def _gh_json(runner: Runner, repo_root: str, path: str) -> Any:
     return json.loads(proc.stdout or "null")
 
 
-def guard_main(repo_root: str, runner: Runner = subprocess.run) -> str | None:
-    """Revert a red Nexus merge at the tip of main; a message for the owner, or None."""
+def guard_main(
+    repo_root: str,
+    runner: Runner = subprocess.run,
+    conn: sqlite3.Connection | None = None,
+) -> str | None:
+    """Revisit pending rerun rows (when *conn* is given), then revert a red Nexus
+    merge at the tip of main; a message for the owner, or None.
+
+    The rerun path is authoritative for every claimed merge: the legacy tip
+    check never reverts a SHA that has a ``main_ci_reruns`` row, so a merge
+    whose rerun is still waiting or was kept as flaky is not undone here.
+    """
+    from modules import main_ci_rerun
+
+    messages: list[str] = []
+    skip: set[str] = set()
+    if conn is not None:
+        messages.extend(process_pending(conn, runner, repo_root))
+        try:
+            skip = main_ci_rerun.claimed_shas(conn)
+        except sqlite3.Error as exc:
+            logger.warning("main guard: claimed rerun rows unreadable: %s", exc)
+    message = _guard_tip(runner, repo_root, skip)
+    if message:
+        messages.append(message)
+    return "\n".join(messages) if messages else None
+
+
+def _guard_tip(runner: Runner, repo_root: str, skip: set[str] | None = None) -> str | None:
     try:
         head = _gh_json(runner, repo_root, "repos/{owner}/{repo}/commits/main")
         sha = str(head["sha"])
         message = str(head["commit"]["message"])
         if NEXUS_TRAILER not in message:
+            return None
+        if skip and sha in skip:
             return None
         runs = _gh_json(
             runner, repo_root,
@@ -60,58 +100,226 @@ def guard_main(repo_root: str, runner: Runner = subprocess.run) -> str | None:
     title = message.splitlines()[0][:120]
     if not _revert(runner, repo_root, sha, title):
         return f"main is red after Nexus merge {sha[:8]} ({title}); the automatic revert failed"
-    issue = re.search(r"\bCloses #(\d+)", message)
-    if issue:
-        number = issue.group(1)
-        _run(runner, ["gh", "issue", "reopen", number], repo_root)
-        _run(runner, ["gh", "issue", "comment", number, "--body",
-                      f"Reopened: merging this ({sha[:8]}) turned CI on main red, so it was reverted automatically."],
-             repo_root)
+    _reopen_issue(runner, repo_root, message, sha)
     return f"Reverted Nexus merge {sha[:8]} ({title}): CI on main failed after it"
 
 
+def _reopen_issue(runner: Runner, repo_root: str, message: str, sha: str) -> None:
+    """Reopen the issue the merge closed and leave a comment, as the tick does.
+
+    Best effort: a failed reopen or comment is logged, never raised - the
+    caller has already recorded the revert and must not lose its message.
+    """
+    try:
+        issue = re.search(r"\bCloses #(\d+)", message)
+        if issue:
+            number = issue.group(1)
+            _run(runner, ["gh", "issue", "reopen", number], repo_root)
+            _run(runner, ["gh", "issue", "comment", number, "--body",
+                          f"Reopened: merging this ({sha[:8]}) turned CI on main red, so it was reverted automatically."],
+                 repo_root)
+    except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+        logger.warning("main guard: reopening the issue for %s failed: %s", sha[:8], exc)
+
+
+def process_pending(
+    conn: sqlite3.Connection,
+    runner: Runner,
+    repo_root: str,
+    now: datetime | None = None,
+) -> list[str]:
+    """Revisit every pending main-CI rerun row; messages for the owner.
+
+    For each row the second attempt is fetched and decided on (#1032); a
+    row still undecided after two hours is treated as a real failure. A tip
+    lookup or SQLite error is logged and leaves the row pending - the tick
+    must never crash on one row.
+    """
+    from modules import main_ci_rerun
+
+    now = now or datetime.now(timezone.utc)
+    messages: list[str] = []
+    try:
+        rows = main_ci_rerun.pending(conn)
+    except sqlite3.Error as exc:
+        logger.warning("main guard: pending rerun rows unreadable: %s", exc)
+        return messages
+    for row in rows:
+        try:
+            _process_row(main_ci_rerun, conn, runner, repo_root, row, now, messages)
+        except (RuntimeError, KeyError, TypeError, ValueError, OSError,
+                subprocess.SubprocessError, sqlite3.Error) as exc:
+            logger.warning("main guard: rerun row %s left pending: %s", row.get("merge_sha"), exc)
+    return messages
+
+
+def _process_row(
+    rerun: Any,
+    conn: sqlite3.Connection,
+    runner: Runner,
+    repo_root: str,
+    row: dict[str, Any],
+    now: datetime,
+    messages: list[str],
+) -> None:
+    sha = str(row["merge_sha"])
+    conclusion, failed = rerun.fetch_attempt(runner, repo_root, row["run_id"], attempt=2)
+    decision = rerun.decide(row["first_failed"], conclusion, failed)
+    if decision == "wait" and _timed_out(str(row["rerun_requested_at"]), now):
+        decision = "revert"
+    if decision == "wait":
+        return
+    if decision == "keep_flaky":
+        _record_flaky(conn, sha, row["first_failed"], failed, now)
+        return
+    head = _gh_json(runner, repo_root, "repos/{owner}/{repo}/commits/main")
+    tip_sha = str(head["sha"])
+    head_message = str(head["commit"]["message"])
+    if tip_sha != sha:
+        # Never revert a non-tip commit. The owner message goes into the
+        # returned list first, so the row is finalized only once the report is
+        # on its way; a failed record leaves the row pending.
+        messages.append(
+            f"main advanced past Nexus merge {sha[:8]} while its CI rerun was pending; "
+            "not reverting a commit that is no longer the tip"
+        )
+        rerun.record_decision(conn, sha, "reverted")
+        return
+    title = head_message.splitlines()[0][:120]
+    if not _revert(runner, repo_root, sha, title):
+        messages.append(
+            f"main is red after Nexus merge {sha[:8]} ({title}); the automatic revert failed"
+        )
+        return
+    # The report goes into the returned list first, then the issue is
+    # reopened, then the row is finalized: a SQLite failure in record_decision
+    # neither costs the issue its reopen nor swallows the report, and the
+    # row staying pending lets the next tick's advanced-tip branch converge.
+    messages.append(f"Reverted Nexus merge {sha[:8]} ({title}): CI on main failed after it")
+    _reopen_issue(runner, repo_root, head_message, sha)
+    rerun.record_decision(conn, sha, "reverted")
+
+
+def _timed_out(requested_at: str, now: datetime) -> bool:
+    try:
+        requested = datetime.fromisoformat(requested_at)
+    except ValueError:
+        return False
+    if requested.tzinfo is None:
+        requested = requested.replace(tzinfo=timezone.utc)
+    return now - requested > _RERUN_TIMEOUT
+
+
+def _record_flaky(
+    conn: sqlite3.Connection,
+    sha: str,
+    first_failed: set[str],
+    rerun_failed: set[str] | None,
+    now: datetime,
+) -> None:
+    """Log the flaky event and record ``kept_flaky`` in one transaction.
+
+    Committing both together means a failed state update leaves neither
+    write behind, so the next tick cannot insert the same event twice.
+    """
+    from modules import main_ci_rerun
+    from modules.run_store import insert_activity
+
+    first = ", ".join(sorted(first_failed)) or "none"
+    rerun = ", ".join(sorted(rerun_failed or set())) or "none"
+    conn.execute("PRAGMA busy_timeout = 5000")
+    with conn:
+        insert_activity(
+            conn,
+            timestamp=now.isoformat(),
+            entity_type="main_ci_rerun",
+            entity_id=sha,
+            event="flaky_main_ci",
+            message=f"first run failed: {first}; rerun failed: {rerun}; kept as flaky",
+        )
+        main_ci_rerun.set_decision(conn, sha, "kept_flaky")
+
+
+def _fetched_tip(runner: Runner, repo_root: str) -> str | None:
+    """SHA of origin/main after a fresh fetch, or None if it cannot be read."""
+    proc = _run(runner, ["git", "fetch", "origin", "main"], repo_root)
+    if proc.returncode != 0:
+        return None
+    proc = _run(runner, ["git", "rev-parse", "origin/main"], repo_root)
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.strip() or None
+
+
 def _revert(runner: Runner, repo_root: str, sha: str, title: str = "") -> bool:
-    """Revert *sha* on top of origin/main and land it through a pull request."""
+    """Revert *sha* on top of origin/main and land it through a pull request.
+
+    The revert only proceeds while the fetched origin/main is still *sha*:
+    the tip is verified after the fetch and again right before the PR merge,
+    so a push that lands in between can never be reverted by mistake.
+    """
     branch = f"nexus/revert-{sha[:8]}"
     pr_title = f"Revert Nexus merge {sha[:8]}: {title}"[:200]
     pr_body = (
         f"Automatic revert by the main guard: CI on main failed after Nexus merge {sha}. "
         "Opened as a pull request because main only accepts pull requests."
     )
-    # A previous tick may have created the PR but failed to merge it; reusing it
-    # avoids GitHub rejecting a second open PR for the same branch.
-    listed = _run(runner, ["gh", "pr", "list", "--head", branch, "--state", "open", "--json", "number"],
-                  repo_root)
-    if listed.returncode != 0:
-        logger.warning("main guard: gh pr list failed: %s", listed.stderr.strip()[:300])
-        return False
     try:
-        open_prs = json.loads(listed.stdout or "[]")
-    except ValueError:
-        logger.warning("main guard: gh pr list returned unreadable output")
+        # A previous tick may have created the PR but failed to merge it; reusing it
+        # avoids GitHub rejecting a second open PR for the same branch.
+        listed = _run(runner, ["gh", "pr", "list", "--head", branch, "--state", "open", "--json", "number"],
+                      repo_root)
+        if listed.returncode != 0:
+            logger.warning("main guard: gh pr list failed: %s", listed.stderr.strip()[:300])
+            return False
+        try:
+            open_prs = json.loads(listed.stdout or "[]")
+        except ValueError:
+            logger.warning("main guard: gh pr list returned unreadable output")
+            return False
+        with tempfile.TemporaryDirectory(prefix="nexus-revert-") as scratch:
+            worktree = f"{scratch}/main"
+            try:
+                if _fetched_tip(runner, repo_root) != sha:
+                    logger.warning(
+                        "main guard: origin/main is no longer %s; not reverting a non-tip commit",
+                        sha[:8],
+                    )
+                    return False
+                steps = [
+                    (["git", "worktree", "add", "--detach", worktree, "origin/main"], repo_root),
+                    (["git", "revert", "--no-edit", sha], worktree),
+                    # Our own branch: a leftover from an earlier failed attempt is replaced.
+                    (["git", "push", "--force", "origin", f"HEAD:refs/heads/{branch}"], worktree),
+                ]
+                if not open_prs:
+                    steps.append((["gh", "pr", "create", "--base", "main", "--head", branch,
+                                   "--title", pr_title, "--body", pr_body], repo_root))
+                ok = True
+                for argv, cwd in steps:
+                    proc = _run(runner, argv, cwd)
+                    if proc.returncode != 0:
+                        logger.warning("main guard: %s failed: %s", " ".join(argv[:3]), proc.stderr.strip()[:300])
+                        ok = False
+                        break
+                if ok and _fetched_tip(runner, repo_root) != sha:
+                    # main advanced between the fetch above and the merge:
+                    # landing now could revert onto a different tip.
+                    logger.warning("main guard: main advanced before the revert merge of %s", sha[:8])
+                    ok = False
+                if ok:
+                    proc = _run(runner, ["gh", "pr", "merge", branch, "--squash", "--delete-branch"], repo_root)
+                    if proc.returncode != 0:
+                        logger.warning("main guard: gh pr merge failed: %s", proc.stderr.strip()[:300])
+                        ok = False
+                return ok
+            finally:
+                _run(runner, ["git", "worktree", "remove", "--force", worktree], repo_root)
+    except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+        # A raised runner error is an unsuccessful revert, same as a non-zero
+        # exit status; the worktree cleanup above still runs.
+        logger.warning("main guard: revert of %s raised: %s", sha[:8], exc)
         return False
-    with tempfile.TemporaryDirectory(prefix="nexus-revert-") as scratch:
-        worktree = f"{scratch}/main"
-        steps = [
-            (["git", "fetch", "origin", "main"], repo_root),
-            (["git", "worktree", "add", "--detach", worktree, "origin/main"], repo_root),
-            (["git", "revert", "--no-edit", sha], worktree),
-            # Our own branch: a leftover from an earlier failed attempt is replaced.
-            (["git", "push", "--force", "origin", f"HEAD:refs/heads/{branch}"], worktree),
-        ]
-        if not open_prs:
-            steps.append((["gh", "pr", "create", "--base", "main", "--head", branch,
-                           "--title", pr_title, "--body", pr_body], repo_root))
-        steps.append((["gh", "pr", "merge", branch, "--squash", "--delete-branch"], repo_root))
-        ok = True
-        for argv, cwd in steps:
-            proc = _run(runner, argv, cwd)
-            if proc.returncode != 0:
-                logger.warning("main guard: %s failed: %s", " ".join(argv[:3]), proc.stderr.strip()[:300])
-                ok = False
-                break
-        _run(runner, ["git", "worktree", "remove", "--force", worktree], repo_root)
-        return ok
 
 
-__all__ = ["guard_main", "NEXUS_TRAILER"]
+__all__ = ["guard_main", "process_pending", "NEXUS_TRAILER"]
