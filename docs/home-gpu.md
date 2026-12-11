@@ -24,7 +24,10 @@ Everything is behind `NEXUS_HOME_GPU=1` and **off by default**.
 2. **Add the `batch_job` handler to `mailbox_client`** - in the *mailbox repo*,
    not in this repo. The handler picks up `inbox/<job_id>.md` files with
    `type: batch_job` / `to: home-gpu`, runs the job on the local GPU and writes
-   the reply into `outbox/` using the reply contract in section 2.
+   the reply into `outbox/` using the reply contract in section 2. Worker
+   handler note (#1018): when the job payload carries an optional `grammar`
+   field, the handler passes it unchanged as the `grammar` argument of
+   llama-server's `/completion` call.
 3. **Start llama-server** with the Q4_K_M quant of
    `ornith-ai/Ornith-1.5-9B-GGUF`, a 24576-token context, bound to loopback
    only (no inbound connections from anywhere else):
@@ -127,7 +130,9 @@ id>...` sends one `hunk_replay` job per hunk case (the merged diff's non-test
 Python hunks grouped by innermost symbol, at most 5 per experiment). The
 payload is the micro-task prompt plus the base commit id **only** - no file
 content or other repo data leaves the VM; the PC works from its own clone at
-that base commit. The answer body is the edit as SEARCH/REPLACE blocks
+that base commit (with `--arm on`, #1018, the payload additionally carries the
+GBNF `grammar` field for the unit's file when the SR grammar is enabled; with
+`--arm off` it is absent). The answer body is the edit as SEARCH/REPLACE blocks
 (`modules/local_edit_format.py`). `scripts/hunk_replay.py --collect` applies
 each answered edit in a temporary worktree at the base commit, runs the case's
 merged tests and writes the normal `local_replay_units` row with

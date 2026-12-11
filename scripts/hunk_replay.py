@@ -11,7 +11,9 @@ point, which tracks the job in ``home_gpu_jobs`` and falls back to the VM path
 when the PC counts as off). The payload is the micro-task prompt plus the base
 commit id only - no repo data beyond what the VM path already sends to the
 local model; the PC works from its own clone of this repository at that base
-commit. This mode writes **no** replay rows.
+commit. With ``--arm on`` (#1018) the payload additionally carries the GBNF
+``grammar`` field for the unit's file when the SR grammar is enabled. This mode
+writes **no** replay rows.
 
 ``--collect`` picks up the answered jobs: each answer is a SEARCH/REPLACE edit,
 which is applied with the existing SR applier
@@ -49,12 +51,20 @@ from modules.home_gpu.collect import _ensure_schema as _ensure_home_gpu_schema  
 from modules.home_gpu.collect import collect_replies  # noqa: E402
 from modules.local_edit_format import EditFormatError, edits_to_diff  # noqa: E402
 from modules.run_store import DEFAULT_DB_PATH, init_db  # noqa: E402
+from modules.sr_grammar import build_sr_grammar, sr_grammar_enabled  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
 KIND = "hunk_replay"
 HOST_VM = lsh.HOST_VM
 HOST_HOME_GPU = lsh.HOST_HOME_GPU
+
+#: SR grammar probe arms (#1018): ``on`` carries the GBNF grammar in the job
+#: payload, ``off`` sends the payload without it. Default ``off`` - the
+#: historical payload shape - so both arms can be submitted side by side.
+ARM_ON = "on"
+ARM_OFF = "off"
+ARMS = (ARM_ON, ARM_OFF)
 
 #: Appended to the micro-task prompt: the PC answers in one shot, so it must
 #: return the edit as SEARCH/REPLACE blocks, not prose.
@@ -141,16 +151,25 @@ def resolve_cases(experiment_id: str, *, repo_root: str, db_path: str) -> list[d
     } for unit in units]
 
 
-def hunk_case_payload(case: dict[str, Any]) -> dict[str, Any]:
+def hunk_case_payload(case: dict[str, Any], *, arm: str = ARM_OFF) -> dict[str, Any]:
     """The ``hunk_replay`` payload for one case: the prompt plus the base commit id only.
 
     No repo data beyond what the VM path already sends to the local model: the
     prompt is the micro-task (issue title, goal line, file and symbol); the PC
     reads the file content from its own clone at ``base_commit``.
+
+    With *arm* ``on`` (#1018) and the SR grammar enabled, the payload also
+    carries a ``grammar`` field - the GBNF grammar for SEARCH/REPLACE blocks on
+    the unit's file, built by :func:`modules.sr_grammar.build_sr_grammar` - so
+    the PC's worker can pass it to llama-server's ``/completion`` unchanged.
+    With *arm* ``off`` the field is absent.
     """
     unit = case["unit"]
     prompt = lsh.micro_task(case["title"], case["summary"], unit, reduced=False) + REPLY_INSTRUCTIONS
-    return {"base_commit": case["base"], "prompt": prompt}
+    payload: dict[str, Any] = {"base_commit": case["base"], "prompt": prompt}
+    if arm == ARM_ON and sr_grammar_enabled():
+        payload["grammar"] = build_sr_grammar([unit.file])
+    return payload
 
 
 # ---- submission (#858 --via home-gpu) ----------------------------------------
@@ -206,6 +225,7 @@ def submit_home_gpu_hunks(
     mailbox_dir: Path | str,
     variant: str | None = None,
     deadline_s: int = home_gpu_jobs.DEFAULT_DEADLINE_S,
+    arm: str = ARM_OFF,
     commit: bool = True,
     now: datetime | None = None,
     submit_fn: Callable[..., str] | None = None,
@@ -218,6 +238,9 @@ def submit_home_gpu_hunks(
     path when the PC counts as off). Returns at once and writes **no** replay
     rows; :func:`collect_home_gpu_hunks` does that once the PC answered.
 
+    *arm* is the SR grammar probe arm (#1018): ``on`` adds the GBNF ``grammar``
+    field to each payload (when the SR grammar is enabled), ``off`` omits it.
+
     Crash and re-run safety: the case row (with its payload) is committed under
     a fresh job id *before* ``submit_job`` runs. A run interrupted between the
     two leaves the case in ``submitting``; the next run re-submits it under the
@@ -229,9 +252,11 @@ def submit_home_gpu_hunks(
     if not home_gpu.home_gpu_enabled():
         raise home_gpu.HomeGpuDisabled(
             f"{home_gpu_jobs.ENV_FLAG}=1 is not set; home-GPU jobs are off")
+    if arm not in ARMS:
+        raise ValueError(f"arm must be one of {ARMS}, got {arm!r}")
     variant = variant or lsr.prompt_variant()
     submit = submit_fn or home_gpu.submit_job
-    build = payload_fn or hunk_case_payload
+    build = payload_fn or (lambda case: hunk_case_payload(case, arm=arm))
     conn = init_db(db_path)
     conn.row_factory = sqlite3.Row
     try:
@@ -425,6 +450,24 @@ def score_home_gpu_hunk(
         lsr.remove_worktree(repo_root, worktree)
 
 
+def _payload_sr_grammar(payload_json: Any) -> int | None:
+    """The ``sr_grammar`` flag as carried by the job payload (#1018).
+
+    Read from the payload the PC was actually sent - never from the VM
+    environment - so an ``on`` arm records 1 and an ``off`` arm 0 regardless of
+    ``NEXUS_LOCAL_SR_GRAMMAR`` on the collecting VM. ``None`` when the stored
+    payload cannot be parsed.
+    """
+    try:
+        payload = json.loads(payload_json)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    grammar = payload.get("grammar")
+    return 1 if isinstance(grammar, str) and grammar else 0
+
+
 def _case_row(case: sqlite3.Row, outcome: dict[str, Any]) -> tuple[list[str], list[Any]]:
     """The ``local_replay_units`` column values for one collected case (host='home-gpu')."""
     columns = [
@@ -445,7 +488,7 @@ def _case_row(case: sqlite3.Row, outcome: dict[str, Any]) -> tuple[list[str], li
         int(outcome.get("tests_passed") or 0), int(outcome.get("tests_total") or 0),
         int(outcome.get("tests_ok") or 0), round(float(outcome.get("overlap") or 0.0), 6),
         round(seconds, 3), int(outcome.get("rounds") or 0),
-        int(case["job_prompt_tokens"] or 0), 0, None,
+        int(case["job_prompt_tokens"] or 0), 0, _payload_sr_grammar(case["payload_json"]),
         int(outcome.get("format_rounds") or 0), generation_tps,
         (str(outcome["error"])[:lsr._MAX_ERROR_CHARS] if outcome.get("error") else None),
         1, _now_iso(), _now_iso(),
@@ -572,6 +615,9 @@ def main(argv: list[str] | None = None) -> int:
                         help="mailbox working copy (default: AGENT_MAILBOX_REPO_PATH)")
     parser.add_argument("--via", choices=(HOST_VM, HOST_HOME_GPU), default=HOST_VM,
                         help="vm: run the local replay here; home-gpu: submit hunk_replay jobs")
+    parser.add_argument("--arm", choices=ARMS, default=ARM_OFF,
+                        help="SR grammar probe arm for home-gpu jobs (#1018): on adds the "
+                             "GBNF grammar field to the payload, off omits it")
     parser.add_argument("--collect", action="store_true",
                         help="collect answered home-gpu jobs into host=home-gpu replay rows")
     parser.add_argument("--variant", default=None, help="prompt variant label")
@@ -602,7 +648,7 @@ def main(argv: list[str] | None = None) -> int:
         report = submit_home_gpu_hunks(
             args.experiments, db_path=args.db_path, repo_root=args.repo_root,
             mailbox_dir=args.mailbox_dir, variant=args.variant, deadline_s=args.deadline_s,
-            commit=not args.no_commit,
+            arm=args.arm, commit=not args.no_commit,
         )
         print(json.dumps(report, indent=2, default=str))
         return 0
