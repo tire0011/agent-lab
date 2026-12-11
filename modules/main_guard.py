@@ -8,6 +8,12 @@ undone.
 The revert goes through a pull request (branch ``nexus/revert-<sha>``, PR,
 squash merge), never a direct push, so main can be protected by a ruleset that
 requires pull requests.
+
+Every tick also revisits pending main-CI rerun rows (``main_ci_reruns``,
+claimed in #1026): the second attempt of the failed run is fetched (#1032),
+:func:`modules.main_ci_rerun.decide` picks wait/keep_flaky/revert, and the
+outcome is recorded once. Nothing creates pending rows yet (#1033), so this
+is inert until claims exist.
 """
 
 from __future__ import annotations
@@ -15,14 +21,19 @@ from __future__ import annotations
 import json
 import logging
 import re
+import sqlite3
 import subprocess
 import tempfile
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 logger = logging.getLogger(__name__)
 
 NEXUS_TRAILER = "Nexus-Experiment:"
 _WORKFLOW = "tests.yml"
+# A rerun that still has not finished after this long is treated as a real
+# failure and the merge is reverted instead of waiting forever.
+_RERUN_TIMEOUT = timedelta(hours=2)
 
 Runner = Callable[..., subprocess.CompletedProcess]
 
@@ -38,8 +49,23 @@ def _gh_json(runner: Runner, repo_root: str, path: str) -> Any:
     return json.loads(proc.stdout or "null")
 
 
-def guard_main(repo_root: str, runner: Runner = subprocess.run) -> str | None:
-    """Revert a red Nexus merge at the tip of main; a message for the owner, or None."""
+def guard_main(
+    repo_root: str,
+    runner: Runner = subprocess.run,
+    conn: sqlite3.Connection | None = None,
+) -> str | None:
+    """Revisit pending rerun rows (when *conn* is given), then revert a red Nexus
+    merge at the tip of main; a message for the owner, or None."""
+    messages: list[str] = []
+    if conn is not None:
+        messages.extend(process_pending(conn, runner, repo_root))
+    message = _guard_tip(runner, repo_root)
+    if message:
+        messages.append(message)
+    return "\n".join(messages) if messages else None
+
+
+def _guard_tip(runner: Runner, repo_root: str) -> str | None:
     try:
         head = _gh_json(runner, repo_root, "repos/{owner}/{repo}/commits/main")
         sha = str(head["sha"])
@@ -60,6 +86,12 @@ def guard_main(repo_root: str, runner: Runner = subprocess.run) -> str | None:
     title = message.splitlines()[0][:120]
     if not _revert(runner, repo_root, sha, title):
         return f"main is red after Nexus merge {sha[:8]} ({title}); the automatic revert failed"
+    _reopen_issue(runner, repo_root, message, sha)
+    return f"Reverted Nexus merge {sha[:8]} ({title}): CI on main failed after it"
+
+
+def _reopen_issue(runner: Runner, repo_root: str, message: str, sha: str) -> None:
+    """Reopen the issue the merge closed and leave a comment, as the tick does."""
     issue = re.search(r"\bCloses #(\d+)", message)
     if issue:
         number = issue.group(1)
@@ -67,7 +99,111 @@ def guard_main(repo_root: str, runner: Runner = subprocess.run) -> str | None:
         _run(runner, ["gh", "issue", "comment", number, "--body",
                       f"Reopened: merging this ({sha[:8]}) turned CI on main red, so it was reverted automatically."],
              repo_root)
-    return f"Reverted Nexus merge {sha[:8]} ({title}): CI on main failed after it"
+
+
+def process_pending(
+    conn: sqlite3.Connection,
+    runner: Runner,
+    repo_root: str,
+    now: datetime | None = None,
+) -> list[str]:
+    """Revisit every pending main-CI rerun row; messages for the owner.
+
+    For each row the second attempt is fetched and decided on (#1032); a
+    row still undecided after two hours is treated as a real failure. A tip
+    lookup or SQLite error is logged and leaves the row pending - the tick
+    must never crash on one row.
+    """
+    from modules import main_ci_rerun
+
+    now = now or datetime.now(timezone.utc)
+    messages: list[str] = []
+    try:
+        rows = main_ci_rerun.pending(conn)
+    except sqlite3.Error as exc:
+        logger.warning("main guard: pending rerun rows unreadable: %s", exc)
+        return messages
+    for row in rows:
+        try:
+            _process_row(main_ci_rerun, conn, runner, repo_root, row, now, messages)
+        except (RuntimeError, KeyError, TypeError, ValueError, OSError,
+                subprocess.SubprocessError, sqlite3.Error) as exc:
+            logger.warning("main guard: rerun row %s left pending: %s", row.get("merge_sha"), exc)
+    return messages
+
+
+def _process_row(
+    rerun: Any,
+    conn: sqlite3.Connection,
+    runner: Runner,
+    repo_root: str,
+    row: dict[str, Any],
+    now: datetime,
+    messages: list[str],
+) -> None:
+    sha = str(row["merge_sha"])
+    conclusion, failed = rerun.fetch_attempt(runner, repo_root, row["run_id"], attempt=2)
+    decision = rerun.decide(row["first_failed"], conclusion, failed)
+    if decision == "wait" and _timed_out(str(row["rerun_requested_at"]), now):
+        decision = "revert"
+    if decision == "wait":
+        return
+    if decision == "keep_flaky":
+        _record_flaky(conn, sha, row["first_failed"], failed, now)
+        rerun.record_decision(conn, sha, "kept_flaky")
+        return
+    head = _gh_json(runner, repo_root, "repos/{owner}/{repo}/commits/main")
+    tip_sha = str(head["sha"])
+    head_message = str(head["commit"]["message"])
+    if tip_sha != sha:
+        # Never revert a non-tip commit: report the owner first, then record.
+        messages.append(
+            f"main advanced past Nexus merge {sha[:8]} while its CI rerun was pending; "
+            "not reverting a commit that is no longer the tip"
+        )
+        rerun.record_decision(conn, sha, "reverted")
+        return
+    title = head_message.splitlines()[0][:120]
+    if not _revert(runner, repo_root, sha, title):
+        messages.append(
+            f"main is red after Nexus merge {sha[:8]} ({title}); the automatic revert failed"
+        )
+        return
+    rerun.record_decision(conn, sha, "reverted")
+    _reopen_issue(runner, repo_root, head_message, sha)
+    messages.append(f"Reverted Nexus merge {sha[:8]} ({title}): CI on main failed after it")
+
+
+def _timed_out(requested_at: str, now: datetime) -> bool:
+    try:
+        requested = datetime.fromisoformat(requested_at)
+    except ValueError:
+        return False
+    if requested.tzinfo is None:
+        requested = requested.replace(tzinfo=timezone.utc)
+    return now - requested > _RERUN_TIMEOUT
+
+
+def _record_flaky(
+    conn: sqlite3.Connection,
+    sha: str,
+    first_failed: set[str],
+    rerun_failed: set[str] | None,
+    now: datetime,
+) -> None:
+    from modules.run_store import insert_activity
+
+    first = ", ".join(sorted(first_failed)) or "none"
+    rerun = ", ".join(sorted(rerun_failed or set())) or "none"
+    with conn:
+        insert_activity(
+            conn,
+            timestamp=now.isoformat(),
+            entity_type="main_ci_rerun",
+            entity_id=sha,
+            event="flaky_main_ci",
+            message=f"first run failed: {first}; rerun failed: {rerun}; kept as flaky",
+        )
 
 
 def _revert(runner: Runner, repo_root: str, sha: str, title: str = "") -> bool:
@@ -114,4 +250,4 @@ def _revert(runner: Runner, repo_root: str, sha: str, title: str = "") -> bool:
         return ok
 
 
-__all__ = ["guard_main", "NEXUS_TRAILER"]
+__all__ = ["guard_main", "process_pending", "NEXUS_TRAILER"]
