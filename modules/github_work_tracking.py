@@ -128,6 +128,20 @@ def failing_test_names(text: str | None, *, limit: int | None = None) -> list[st
     return names[:limit]
 
 
+def failing_test_names_in_job_log(log: str | None, *, limit: int | None = None) -> list[str]:
+    """The distinct failing tests named in a raw GitHub Actions job log.
+
+    Every line of a job log starts with an ISO timestamp (and may carry ANSI
+    colour codes); both are removed before matching, since the test-line
+    pattern is anchored at the start of the line (#1022).
+    """
+    cleaned = "\n".join(
+        _CI_LOG_COLOR_RE.sub("", _CI_LOG_PREFIX_RE.sub("", line))
+        for line in (log or "").splitlines()
+    )
+    return failing_test_names(cleaned, limit=limit)
+
+
 def _ci_failure_detail_text(job: str, step: str | None, log: str) -> str:
     """Job, step, failing tests and log tail, redacted and within the cap.
 

@@ -962,7 +962,7 @@ def _run_tick(args: argparse.Namespace) -> int:
         _reconcile_stale_claims(args.db_path)
         from modules.main_guard import guard_main
 
-        reverted = guard_main(args.repo_root)
+        reverted = guard_main(args.repo_root, db_path=args.db_path)
         if reverted:
             logger.warning("main guard: %s", reverted)
             _events.append(reverted)
