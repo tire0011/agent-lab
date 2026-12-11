@@ -29,7 +29,7 @@ class FakeRunner:
             out = json.dumps({"sha": "abc123", "commit": {"message": self.message}})
         elif argv[:2] == ["gh", "api"]:
             out = json.dumps({"workflow_runs": [
-                {"head_sha": "abc123", "status": "completed", "conclusion": self.conclusion}
+                {"id": 42, "head_sha": "abc123", "status": "completed", "conclusion": self.conclusion}
             ]})
         if self.fail_on and argv[:2] == self.fail_on:
             code = 1
@@ -104,11 +104,18 @@ class GuardMainWithStoreTests(unittest.TestCase):
         self.assertIsNone(guard_main("/repo", runner=runner, conn=self.conn))
         self.assertFalse(runner.ran("git", "revert"))
 
-    def test_an_unclaimed_red_tip_is_still_reverted(self):
+    def test_an_unclaimed_red_tip_is_claimed_and_rerun_not_reverted(self):
+        # With a connection the red tip is claimed and its failed run POSTed
+        # for a rerun instead of reverting at once (#1034); the pending row
+        # decides on later ticks.
         claim_rerun(self.conn, "ddd999", 43, {"tests/test_a.py::test_1"})
         runner = FakeRunner(NEXUS)
-        self.assertIn("Reverted Nexus merge abc123", guard_main("/repo", runner=runner, conn=self.conn))
-        self.assertTrue(runner.ran("git", "revert", "--no-edit", "abc123"))
+        self.assertIsNone(guard_main("/repo", runner=runner, conn=self.conn))
+        self.assertFalse(runner.ran("git", "revert"))
+        self.assertTrue(runner.ran("gh", "api", "-X", "POST"))
+        row = self.conn.execute(
+            "SELECT run_id, state FROM main_ci_reruns WHERE merge_sha = 'abc123'").fetchone()
+        self.assertEqual(row, ("42", "pending"))
 
     def test_without_a_conn_only_the_legacy_tip_check_runs(self):
         claim_rerun(self.conn, "abc123", 42, {"tests/test_a.py::test_1"})
