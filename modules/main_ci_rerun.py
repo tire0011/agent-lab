@@ -1,11 +1,14 @@
 """Failing-test parsing, revert decision, and per-merge rerun state (#1025, #1026).
 
-The parsing/decision half is pure: no GitHub API calls live here, callers
-fetch the Actions log text and the rerun conclusion themselves and pass them
-in. The state half persists one ``main_ci_reruns`` row per merge SHA in the
-run_store SQLite database (created by :func:`ensure_schema`, wired into
-``run_store.init_db``), so a main-CI rerun is claimed and decided exactly once
-even across processes: part 2 of #1022, not yet wired into the guard.
+The parsing/decision half is pure: :func:`failing_tests` and :func:`decide`
+take the Actions log text and the rerun conclusion as plain values. The
+runner half (#1032, part 3 of #1022) fetches that data from GitHub through the
+same ``runner`` callable as ``main_guard.guard_main`` (:func:`fetch_attempt`,
+:func:`request_rerun`); nothing calls them yet. The state half persists one
+``main_ci_reruns`` row per merge SHA in the run_store SQLite database
+(created by :func:`ensure_schema`, wired into ``run_store.init_db``), so a
+main-CI rerun is claimed and decided exactly once even across processes:
+part 2 of #1022, not yet wired into the guard.
 """
 
 from __future__ import annotations
@@ -13,8 +16,11 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import subprocess
 from datetime import datetime, timezone
 from typing import Any, Literal
+
+from modules.main_guard import Runner
 
 # Raw Actions log lines start with e.g. "2026-08-13T10:00:01.1234567Z ".
 _TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T[\d:.]+Z ")
@@ -59,6 +65,99 @@ def decide(
     if first_failed & rerun_failed:
         return "revert"
     return "keep_flaky"
+
+
+# --- Pure-runner GitHub helpers (#1032, part 3 of #1022) --------------------
+#
+# Same runner callable as main_guard: runner(argv, cwd=...) -> CompletedProcess.
+# Nothing calls these yet; the guard wires them in later.
+
+
+def _run(runner: Runner, argv: list[str], cwd: str) -> subprocess.CompletedProcess | None:
+    try:
+        proc = runner(argv, cwd=cwd, capture_output=True, text=True, timeout=120, check=False)
+    except Exception:
+        return None
+    return proc if proc.returncode == 0 else None
+
+
+def request_rerun(runner: Runner, repo_root: str, run_id: int | str) -> bool:
+    """POST ``rerun-failed-jobs`` once and report whether it succeeded."""
+    proc = _run(
+        runner,
+        ["gh", "api", "-X", "POST",
+         f"repos/{{owner}}/{{repo}}/actions/runs/{run_id}/rerun-failed-jobs"],
+        repo_root,
+    )
+    return proc is not None
+
+
+def _failed_job_ids(stdout: str) -> list[int]:
+    """Decode the separate JSON objects emitted by ``gh api --paginate``."""
+    remaining = stdout.strip()
+    if not remaining:
+        raise ValueError("missing jobs pages")
+    decoder = json.JSONDecoder()
+    failed_ids = []
+    while remaining:
+        page, end = decoder.raw_decode(remaining)
+        remaining = remaining[end:].lstrip()
+        if not isinstance(page, dict) or not isinstance(page.get("jobs"), list):
+            raise ValueError("invalid jobs page")
+        for job in page["jobs"]:
+            if not isinstance(job, dict) or not isinstance(job.get("conclusion"), str):
+                raise ValueError("invalid job")
+            if job["conclusion"] == "failure":
+                if type(job.get("id")) is not int:
+                    raise ValueError("invalid failed job id")
+                failed_ids.append(job["id"])
+    return failed_ids
+
+
+def fetch_attempt(
+    runner: Runner, repo_root: str, run_id: int | str, attempt: int
+) -> tuple[str | None, set[str] | None]:
+    """(conclusion, failing tests) of rerun attempt *attempt* of run *run_id*.
+
+    ``(None, None)`` while the attempt does not exist yet or is not
+    completed. Once completed, the failing tests are the union of
+    :func:`failing_tests` over the logs of the attempt's failed jobs; if the
+    job list or any failed-job log cannot be read, the set is None and
+    :func:`decide` reverts (fail safe).
+    """
+    base = f"repos/{{owner}}/{{repo}}/actions/runs/{run_id}"
+    proc = _run(runner, ["gh", "api", f"{base}/attempts/{attempt}"], repo_root)
+    if proc is None:
+        return None, None
+    try:
+        payload = json.loads(proc.stdout or "null")
+    except ValueError:
+        return None, None
+    if not isinstance(payload, dict) or payload.get("status") != "completed":
+        return None, None
+    conclusion = payload.get("conclusion")
+    if not isinstance(conclusion, str) or not conclusion:
+        return None, None
+    jobs_proc = _run(
+        runner, ["gh", "api", f"{base}/attempts/{attempt}/jobs", "--paginate"], repo_root
+    )
+    if jobs_proc is None:
+        return conclusion, None
+    try:
+        failed_ids = _failed_job_ids(jobs_proc.stdout or "")
+    except ValueError:
+        return conclusion, None
+    failed: set[str] = set()
+    for job_id in failed_ids:
+        log_proc = _run(
+            runner,
+            ["gh", "api", f"repos/{{owner}}/{{repo}}/actions/jobs/{job_id}/logs"],
+            repo_root,
+        )
+        if log_proc is None:
+            return conclusion, None
+        failed |= failing_tests(log_proc.stdout or "")
+    return conclusion, failed
 
 
 # --- Per-merge rerun state in SQLite (#1026, part 2 of #1022) -------------

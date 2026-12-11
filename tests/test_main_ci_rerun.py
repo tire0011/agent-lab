@@ -1,9 +1,11 @@
-"""Parser + revert decision (#1025) and per-merge rerun state in SQLite (#1026)."""
+"""Parser + revert decision (#1025), per-merge rerun state in SQLite (#1026),
+and the pure-runner fetch/POST helpers (#1032)."""
 
 from __future__ import annotations
 
 import json
 import sqlite3
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -14,8 +16,10 @@ from modules.main_ci_rerun import (
     claim_rerun,
     decide,
     failing_tests,
+    fetch_attempt,
     pending,
     record_decision,
+    request_rerun,
 )
 
 # Real-format Actions log excerpt: GitHub timestamp prefix, ANSI color codes
@@ -204,6 +208,174 @@ class RerunStateTests(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertEqual(len(results), 2)
         self.assertEqual(sum(results), 1)
+
+
+# --- Pure-runner GitHub helpers: fetch_attempt / request_rerun (#1032) -----
+
+RUN = "repos/{owner}/{repo}/actions/runs/42"
+ATTEMPT = f"{RUN}/attempts/2"
+JOBS = f"{ATTEMPT}/jobs"
+def log_path(job):
+    return f"repos/{{owner}}/{{repo}}/actions/jobs/{job}/logs"
+
+ATTEMPT_IN_PROGRESS = json.dumps({"status": "in_progress", "conclusion": None})
+ATTEMPT_SUCCESS = json.dumps({"status": "completed", "conclusion": "success"})
+ATTEMPT_FAILURE = json.dumps({"status": "completed", "conclusion": "failure"})
+JOBS_PAYLOAD = json.dumps({"total_count": 3, "jobs": [
+    {"id": 1001, "name": "tests (3.11)", "status": "completed", "conclusion": "success"},
+    {"id": 1002, "name": "lint", "status": "completed", "conclusion": "failure"},
+    {"id": 1003, "name": "e2e", "status": "completed", "conclusion": "failure"},
+]})
+JOBS_OK = json.dumps({"total_count": 1, "jobs": [
+    {"id": 1001, "name": "tests (3.11)", "status": "completed", "conclusion": "success"},
+]})
+LOG_1002 = "\n".join([
+    "2026-08-13T11:00:01.0000001Z FAILED tests/test_a.py::test_1 - assert 1 == 2",
+    "2026-08-13T11:00:02.0Z \x1b[31mFAILED\x1b[0m tests/test_b.py::test_2 - boom",
+])
+LOG_1003 = "2026-08-13T11:00:03.0Z FAILED tests/test_c.py::test_3 - nope\n"
+
+
+class FakeGhRunner:
+    """gh api answers keyed by exact path; a -X POST returns post_code."""
+
+    def __init__(self, responses, post_code=0):
+        self.responses = responses
+        self.post_code = post_code
+        self.calls = []
+
+    def __call__(self, argv, **_kwargs):
+        self.calls.append(argv)
+        if argv[2] == "-X":
+            code, err = self.post_code, "POST failed" if self.post_code else ""
+            return subprocess.CompletedProcess(argv, code, "", err)
+        if argv[2] == JOBS:
+            assert argv == ["gh", "api", JOBS, "--paginate"]
+        response = self.responses.get(argv[2], (404, ""))
+        if isinstance(response, BaseException):
+            raise response
+        code, out = response
+        return subprocess.CompletedProcess(argv, code, out, "" if code == 0 else "not found")
+
+
+class FetchAttemptTests(unittest.TestCase):
+    def fetch(self, responses):
+        runner = FakeGhRunner(responses)
+        return fetch_attempt(runner, "/repo", 42, 2), runner
+
+    def test_in_progress_attempt_returns_none_none_without_fetching_jobs(self):
+        (result, runner) = self.fetch({ATTEMPT: (0, ATTEMPT_IN_PROGRESS)})
+        self.assertEqual(result, (None, None))
+        self.assertEqual([c[2] for c in runner.calls], [ATTEMPT])
+
+    def test_missing_attempt_returns_none_none(self):
+        (result, _) = self.fetch({})  # every path 404s
+        self.assertEqual(result, (None, None))
+
+    def test_invalid_attempt_returns_none_none(self):
+        for payload in ("{", '{"status":"completed","conclusion":42}'):
+            with self.subTest(payload=payload):
+                result, runner = self.fetch({ATTEMPT: (0, payload)})
+                self.assertEqual(result, (None, None))
+                self.assertEqual([call[2] for call in runner.calls], [ATTEMPT])
+
+    def test_success_attempt_returns_empty_failed_set(self):
+        (result, runner) = self.fetch({ATTEMPT: (0, ATTEMPT_SUCCESS), JOBS: (0, JOBS_OK)})
+        self.assertEqual(result, ("success", set()))
+        self.assertNotIn(log_path(1001), [c[2] for c in runner.calls])
+
+    def test_failure_attempt_unions_failed_job_logs(self):
+        jobs = json.loads(JOBS_PAYLOAD)["jobs"]
+        pages = [json.dumps({"total_count": 3, "jobs": page}) for page in (jobs[:2], jobs[2:])]
+        (result, runner) = self.fetch({
+            ATTEMPT: (0, ATTEMPT_FAILURE),
+            JOBS: (0, "".join(pages)),
+            log_path(1002): (0, LOG_1002),
+            log_path(1003): (0, LOG_1003),
+        })
+        self.assertEqual(result, ("failure", {
+            "tests/test_a.py::test_1",
+            "tests/test_b.py::test_2",
+            "tests/test_c.py::test_3",
+        }))
+        fetched = [c[2] for c in runner.calls]
+        self.assertIn(log_path(1002), fetched)
+        self.assertIn(log_path(1003), fetched)
+        self.assertNotIn(log_path(1001), fetched)  # only failed jobs
+
+    def test_unreadable_failed_log_returns_none_set_and_decides_revert(self):
+        (result, _) = self.fetch({
+            ATTEMPT: (0, ATTEMPT_FAILURE),
+            JOBS: (0, JOBS_PAYLOAD),
+            log_path(1002): (0, LOG_1002),
+            # log_path(1003) missing -> 404
+        })
+        self.assertEqual(result, ("failure", None))
+        self.assertEqual(decide({"tests/test_a.py::test_1"}, *result), "revert")
+
+    def test_runner_timeout_at_each_fetch_stage(self):
+        responses = {
+            ATTEMPT: (0, ATTEMPT_FAILURE), JOBS: (0, JOBS_PAYLOAD),
+            log_path(1002): (0, LOG_1002), log_path(1003): (0, LOG_1003),
+        }
+        for path in responses:
+            with self.subTest(path=path):
+                timeout = subprocess.TimeoutExpired(["gh", "api", path], 120)
+                result, runner = self.fetch({**responses, path: timeout})
+                expected = (None, None) if path == ATTEMPT else ("failure", None)
+                self.assertEqual(result, expected)
+                self.assertEqual(runner.calls[-1][2], path)
+
+    def test_incomplete_pagination_discards_partial_output(self):
+        for response in ((1, JOBS_PAYLOAD), (0, JOBS_PAYLOAD + '{"jobs":')):
+            with self.subTest(response=response):
+                result, runner = self.fetch({ATTEMPT: (0, ATTEMPT_FAILURE), JOBS: response})
+                self.assertEqual(result, ("failure", None))
+                self.assertEqual([call[2] for call in runner.calls], [ATTEMPT, JOBS])
+
+    def test_fetch_can_restart_after_interruption(self):
+        runner = FakeGhRunner({
+            ATTEMPT: (0, ATTEMPT_FAILURE), JOBS: (0, JOBS_PAYLOAD),
+            log_path(1002): (0, LOG_1002), log_path(1003): KeyboardInterrupt(),
+        })
+        with self.assertRaises(KeyboardInterrupt):
+            fetch_attempt(runner, "/repo", 42, 2)
+        runner.responses[log_path(1003)] = (0, LOG_1003)
+        runner.responses[log_path(1002)] = (0, "")
+        for _ in range(2):
+            self.assertEqual(
+                fetch_attempt(runner, "/repo", 42, 2),
+                ("failure", {"tests/test_c.py::test_3"}),
+            )
+
+
+class RequestRerunTests(unittest.TestCase):
+    def test_posts_rerun_failed_jobs(self):
+        runner = FakeGhRunner({})
+        self.assertTrue(request_rerun(runner, "/repo", 42))
+        self.assertEqual(runner.calls, [["gh", "api", "-X", "POST", f"{RUN}/rerun-failed-jobs"]])
+
+    def test_nonzero_exit_returns_false(self):
+        runner = FakeGhRunner({}, post_code=1)
+        self.assertFalse(request_rerun(runner, "/repo", 42))
+
+    def test_post_crash_returns_false_without_retry(self):
+        calls = []
+
+        def runner(argv, **_kwargs):
+            calls.append(argv)
+            raise RuntimeError("runner crashed before reporting the outcome")
+
+        self.assertFalse(request_rerun(runner, "/repo", 42))
+        self.assertEqual(len(calls), 1)
+
+    def test_explicit_second_post_uses_its_own_result(self):
+        runner = FakeGhRunner({})
+        self.assertTrue(request_rerun(runner, "/repo", 42))
+        runner.post_code = 1
+        self.assertFalse(request_rerun(runner, "/repo", 42))
+        self.assertEqual(len(runner.calls), 2)
+        self.assertEqual(runner.calls[0], runner.calls[1])
 
 
 if __name__ == "__main__":
