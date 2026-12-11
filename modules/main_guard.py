@@ -12,6 +12,13 @@ is told instead). Missing logs, a failed rerun POST, or a pending row older
 than two hours decide ``revert`` (fail safe). A ``keep_flaky`` decision writes a
 ``flaky_main_ci`` activity event naming the tests.
 
+``reverted`` is stored only after the revert has landed (or when main has
+moved on and the owner is told instead), so a failed revert keeps the row
+pending and is retried on the next tick; a failed rerun POST flags the row
+``revert_due`` for the same reason. When the tip of main cannot be looked up,
+revert decisions are deferred to the next tick. Database errors never escape
+:func:`guard_main`: it falls back to the immediate revert below.
+
 The revert itself goes through a pull request (branch ``nexus/revert-<sha>``,
 PR, squash merge), never a direct push, so main can be protected by a ruleset
 that requires pull requests. Without a database connection the guard keeps its
@@ -35,6 +42,7 @@ from modules.main_ci_rerun import (
     decide,
     ensure_schema,
     failing_tests,
+    mark_revert_due,
     pending,
     record_decision,
 )
@@ -115,12 +123,16 @@ def _rerun_outcome(
 
 
 def _post_rerun_failed_jobs(runner: Runner, repo_root: str, run_id: int | str) -> bool:
-    proc = _run(
-        runner,
-        ["gh", "api", "-X", "POST",
-         f"repos/{{owner}}/{{repo}}/actions/runs/{run_id}/rerun-failed-jobs"],
-        repo_root,
-    )
+    try:
+        proc = _run(
+            runner,
+            ["gh", "api", "-X", "POST",
+             f"repos/{{owner}}/{{repo}}/actions/runs/{run_id}/rerun-failed-jobs"],
+            repo_root,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning("main guard: rerun-failed-jobs POST failed: %s", exc)
+        return False
     if proc.returncode != 0:
         logger.warning("main guard: rerun-failed-jobs POST failed: %s", proc.stderr.strip()[:300])
         return False
@@ -137,69 +149,116 @@ def _pending_timed_out(requested_at: str) -> bool:
     return datetime.now(timezone.utc) - claimed > _PENDING_TIMEOUT
 
 
+def _tip(runner: Runner, repo_root: str) -> tuple[str, str] | None:
+    """(sha, message) of the tip of main, or None when it cannot be determined."""
+    try:
+        head = _gh_json(runner, repo_root, "repos/{owner}/{repo}/commits/main")
+        return str(head["sha"]), str(head["commit"]["message"])
+    except _LOOKUP_ERRORS as exc:
+        logger.warning("main guard: lookup failed: %s", exc)
+        return None
+
+
+def _record_reverted(conn: sqlite3.Connection, sha: str) -> None:
+    """Store ``reverted`` after the fact; a DB error only delays it to the next tick.
+
+    The row then stays pending; the next tick sees the revert commit at the tip
+    (or main moved on) and records the decision without reverting again.
+    """
+    try:
+        record_decision(conn, sha, "reverted")
+    except sqlite3.Error as exc:
+        logger.warning("main guard: could not record revert of %s: %s", sha[:8], exc)
+
+
 def guard_main(
     repo_root: str, runner: Runner = subprocess.run, conn: sqlite3.Connection | None = None
 ) -> str | None:
     """Revisit pending main-CI reruns; rerun or revert a red Nexus merge at the tip.
 
-    Returns a message for the owner, or None. With *conn* (run_store database)
-    a red Nexus merge at the tip is claimed once and rerun instead of reverted;
-    without *conn* the original immediate revert runs.
+    Returns a message for the owner, or None; never raises for lookup or
+    database errors. With *conn* (run_store database) a red Nexus merge at the
+    tip is claimed once and rerun instead of reverted; without *conn*, or when
+    the database fails, the original immediate revert runs (fail safe).
     """
     messages: list[str] = []
-    head: dict[str, Any] | None = None
+    tip = _tip(runner, repo_root)
+    # Merges a revert was attempted for this tick: never twice in one tick.
+    attempted: set[str] = set()
+
+    if conn is not None:
+        try:
+            ensure_schema(conn)
+            messages.extend(_revisit_pending(repo_root, runner, conn, tip, attempted))
+        except sqlite3.Error as exc:
+            logger.warning("main guard: rerun database unavailable, reverting directly: %s", exc)
+            conn = None
+
+    if tip is None:
+        return "\n".join(messages) if messages else None
+    sha, message = tip
+    if NEXUS_TRAILER not in message or sha in attempted:
+        return "\n".join(messages) if messages else None
     try:
-        head = _gh_json(runner, repo_root, "repos/{owner}/{repo}/commits/main")
-    except _LOOKUP_ERRORS as exc:
+        runs = _gh_json(
+            runner, repo_root,
+            f"repos/{{owner}}/{{repo}}/actions/workflows/{_WORKFLOW}/runs?head_sha={sha}&per_page=5",
+        ).get("workflow_runs") or []
+    except (*_LOOKUP_ERRORS, AttributeError) as exc:
         logger.warning("main guard: lookup failed: %s", exc)
-
-    if conn is not None:
-        ensure_schema(conn)
-        messages.extend(_revisit_pending(repo_root, runner, conn, head))
-
-    if head is not None:
-        message = str(head["commit"]["message"])
-        if NEXUS_TRAILER in message:
-            sha = str(head["sha"])
-            try:
-                runs = _gh_json(
-                    runner, repo_root,
-                    f"repos/{{owner}}/{{repo}}/actions/workflows/{_WORKFLOW}/runs?head_sha={sha}&per_page=5",
-                ).get("workflow_runs") or []
-            except _LOOKUP_ERRORS as exc:
-                logger.warning("main guard: lookup failed: %s", exc)
-                runs = []
-            completed = [r for r in runs if r.get("head_sha") == sha and r.get("status") == "completed"]
-            failed = [r for r in completed if r.get("conclusion") == "failure"]
-            if failed:
-                run = failed[0]
-                run_id = run.get("id", "")
-                if conn is None:
-                    messages.append(_revert_tip(runner, repo_root, sha, message))
-                elif claim_rerun(conn, sha, run_id, _first_failed(runner, repo_root, run_id)):
-                    if _post_rerun_failed_jobs(runner, repo_root, run_id):
-                        title = message.splitlines()[0][:120]
-                        messages.append(
-                            f"Requested a rerun of the failed CI jobs for Nexus merge {sha[:8]} "
-                            f"({title}); reverting only if the rerun fails the same tests again"
-                        )
-                    else:
-                        # Fail safe: the rerun could not be requested -> revert.
-                        record_decision(conn, sha, "reverted")
-                        messages.append(_revert_tip(runner, repo_root, sha, message))
-                # else: a rerun row already exists for this merge; _revisit_pending
-                # above has just decided it (or left it pending).
-
-    if conn is not None:
-        conn.commit()
+        runs = []
+    completed = [r for r in runs if r.get("head_sha") == sha and r.get("status") == "completed"]
+    failed = [r for r in completed if r.get("conclusion") == "failure"]
+    if failed:
+        messages.extend(_handle_red_tip(repo_root, runner, conn, sha, message, failed[0]))
     return "\n".join(messages) if messages else None
+
+
+def _handle_red_tip(
+    repo_root: str,
+    runner: Runner,
+    conn: sqlite3.Connection | None,
+    sha: str,
+    message: str,
+    run: dict[str, Any],
+) -> list[str]:
+    run_id = run.get("id", "")
+    if conn is None:
+        return [_revert_tip(runner, repo_root, sha, message)[1]]
+    first_failed = _first_failed(runner, repo_root, run_id)
+    try:
+        claimed = claim_rerun(conn, sha, run_id, first_failed)
+    except sqlite3.Error as exc:
+        logger.warning("main guard: rerun claim failed, reverting directly: %s", exc)
+        return [_revert_tip(runner, repo_root, sha, message)[1]]
+    if not claimed:
+        # A rerun row already exists for this merge; _revisit_pending has
+        # just decided it (or left it pending).
+        return []
+    if _post_rerun_failed_jobs(runner, repo_root, run_id):
+        title = message.splitlines()[0][:120]
+        return [
+            f"Requested a rerun of the failed CI jobs for Nexus merge {sha[:8]} "
+            f"({title}); reverting only if the rerun fails the same tests again"
+        ]
+    # Fail safe: the rerun could not be requested -> revert. The row stays
+    # pending (flagged revert_due) until the revert succeeds, so a failed
+    # revert is retried on the next tick.
+    try:
+        mark_revert_due(conn, sha)
+    except sqlite3.Error as exc:
+        logger.warning("main guard: could not flag %s revert_due: %s", sha[:8], exc)
+    ok, text = _revert_tip(runner, repo_root, sha, message)
+    if ok:
+        _record_reverted(conn, sha)
+    return [text]
 
 
 def _first_failed(runner: Runner, repo_root: str, run_id: int | str) -> set[str]:
     """Failing tests of the first (failed) run; empty when the logs are missing."""
     try:
         return _failed_tests_of_run(runner, repo_root, run_id)
-    except _LOOKUP_ERRORS as exc:
+    except (*_LOOKUP_ERRORS, AttributeError) as exc:
         logger.warning("main guard: run %s first-run logs missing: %s", run_id, exc)
         return set()
 
@@ -208,18 +267,19 @@ def _revisit_pending(
     repo_root: str,
     runner: Runner,
     conn: sqlite3.Connection,
-    head: dict[str, Any] | None,
+    tip: tuple[str, str] | None,
+    attempted: set[str],
 ) -> list[str]:
-    """Decide every pending rerun row, whether or not its merge is still the tip."""
+    """Decide every pending rerun row, whether or not its merge is still the tip.
+
+    ``sqlite3.Error`` from :func:`pending` propagates to :func:`guard_main`;
+    errors while deciding one row only skip that row (it stays pending).
+    """
     messages: list[str] = []
-    head_sha = str(head["sha"]) if head else None
-    head_message = str(head["commit"]["message"]) if head else ""
     for row in pending(conn):
         try:
-            messages.extend(
-                _decide_pending_row(repo_root, runner, conn, row, head_sha, head_message)
-            )
-        except (_LOOKUP_ERRORS, sqlite3.Error) as exc:
+            messages.extend(_decide_pending_row(repo_root, runner, conn, row, tip, attempted))
+        except (*_LOOKUP_ERRORS, AttributeError, sqlite3.Error) as exc:
             logger.warning("main guard: pending row %s: %s", row["merge_sha"][:8], exc)
     return messages
 
@@ -229,13 +289,13 @@ def _decide_pending_row(
     runner: Runner,
     conn: sqlite3.Connection,
     row: dict[str, Any],
-    head_sha: str | None,
-    head_message: str,
+    tip: tuple[str, str] | None,
+    attempted: set[str],
 ) -> list[str]:
     sha = row["merge_sha"]
     run_id = row["run_id"]
     first_failed = row["first_failed"]
-    if _pending_timed_out(row["rerun_requested_at"]):
+    if row.get("revert_due") or _pending_timed_out(row["rerun_requested_at"]):
         decision: Decision = "revert"
     else:
         conclusion, rerun_failed = _rerun_outcome(runner, repo_root, run_id)
@@ -244,40 +304,73 @@ def _decide_pending_row(
         return []
     names = ", ".join(sorted(first_failed)) or "unknown tests"
     if decision == "keep_flaky":
-        record_decision(conn, sha, "kept_flaky")
-        insert_activity(
-            conn,
-            timestamp=datetime.now(timezone.utc).isoformat(),
-            entity_type="merge",
-            entity_id=sha,
-            event="flaky_main_ci",
-            from_status="pending",
-            to_status="kept_flaky",
-            message=f"kept flaky main CI for merge {sha[:8]}; failing tests: {names}",
-        )
+        # One transaction: the activity row and the decision commit together
+        # (record_decision's ``with conn`` commits both). Any error rolls the
+        # activity row back explicitly, so a later commit on this connection
+        # cannot persist it without the decision (the row stays pending).
+        try:
+            insert_activity(
+                conn,
+                timestamp=datetime.now(timezone.utc).isoformat(),
+                entity_type="merge",
+                entity_id=sha,
+                event="flaky_main_ci",
+                from_status="pending",
+                to_status="kept_flaky",
+                message=f"kept flaky main CI for merge {sha[:8]}; failing tests: {names}",
+            )
+            recorded = record_decision(conn, sha, "kept_flaky")
+        except BaseException:
+            conn.rollback()
+            raise
+        if not recorded:
+            return []
         return [f"Kept Nexus merge {sha[:8]}: the CI rerun did not reproduce the failure ({names})"]
+
+    # decision == "revert"
+    if tip is None:
+        # Nobody knows where main is: the merge may still be the red tip.
+        # Leave the row pending and decide on the next tick.
+        logger.warning("main guard: tip of main unknown; revert of %s deferred", sha[:8])
+        return []
+    tip_sha, tip_message = tip
+    if tip_sha == sha:
+        attempted.add(sha)
+        ok, text = _revert_tip(runner, repo_root, sha, tip_message)
+        if ok:
+            _record_reverted(conn, sha)
+        # else: stays pending, the revert is retried on the next tick.
+        return [text]
+    if f"Revert Nexus merge {sha[:8]}" in tip_message:
+        # An earlier tick reverted it but could not store the decision.
+        _record_reverted(conn, sha)
+        return [f"Nexus merge {sha[:8]} was already reverted; recorded the decision"]
     record_decision(conn, sha, "reverted")
-    if head_sha == sha:
-        return [_revert_tip(runner, repo_root, sha, head_message)]
     return [
         f"Nexus merge {sha[:8]} still fails CI ({names}) but main has moved on; "
         "reported to the owner instead of reverting"
     ]
 
 
-def _revert_tip(runner: Runner, repo_root: str, sha: str, message: str) -> str:
-    """Revert the Nexus merge *sha* at the tip of main and reopen its issue."""
+def _revert_tip(runner: Runner, repo_root: str, sha: str, message: str) -> tuple[bool, str]:
+    """Revert the Nexus merge *sha* at the tip of main and reopen its issue.
+
+    Returns (success, message for the owner).
+    """
     title = message.splitlines()[0][:120]
     if not _revert(runner, repo_root, sha, title):
-        return f"main is red after Nexus merge {sha[:8]} ({title}); the automatic revert failed"
+        return False, f"main is red after Nexus merge {sha[:8]} ({title}); the automatic revert failed"
     issue = re.search(r"\bCloses #(\d+)", message)
     if issue:
         number = issue.group(1)
-        _run(runner, ["gh", "issue", "reopen", number], repo_root)
-        _run(runner, ["gh", "issue", "comment", number, "--body",
-                      f"Reopened: merging this ({sha[:8]}) turned CI on main red, so it was reverted automatically."],
-             repo_root)
-    return f"Reverted Nexus merge {sha[:8]} ({title}): CI on main failed after it"
+        try:
+            _run(runner, ["gh", "issue", "reopen", number], repo_root)
+            _run(runner, ["gh", "issue", "comment", number, "--body",
+                          f"Reopened: merging this ({sha[:8]}) turned CI on main red, so it was reverted automatically."],
+                 repo_root)
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.warning("main guard: reopening issue #%s failed: %s", number, exc)
+    return True, f"Reverted Nexus merge {sha[:8]} ({title}): CI on main failed after it"
 
 
 def _revert(runner: Runner, repo_root: str, sha: str, title: str = "") -> bool:
@@ -302,12 +395,20 @@ def _revert(runner: Runner, repo_root: str, sha: str, title: str = "") -> bool:
         ]
         ok = True
         for argv, cwd in steps:
-            proc = _run(runner, argv, cwd)
+            try:
+                proc = _run(runner, argv, cwd)
+            except (OSError, subprocess.SubprocessError) as exc:
+                logger.warning("main guard: %s failed: %s", " ".join(argv[:3]), exc)
+                ok = False
+                break
             if proc.returncode != 0:
                 logger.warning("main guard: %s failed: %s", " ".join(argv[:3]), proc.stderr.strip()[:300])
                 ok = False
                 break
-        _run(runner, ["git", "worktree", "remove", "--force", worktree], repo_root)
+        try:
+            _run(runner, ["git", "worktree", "remove", "--force", worktree], repo_root)
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.warning("main guard: worktree cleanup failed: %s", exc)
         return ok
 
 

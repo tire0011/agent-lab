@@ -27,8 +27,10 @@ one step:
    Azure. Before the merge, CI must also pass on exactly the tree that goes to
    `main`.
 4. **Merge.** Nexus squash-merges its own pull request (`Fixes #N` closes the
-   issue). If `main` turns red after a Nexus merge, the next tick reverts it and
-   reopens the issue.
+   issue). If `main` turns red after a Nexus merge, the next tick reruns the
+   failed CI jobs once; only if the rerun fails the same tests again (or logs
+   are missing, or 2 h pass) is the merge reverted and the issue reopened. A
+   failed revert is retried on every tick (`modules/main_guard.py`).
 5. **Report.** Failures, reverts and new proposals are posted as comments on
    `tire0011/agent-lab-mailbox#6`.
 
