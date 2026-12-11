@@ -110,8 +110,9 @@ def _guard_tip(
         try:
             return _claim_and_rerun(conn, runner, repo_root, sha, message, failed[0])
         except sqlite3.Error as exc:
-            logger.warning("main guard: claiming the rerun for %s failed: %s", sha[:8], exc)
-            # Fall through to the legacy immediate revert (fail safe).
+            logger.warning("main guard: rerun state write for %s failed: %s", sha[:8], exc)
+            return (f"main is red after Nexus merge {sha[:8]}; "
+                    "the automatic revert was deferred because the rerun state write failed")
 
     title = message.splitlines()[0][:120]
     if not _revert(runner, repo_root, sha, title):
@@ -144,7 +145,11 @@ def _claim_and_rerun(
         return None
     if main_ci_rerun.request_rerun(runner, repo_root, run_id):
         return None
-    main_ci_rerun.record_decision(conn, sha, "reverted")
+    # Only the caller that commits the pending-to-reverted transition may
+    # start the immediate revert. A failed transaction leaves recovery to
+    # process_pending.
+    if not main_ci_rerun.record_decision(conn, sha, "reverted"):
+        return None
     title = message.splitlines()[0][:120]
     if not _revert(runner, repo_root, sha, title):
         return f"main is red after Nexus merge {sha[:8]} ({title}); the automatic revert failed"

@@ -879,9 +879,8 @@ def _guard_main_with_store(db_path: str, repo_root: str, runner=subprocess.run) 
     """Run the main guard with the tick's run-store connection.
 
     Passing the connection lets ``guard_main`` revisit pending main-CI rerun
-    rows every tick (#1033); with no pending rows this changes nothing. The
-    connection is opened directly (no full schema migration) and only the
-    guard's own table is ensured.
+    rows every tick (#1033) and claim reruns for newly red Nexus tips (#1034).
+    The connection is opened directly and only the guard's table is ensured.
     """
     from modules.main_ci_rerun import ensure_schema
     from modules.main_guard import guard_main
