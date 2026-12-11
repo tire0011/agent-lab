@@ -395,8 +395,14 @@ def evaluate_implementation(
         bool(p.affected_files) and all(is_test_path(path) for path in p.affected_files)
     )
     explicit_tests_only = goal_is_explicit_tests_only(task)
-    goal_allows_tests_only = explicit_tests_only or goal_names_only_test_paths(task)
     only_tests_changed = bool(test_changed) and not non_test_changed
+    # 2026-12-09: #989 named one test file as an example and three correct
+    # implementations were stopped as "non-test changes in a tests_only plan".
+    # A task that merely names test paths becomes tests_only only when only
+    # tests changed; an explicit "tests only" task keeps the strict scope.
+    goal_allows_tests_only = explicit_tests_only or (
+        goal_names_only_test_paths(task) and only_tests_changed
+    )
     if p.change_kind == DEFAULT_CHANGE_KIND and (
         ((plan is None or affected_files_are_tests_only) and goal_allows_tests_only)
         or (explicit_tests_only and only_tests_changed)

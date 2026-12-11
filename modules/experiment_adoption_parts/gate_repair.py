@@ -491,7 +491,11 @@ class GateRepairMixin:
         issue is not that repair issue (merges of other issues do nothing).
         """
         try:
-            record = gate_self_repair.read_switch_off_state(self._conn)
+            # 2026-12-10: unlocked reads of the shared connection raced the
+            # adoption threads ("bad parameter or other API misuse"), and the
+            # repair check after a merge was skipped (flaky CI on main).
+            with self._lock:
+                record = gate_self_repair.read_switch_off_state(self._conn)
         except Exception:  # noqa: BLE001 - an unreadable gate is no state
             logger.warning(
                 "gate self-repair state unreadable; skipping the repair check",
@@ -518,7 +522,8 @@ class GateRepairMixin:
         known.
         """
         try:
-            record = gate_self_repair.read_switch_off_state(self._conn)
+            with self._lock:  # the shared connection is serialized (see above)
+                record = gate_self_repair.read_switch_off_state(self._conn)
         except Exception:  # noqa: BLE001 - an unreadable gate defers nothing
             return False
         return bool(
