@@ -78,6 +78,18 @@ def _revert(runner: Runner, repo_root: str, sha: str, title: str = "") -> bool:
         f"Automatic revert by the main guard: CI on main failed after Nexus merge {sha}. "
         "Opened as a pull request because main only accepts pull requests."
     )
+    # A previous tick may have created the PR but failed to merge it; reusing it
+    # avoids GitHub rejecting a second open PR for the same branch.
+    listed = _run(runner, ["gh", "pr", "list", "--head", branch, "--state", "open", "--json", "number"],
+                  repo_root)
+    if listed.returncode != 0:
+        logger.warning("main guard: gh pr list failed: %s", listed.stderr.strip()[:300])
+        return False
+    try:
+        open_prs = json.loads(listed.stdout or "[]")
+    except ValueError:
+        logger.warning("main guard: gh pr list returned unreadable output")
+        return False
     with tempfile.TemporaryDirectory(prefix="nexus-revert-") as scratch:
         worktree = f"{scratch}/main"
         steps = [
@@ -86,10 +98,11 @@ def _revert(runner: Runner, repo_root: str, sha: str, title: str = "") -> bool:
             (["git", "revert", "--no-edit", sha], worktree),
             # Our own branch: a leftover from an earlier failed attempt is replaced.
             (["git", "push", "--force", "origin", f"HEAD:refs/heads/{branch}"], worktree),
-            (["gh", "pr", "create", "--base", "main", "--head", branch,
-              "--title", pr_title, "--body", pr_body], repo_root),
-            (["gh", "pr", "merge", branch, "--squash", "--delete-branch"], repo_root),
         ]
+        if not open_prs:
+            steps.append((["gh", "pr", "create", "--base", "main", "--head", branch,
+                           "--title", pr_title, "--body", pr_body], repo_root))
+        steps.append((["gh", "pr", "merge", branch, "--squash", "--delete-branch"], repo_root))
         ok = True
         for argv, cwd in steps:
             proc = _run(runner, argv, cwd)
