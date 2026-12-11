@@ -7,6 +7,7 @@ import re
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -277,8 +278,17 @@ class GitHubWorkTrackingService:
         self.api_base = api_base.rstrip("/")
         self.target_branch = target_branch
         self._transport = transport
-        self._conn = _connect(db_path)
-        self._conn.row_factory = sqlite3.Row
+        # 2026-12-10: one connection was shared by the adoption threads without
+        # a lock; concurrent CI-evidence lookups failed with "bad parameter or
+        # other API misuse" (flaky CI on main, #966/#731 tests). Each thread now
+        # gets its own connection to the same database; ":memory:" keeps one.
+        self._db_path = db_path
+        # A thread's connection lives in thread-local storage only, so it is
+        # released (and closed) when its thread ends.
+        self._local = threading.local()
+        self._shared: sqlite3.Connection | None = None
+        if db_path == ":memory:":
+            self._shared = self._open_connection()
         self._ensure_schema()
 
     @property
@@ -343,8 +353,34 @@ class GitHubWorkTrackingService:
             "updated_at": str(issue.get("updated_at") or ""),
         }
 
+    def _open_connection(self) -> sqlite3.Connection:
+        conn = _connect(self._db_path)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    @property
+    def _conn(self) -> sqlite3.Connection:
+        if self._shared is not None:
+            return self._shared
+        conn = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = self._open_connection()
+            self._local.conn = conn
+        return conn
+
+    @_conn.setter
+    def _conn(self, conn: sqlite3.Connection) -> None:
+        # Tests swap in their own connection; it then serves every thread.
+        self._shared = conn
+
     def close(self) -> None:
-        self._conn.close()
+        for conn in (self._shared, getattr(self._local, "conn", None)):
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+        self._local.conn = None
 
     def _ensure_schema(self) -> None:
         with self._conn:
