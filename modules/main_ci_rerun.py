@@ -20,6 +20,7 @@ import re
 import sqlite3
 import subprocess
 from datetime import datetime, timezone
+from time import monotonic
 from typing import Any, Literal
 
 from modules.main_guard import Runner
@@ -73,11 +74,29 @@ def decide(
 #
 # Same runner callable as main_guard: runner(argv, cwd=...) -> CompletedProcess.
 # main_guard's tip check calls these for an unclaimed red Nexus tip (#1034).
+# #1037: the jobs listing asks for per_page=100, and one overall deadline
+# bounds the whole fetch_attempt instead of a flat 120 s per gh call.
 
 
-def _run(runner: Runner, argv: list[str], cwd: str) -> subprocess.CompletedProcess | None:
+# Per-call cap for every single ``gh`` invocation (#1037).
+_CALL_TIMEOUT = 120
+# Overall bound for one :func:`fetch_attempt`, across the attempt lookup, the
+# jobs listing, and every failed-job log fetch (#1037): a run with N failed
+# jobs can no longer cost N x _CALL_TIMEOUT seconds.
+FETCH_DEADLINE_SECONDS = 300
+
+
+def _run(
+    runner: Runner,
+    argv: list[str],
+    cwd: str,
+    deadline: float | None = None,
+) -> subprocess.CompletedProcess | None:
+    timeout = _CALL_TIMEOUT
+    if deadline is not None:
+        timeout = min(timeout, max(0.0, deadline - monotonic()))
     try:
-        proc = runner(argv, cwd=cwd, capture_output=True, text=True, timeout=120, check=False)
+        proc = runner(argv, cwd=cwd, capture_output=True, text=True, timeout=timeout, check=False)
     except Exception:
         return None
     return proc if proc.returncode == 0 else None
@@ -90,6 +109,7 @@ def request_rerun(runner: Runner, repo_root: str, run_id: int | str) -> bool:
         ["gh", "api", "-X", "POST",
          f"repos/{{owner}}/{{repo}}/actions/runs/{run_id}/rerun-failed-jobs"],
         repo_root,
+        deadline=monotonic() + FETCH_DEADLINE_SECONDS,
     )
     return proc is not None
 
@@ -117,7 +137,11 @@ def _failed_job_ids(stdout: str) -> list[int]:
 
 
 def fetch_attempt(
-    runner: Runner, repo_root: str, run_id: int | str, attempt: int
+    runner: Runner,
+    repo_root: str,
+    run_id: int | str,
+    attempt: int,
+    deadline_seconds: float = FETCH_DEADLINE_SECONDS,
 ) -> tuple[str | None, set[str] | None]:
     """(conclusion, failing tests) of rerun attempt *attempt* of run *run_id*.
 
@@ -125,10 +149,13 @@ def fetch_attempt(
     completed. Once completed, the failing tests are the union of
     :func:`failing_tests` over the logs of the attempt's failed jobs; if the
     job list or any failed-job log cannot be read, the set is None and
-    :func:`decide` reverts (fail safe).
+    :func:`decide` reverts (fail safe). The whole operation - attempt
+    lookup, jobs listing, and every failed-job log fetch - is bounded by
+    *deadline_seconds* (#1037); when it runs out, the failing set is None.
     """
+    deadline = monotonic() + deadline_seconds
     base = f"repos/{{owner}}/{{repo}}/actions/runs/{run_id}"
-    proc = _run(runner, ["gh", "api", f"{base}/attempts/{attempt}"], repo_root)
+    proc = _run(runner, ["gh", "api", f"{base}/attempts/{attempt}"], repo_root, deadline=deadline)
     if proc is None:
         return None, None
     try:
@@ -141,7 +168,10 @@ def fetch_attempt(
     if not isinstance(conclusion, str) or not conclusion:
         return None, None
     jobs_proc = _run(
-        runner, ["gh", "api", f"{base}/attempts/{attempt}/jobs", "--paginate"], repo_root
+        runner,
+        ["gh", "api", f"{base}/attempts/{attempt}/jobs?per_page=100", "--paginate"],
+        repo_root,
+        deadline=deadline,
     )
     if jobs_proc is None:
         return conclusion, None
@@ -151,10 +181,13 @@ def fetch_attempt(
         return conclusion, None
     failed: set[str] = set()
     for job_id in failed_ids:
+        if monotonic() >= deadline:
+            return conclusion, None
         log_proc = _run(
             runner,
             ["gh", "api", f"repos/{{owner}}/{{repo}}/actions/jobs/{job_id}/logs"],
             repo_root,
+            deadline=deadline,
         )
         if log_proc is None:
             return conclusion, None

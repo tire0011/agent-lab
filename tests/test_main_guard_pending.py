@@ -20,7 +20,7 @@ from modules.main_guard import process_pending
 NEXUS = "Do something (#410)\n\nCloses #410\n\nNexus-Experiment: 58cb72de"
 RUN42 = "repos/{owner}/{repo}/actions/runs/42"
 ATTEMPT2 = f"{RUN42}/attempts/2"
-JOBS2 = f"{ATTEMPT2}/jobs"
+JOBS2 = f"{ATTEMPT2}/jobs?per_page=100"
 JOB_LOG = "repos/{owner}/{repo}/actions/jobs/1002/logs"
 ATTEMPT_OK = json.dumps({"status": "completed", "conclusion": "success"})
 ATTEMPT_FAIL = json.dumps({"status": "completed", "conclusion": "failure"})

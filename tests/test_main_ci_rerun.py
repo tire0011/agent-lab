@@ -10,6 +10,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import modules.run_store as run_store
 from modules.main_ci_rerun import (
@@ -214,7 +215,7 @@ class RerunStateTests(unittest.TestCase):
 
 RUN = "repos/{owner}/{repo}/actions/runs/42"
 ATTEMPT = f"{RUN}/attempts/2"
-JOBS = f"{ATTEMPT}/jobs"
+JOBS = f"{ATTEMPT}/jobs?per_page=100"
 def log_path(job):
     return f"repos/{{owner}}/{{repo}}/actions/jobs/{job}/logs"
 
@@ -347,6 +348,52 @@ class FetchAttemptTests(unittest.TestCase):
                 fetch_attempt(runner, "/repo", 42, 2),
                 ("failure", {"tests/test_c.py::test_3"}),
             )
+
+    def test_jobs_request_asks_for_per_page_100(self):
+        (result, runner) = self.fetch({ATTEMPT: (0, ATTEMPT_SUCCESS), JOBS: (0, JOBS_OK)})
+        self.assertEqual(result, ("success", set()))
+        jobs_calls = [c for c in runner.calls if c[2] == JOBS]
+        self.assertEqual(jobs_calls, [["gh", "api", JOBS, "--paginate"]])
+        self.assertIn("per_page=100", jobs_calls[0][2])
+
+    def test_overall_deadline_bounds_failed_log_fetches(self):
+        # Each gh call "takes" 60 s of a fake monotonic clock; with a 150 s
+        # overall deadline the second failed-job log must not be fetched and
+        # the per-call timeouts must shrink as the deadline approaches (#1037).
+        clock = [1000.0]
+        timeouts = []
+
+        class SlowRunner(FakeGhRunner):
+            def __call__(self, argv, **kwargs):
+                timeouts.append(kwargs.get("timeout"))
+                clock[0] += 60
+                return super().__call__(argv, **kwargs)
+
+        runner = SlowRunner({
+            ATTEMPT: (0, ATTEMPT_FAILURE), JOBS: (0, JOBS_PAYLOAD),
+            log_path(1002): (0, LOG_1002), log_path(1003): (0, LOG_1003),
+        })
+        with mock.patch("modules.main_ci_rerun.monotonic", lambda: clock[0]):
+            result = fetch_attempt(runner, "/repo", 42, 2, deadline_seconds=150)
+        self.assertEqual(result, ("failure", None))
+        self.assertEqual([c[2] for c in runner.calls], [ATTEMPT, JOBS, log_path(1002)])
+        # Per-call timeout is min(120, time until the deadline).
+        self.assertEqual(timeouts, [120, 90, 30])
+        self.assertEqual(decide({"tests/test_a.py::test_1"}, *result), "revert")
+
+    def test_expired_deadline_fails_safe_without_extra_calls(self):
+        class TimeoutHonoringRunner(FakeGhRunner):
+            def __call__(self, argv, **kwargs):
+                timeout = kwargs.get("timeout")
+                if timeout is not None and timeout <= 0:
+                    self.calls.append(argv)
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                return super().__call__(argv, **kwargs)
+
+        runner = TimeoutHonoringRunner({ATTEMPT: (0, ATTEMPT_FAILURE), JOBS: (0, JOBS_PAYLOAD)})
+        result = fetch_attempt(runner, "/repo", 42, 2, deadline_seconds=0)
+        self.assertEqual(result, (None, None))
+        self.assertEqual([c[2] for c in runner.calls], [ATTEMPT])
 
 
 class RequestRerunTests(unittest.TestCase):
