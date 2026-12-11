@@ -109,6 +109,9 @@ def starter_pack(db_path: str, repo_root: str, now: datetime) -> str:
                     ("SELECT timestamp, entity_id, message FROM activity_log "
                      "WHERE event = 'flaky_main_ci' AND timestamp >= ? ORDER BY id DESC LIMIT 20",
                      (since,)),
+                "main guard decisions on red main CI (decision, merges; #1022)":
+                    ("SELECT coalesce(decision, 'open'), COUNT(*) FROM main_guard_decisions "
+                     "WHERE updated_at >= ? GROUP BY 1 ORDER BY 2 DESC", (since,)),
                 "coding-agent runs by provider and currency (provider, currency, runs, "
                 "with cost or subscription, subscription runs, total cost)":
                     ("""SELECT provider, cost_currency, COUNT(*),
