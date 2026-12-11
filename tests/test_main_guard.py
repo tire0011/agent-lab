@@ -134,16 +134,41 @@ class GitHubFake:
         return any(c[: len(prefix)] == list(prefix) for c in self.calls)
 
 
+class FakeClock:
+    """Deterministic stand-in for ``time.monotonic``/``time.sleep``.
+
+    ``sleep`` advances the clock by exactly the requested seconds, so the
+    number of polls in a wait is computed from the configured
+    ``rerun_wait_seconds``/``rerun_poll_seconds`` - never from wall time. The
+    timing check re-runs this suite under injected clock drift; a test whose
+    deadline comes from the real clock would behave differently there.
+    """
+
+    def __init__(self):
+        self.now = 0.0
+        self.sleeps: list[float] = []
+
+    def __call__(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
 class GuardTestCase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.db_path = os.path.join(self.tmp.name, "test.db")
+        self.clock = FakeClock()
 
     def guard(self, runner, **kwargs):
         kwargs.setdefault("db_path", self.db_path)
         kwargs.setdefault("rerun_wait_seconds", 0.05)
         kwargs.setdefault("rerun_poll_seconds", 0.01)
+        kwargs.setdefault("clock", self.clock)
+        kwargs.setdefault("sleep", self.clock.sleep)
         return guard_main("/repo", runner=runner, **kwargs)
 
     def flaky_events(self):

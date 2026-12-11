@@ -99,6 +99,8 @@ def guard_main(
     db_path: str | None = None,
     rerun_wait_seconds: float = _RERUN_WAIT_SECONDS,
     rerun_poll_seconds: float = _RERUN_POLL_SECONDS,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> str | None:
     """Revert a red Nexus merge at the tip of main; a message for the owner, or None.
 
@@ -106,7 +108,9 @@ def guard_main(
     merge is reverted only when the completed re-run fails again with at least
     one of the same failing tests. A re-run that passes keeps the merge and
     records a durable ``flaky_main_ci`` event instead. Any unresolved path keeps
-    the merge and is reported, never reverted.
+    the merge and is reported, never reverted. *clock* and *sleep* are the
+    wait's time source; tests inject a deterministic one so the poll count
+    comes from the configured wait, not from wall time.
     """
     db_path = db_path or DEFAULT_DB_PATH
     try:
@@ -131,7 +135,10 @@ def guard_main(
     try:
         conn.execute(_DECISION_TABLE)
         conn.commit()
-        action, note = _decide_for_sha(conn, runner, repo_root, sha, runs, rerun_wait_seconds, rerun_poll_seconds)
+        action, note = _decide_for_sha(
+            conn, runner, repo_root, sha, runs,
+            rerun_wait_seconds, rerun_poll_seconds, clock, sleep,
+        )
     except UnresolvedDecision as exc:
         logger.warning("main guard: revert decision for merge %s unresolved (%s); keeping the merge", sha[:8], exc)
         return (f"main is red after Nexus merge {sha[:8]} ({title}), but the single CI re-run could "
@@ -189,6 +196,8 @@ def _decide_for_sha(
     runs: list[dict[str, Any]],
     wait_seconds: float,
     poll_seconds: float,
+    clock: Callable[[], float],
+    sleep: Callable[[float], None],
 ) -> tuple[str, str | None]:
     """Decide what to do about merge *sha*: ("revert"|"keep"|"pending"|"unresolved", note)."""
     stored = _load_decision(conn, sha)
@@ -217,7 +226,8 @@ def _decide_for_sha(
         if rid is None:
             return "unresolved", "the failed CI run has no id"
         run_id = int(rid)
-    return _evaluate_run(conn, runner, repo_root, sha, run_id, run, stored, wait_seconds, poll_seconds)
+    return _evaluate_run(conn, runner, repo_root, sha, run_id, run, stored,
+                         wait_seconds, poll_seconds, clock, sleep)
 
 
 def _evaluate_run(
@@ -230,6 +240,8 @@ def _evaluate_run(
     stored: dict[str, Any] | None,
     wait_seconds: float,
     poll_seconds: float,
+    clock: Callable[[], float],
+    sleep: Callable[[float], None],
 ) -> tuple[str, str | None]:
     """Evaluate one CI *run* of merge *sha* against the persisted decision."""
     attempt = int(run.get("run_attempt") or 1)
@@ -238,7 +250,8 @@ def _evaluate_run(
             # The one re-run for this merge was already requested; wait for
             # this run's second attempt specifically - never accept the
             # original completed attempt as the re-run.
-            run = _wait_for_attempt(runner, repo_root, run_id, 2, wait_seconds, poll_seconds) or run
+            run = _wait_for_attempt(runner, repo_root, run_id, 2,
+                                    wait_seconds, poll_seconds, clock, sleep) or run
         else:
             original = _failing_tests_by_attempt(runner, repo_root, run_id).get(1, [])
             if not original:
@@ -251,7 +264,8 @@ def _evaluate_run(
                 return "unresolved", "the re-run request failed; retried on a later tick"
             _save_decision(conn, sha, run_id=run_id, original_tests=json.dumps(original),
                            rerun_requested=1, decided=0)
-            run = _wait_for_attempt(runner, repo_root, run_id, 2, wait_seconds, poll_seconds)
+            run = _wait_for_attempt(runner, repo_root, run_id, 2,
+                                    wait_seconds, poll_seconds, clock, sleep)
         attempt = int((run or {}).get("run_attempt") or 1)
         if run is None or attempt < 2 or str(run.get("status") or "") != "completed":
             # Still running (or never transitioned to attempt 2): persist the
@@ -405,14 +419,19 @@ def _wait_for_attempt(
     attempt: int,
     wait_seconds: float,
     poll_seconds: float,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any] | None:
     """Poll *run_id* until *attempt* (or later) is completed; None on timeout.
 
     Only a run whose ``run_attempt`` reached *attempt* and whose status is
     completed counts - the original completed attempt is never mistaken for the
-    re-run while GitHub has not transitioned the run yet.
+    re-run while GitHub has not transitioned the run yet. The deadline comes
+    from *clock* and the pause is *sleep*, so callers can inject a deterministic
+    time source and the poll count derives from *wait_seconds*/*poll_seconds*,
+    not from wall time.
     """
-    deadline = time.monotonic() + max(0.0, wait_seconds)
+    deadline = clock() + max(0.0, wait_seconds)
     while True:
         try:
             run = _gh_json(runner, repo_root, f"repos/{{owner}}/{{repo}}/actions/runs/{run_id}")
@@ -421,9 +440,9 @@ def _wait_for_attempt(
             return None
         if int(run.get("run_attempt") or 1) >= attempt and str(run.get("status") or "").lower() == "completed":
             return run
-        if time.monotonic() >= deadline:
+        if clock() >= deadline:
             return None
-        time.sleep(max(0.01, poll_seconds))
+        sleep(max(0.01, poll_seconds))
 
 
 def _list_run_jobs(runner: Runner, repo_root: str, run_id: int) -> list[dict[str, Any]]:
