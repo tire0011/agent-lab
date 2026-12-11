@@ -484,6 +484,7 @@ def submit_home_gpu_bakeoff(
     mailbox_dir: Path | str,
     variant: str | None = None,
     deadline_s: int = home_gpu_jobs.DEFAULT_DEADLINE_S,
+    arm: str = hunk_replay_script.ARM_OFF,
     commit: bool = True,
     now: datetime | None = None,
     submit_fn: Callable[..., str] | None = None,
@@ -497,7 +498,8 @@ def submit_home_gpu_bakeoff(
     :func:`collect_home_gpu_bakeoff` does that once the PC answered. The
     payload per case is the micro-task prompt plus the base commit id only (the
     same shape as the hunk-replay lane, #858) - the PC works from its own clone
-    at that base commit.
+    at that base commit. With *arm* ``on`` (#1018) and the SR grammar enabled,
+    the payload also carries the GBNF ``grammar`` field for the unit's file.
 
     Crash and re-run safety: identical to the hunk-replay lane - the case row
     (with its payload) is committed under a fresh job id *before* ``submit_job``
@@ -512,9 +514,11 @@ def submit_home_gpu_bakeoff(
     if (not isinstance(fixture, list) or not fixture
             or any(not isinstance(item, dict) for item in fixture)):
         raise ValueError("bakeoff fixture must be a non-empty list of experiment_id entries")
+    if arm not in hunk_replay_script.ARMS:
+        raise ValueError(f"arm must be one of {hunk_replay_script.ARMS}, got {arm!r}")
     variant = variant or lsr.prompt_variant()
     submit = submit_fn or home_gpu.submit_job
-    build = payload_fn or hunk_replay_script.hunk_case_payload
+    build = payload_fn or (lambda case: hunk_replay_script.hunk_case_payload(case, arm=arm))
     conn = init_db(db_path)
     conn.row_factory = sqlite3.Row
     try:
@@ -736,6 +740,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--timeout", type=float, default=600.0)
     parser.add_argument("--via", choices=(HOST_VM, HOST_HOME_GPU), default=HOST_VM,
                         help="vm: run the bake-off here; home-gpu: submit bakeoff_prompt jobs")
+    parser.add_argument("--arm", choices=hunk_replay_script.ARMS,
+                        default=hunk_replay_script.ARM_OFF,
+                        help="SR grammar probe arm for home-gpu jobs (#1018): on adds the "
+                             "GBNF grammar field to the payload, off omits it")
     parser.add_argument("--collect", action="store_true",
                         help="collect answered home-gpu jobs into host=home-gpu replay rows")
     parser.add_argument("--mailbox-dir", default=hunk_replay_script._default_mailbox_dir(),
@@ -768,7 +776,7 @@ def main(argv: list[str] | None = None) -> int:
         report = submit_home_gpu_bakeoff(
             fixture, db_path=args.db_path, repo_root=args.repo_root,
             mailbox_dir=args.mailbox_dir, variant=args.variant, deadline_s=args.deadline_s,
-            commit=not args.no_commit,
+            arm=args.arm, commit=not args.no_commit,
         )
         print(json.dumps(report, indent=2, default=str))
         return 0
