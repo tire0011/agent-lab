@@ -739,3 +739,28 @@ class PipelineIntegrationTestCase(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ExampleTestPathTests(unittest.TestCase):
+    """2026-12-09: #989 named one test file as an example; three correct
+    implementations were stopped as "non-test changes in a tests_only plan"."""
+
+    GOAL = (
+        "VM verification: run only the affected tests. Keep a small smoke set "
+        "(e.g. `tests/test_suite_environment.py`)."
+    )
+
+    def test_production_changes_are_not_judged_as_a_tests_only_plan(self):
+        plan = {"title": "x", "affected_files": ["tests/test_suite_environment.py"]}
+        changed = ChangedFiles(
+            tracked_modified=["modules/verification_runner.py"],
+            untracked_new=["tests/test_targeted.py"],
+        )
+        result = evaluate_implementation(plan, self.GOAL, changed, worktree_path=None)
+        self.assertNotIn("tests_only", result.reason or "")
+
+    def test_only_test_changes_still_count_as_tests_only(self):
+        plan = {"title": "x", "affected_files": ["tests/test_suite_environment.py"]}
+        changed = ChangedFiles(tracked_modified=["tests/test_suite_environment.py"], untracked_new=[])
+        result = evaluate_implementation(plan, self.GOAL, changed, worktree_path=None)
+        self.assertNotIn("nur Tests geändert", result.reason or "")
