@@ -105,6 +105,10 @@ def starter_pack(db_path: str, repo_root: str, now: datetime) -> str:
                 "re-verifications":
                     ("SELECT substr(verdict,1,40), COUNT(*) FROM reverifications WHERE created_at >= ? "
                      "GROUP BY 1", (since,)),
+                "flaky main CI events (flaky_main_ci, #1022)":
+                    ("SELECT timestamp, entity_id, message FROM activity_log "
+                     "WHERE event = 'flaky_main_ci' AND timestamp >= ? ORDER BY id DESC LIMIT 20",
+                     (since,)),
                 "coding-agent runs by provider and currency (provider, currency, runs, "
                 "with cost or subscription, subscription runs, total cost)":
                     ("""SELECT provider, cost_currency, COUNT(*),
