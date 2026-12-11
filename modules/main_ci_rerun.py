@@ -8,8 +8,9 @@ same ``runner`` callable as ``main_guard.guard_main`` (:func:`fetch_attempt`,
 merge SHA in the run_store SQLite database (created by :func:`ensure_schema`,
 wired into ``run_store.init_db``), so a main-CI rerun is claimed and decided
 exactly once even across processes. ``main_guard.process_pending`` (#1033)
-drives all three every tick for each pending row; nothing creates pending
-rows yet, so that pass is inert until claims exist.
+drives all three every tick for each pending row; ``main_guard`` claims the
+rerun of an unclaimed red Nexus tip and POSTs it (#1034), which is what
+creates pending rows.
 """
 
 from __future__ import annotations
@@ -71,7 +72,7 @@ def decide(
 # --- Pure-runner GitHub helpers (#1032, part 3 of #1022) --------------------
 #
 # Same runner callable as main_guard: runner(argv, cwd=...) -> CompletedProcess.
-# Nothing calls these yet; the guard wires them in later.
+# main_guard's tip check calls these for an unclaimed red Nexus tip (#1034).
 
 
 def _run(runner: Runner, argv: list[str], cwd: str) -> subprocess.CompletedProcess | None:

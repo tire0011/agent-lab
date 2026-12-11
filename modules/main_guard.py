@@ -12,8 +12,10 @@ requires pull requests.
 Every tick also revisits pending main-CI rerun rows (``main_ci_reruns``,
 claimed in #1026): the second attempt of the failed run is fetched (#1032),
 :func:`modules.main_ci_rerun.decide` picks wait/keep_flaky/revert, and the
-outcome is recorded once. Nothing creates pending rows yet (#1033), so this
-is inert until claims exist.
+outcome is recorded once. When the tick passes its run-store connection,
+a red Nexus tip that is not claimed yet is claimed and its failed run is
+POSTed for a rerun instead of reverting at once (#1034); the pending row is
+what :func:`process_pending` decides on later ticks.
 """
 
 from __future__ import annotations
@@ -54,12 +56,13 @@ def guard_main(
     runner: Runner = subprocess.run,
     conn: sqlite3.Connection | None = None,
 ) -> str | None:
-    """Revisit pending rerun rows (when *conn* is given), then revert a red Nexus
-    merge at the tip of main; a message for the owner, or None.
+    """Revisit pending rerun rows (when *conn* is given), then handle a red
+    Nexus merge at the tip of main; a message for the owner, or None.
 
-    The rerun path is authoritative for every claimed merge: the legacy tip
-    check never reverts a SHA that has a ``main_ci_reruns`` row, so a merge
-    whose rerun is still waiting or was kept as flaky is not undone here.
+    With *conn*, an unclaimed red tip is claimed and its failed run is rerun
+    instead of reverted at once (#1034); the rerun path is authoritative for
+    every claimed merge, so the legacy tip check never reverts a SHA that has
+    a ``main_ci_reruns`` row. Without *conn*, a red tip is reverted at once.
     """
     from modules import main_ci_rerun
 
@@ -71,13 +74,18 @@ def guard_main(
             skip = main_ci_rerun.claimed_shas(conn)
         except sqlite3.Error as exc:
             logger.warning("main guard: claimed rerun rows unreadable: %s", exc)
-    message = _guard_tip(runner, repo_root, skip)
+    message = _guard_tip(runner, repo_root, skip, conn)
     if message:
         messages.append(message)
     return "\n".join(messages) if messages else None
 
 
-def _guard_tip(runner: Runner, repo_root: str, skip: set[str] | None = None) -> str | None:
+def _guard_tip(
+    runner: Runner,
+    repo_root: str,
+    skip: set[str] | None = None,
+    conn: sqlite3.Connection | None = None,
+) -> str | None:
     try:
         head = _gh_json(runner, repo_root, "repos/{owner}/{repo}/commits/main")
         sha = str(head["sha"])
@@ -94,14 +102,60 @@ def _guard_tip(runner: Runner, repo_root: str, skip: set[str] | None = None) -> 
         logger.warning("main guard: lookup failed: %s", exc)
         return None
     completed = [r for r in runs if r.get("head_sha") == sha and r.get("status") == "completed"]
-    if not completed or not any(r.get("conclusion") == "failure" for r in completed):
+    failed = [r for r in completed if r.get("conclusion") == "failure"]
+    if not failed:
         return None
+
+    if conn is not None:
+        try:
+            return _claim_and_rerun(conn, runner, repo_root, sha, message, failed[0])
+        except sqlite3.Error as exc:
+            logger.warning("main guard: rerun state write for %s failed: %s", sha[:8], exc)
+            return (f"main is red after Nexus merge {sha[:8]}; "
+                    "the automatic revert was deferred because the rerun state write failed")
 
     title = message.splitlines()[0][:120]
     if not _revert(runner, repo_root, sha, title):
         return f"main is red after Nexus merge {sha[:8]} ({title}); the automatic revert failed"
     _reopen_issue(runner, repo_root, message, sha)
     return f"Reverted Nexus merge {sha[:8]} ({title}): CI on main failed after it"
+
+
+def _claim_and_rerun(
+    conn: sqlite3.Connection,
+    runner: Runner,
+    repo_root: str,
+    sha: str,
+    message: str,
+    failed_run: dict[str, Any],
+) -> str | None:
+    """Claim the rerun of a red Nexus tip and POST it instead of reverting at
+    once (#1034); a message for the owner, or None while the rerun decides.
+
+    The claim is atomic: a row that already exists means another caller owns
+    the merge, so this returns None and :func:`process_pending` handles the
+    row. A successful POST leaves the pending row to later ticks; a failed
+    POST records the decision and reverts at once (fail safe).
+    """
+    from modules import main_ci_rerun
+
+    run_id = failed_run.get("id")
+    _, failed = main_ci_rerun.fetch_attempt(runner, repo_root, run_id, attempt=1)
+    if not main_ci_rerun.claim_rerun(conn, sha, run_id, failed or set()):
+        return None
+    if main_ci_rerun.request_rerun(runner, repo_root, run_id):
+        return None
+    # Only the caller that commits the pending-to-reverted transition may
+    # start the immediate revert. A failed transaction leaves recovery to
+    # process_pending.
+    if not main_ci_rerun.record_decision(conn, sha, "reverted"):
+        return None
+    title = message.splitlines()[0][:120]
+    if not _revert(runner, repo_root, sha, title):
+        return f"main is red after Nexus merge {sha[:8]} ({title}); the automatic revert failed"
+    _reopen_issue(runner, repo_root, message, sha)
+    return (f"Reverted Nexus merge {sha[:8]} ({title}): CI on main failed after it "
+            "and its rerun could not be requested")
 
 
 def _reopen_issue(runner: Runner, repo_root: str, message: str, sha: str) -> None:
