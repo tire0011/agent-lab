@@ -49,6 +49,11 @@ class TickCadenceTests(unittest.TestCase):
         journal = mock.patch.object(host_health, "_recent_llama_restarts", return_value=0)
         journal.start()
         self.addCleanup(journal.stop)
+        # The gap warning applies to an unreadable journal only (2026-12-12);
+        # pinned so the test does not depend on the runner's journal access.
+        readable = mock.patch.object(host_health, "_journal_readable", return_value=False)
+        readable.start()
+        self.addCleanup(readable.stop)
         self.now = datetime(2026, 12, 9, 15, 0, tzinfo=timezone.utc)
         self.boot_id = self.root / "boot-id"
         self.boot_id.write_text("test-boot")
