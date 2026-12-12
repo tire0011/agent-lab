@@ -449,6 +449,11 @@ class OperationsExecutor:
     async def _test_azure_gpt4o(self, prompt: str) -> dict:
         try:
             import httpx  # type: ignore
+            from modules.nexus_delegation import (
+                azure_chat_payload,
+                is_gpt5_deployment,
+                is_unsupported_max_tokens_error,
+            )
             endpoint = os.environ.get("AZURE_OPENAI_ENDPOINT", "")
             deployment = os.environ.get("AZURE_OPENAI_DEPLOYMENT", "gpt-4o")
             api_key = os.environ.get("AZURE_OPENAI_API_KEY", "")
@@ -456,20 +461,32 @@ class OperationsExecutor:
                 return {"success": False, "model": "azure_gpt4o", "latency_ms": 0,
                         "response": None, "error": "not configured"}
             url = f"{endpoint}/openai/deployments/{deployment}/chat/completions?api-version=2024-05-01-preview"
+            messages = [{"role": "user", "content": prompt}]
             t0 = time.monotonic()
             async with httpx.AsyncClient(timeout=30) as client:
+                # gpt-5.x deployments reject max_tokens (#1043); this probe sends
+                # no temperature on either family, only the token cap changes.
+                gpt5 = is_gpt5_deployment(deployment)
                 resp = await client.post(
                     url,
                     headers={"api-key": api_key},
-                    json={"messages": [{"role": "user", "content": prompt}], "max_tokens": 50},
+                    json=azure_chat_payload(messages, 50, gpt5=gpt5, temperature=None),
                 )
+                if not gpt5 and is_unsupported_max_tokens_error(resp.status_code, resp.text):
+                    # Auto-upgraded to a gpt-5.x model: retry once (#1043).
+                    resp = await client.post(
+                        url,
+                        headers={"api-key": api_key},
+                        json=azure_chat_payload(messages, 50, gpt5=True, temperature=None),
+                    )
             latency_ms = int((time.monotonic() - t0) * 1000)
             if resp.status_code != 200:
                 return {"success": False, "model": "azure_gpt4o", "latency_ms": latency_ms,
                         "response": None, "error": f"HTTP {resp.status_code}"}
-            text = resp.json()["choices"][0]["message"]["content"]
-            return {"success": True, "model": "azure_gpt4o", "latency_ms": latency_ms,
-                    "response": text[:300]}
+            data = resp.json()
+            text = data["choices"][0]["message"]["content"]
+            return {"success": True, "model": data.get("model") or "azure_gpt4o",
+                    "latency_ms": latency_ms, "response": text[:300]}
         except Exception as exc:
             return {"success": False, "model": "azure_gpt4o", "latency_ms": 0,
                     "response": None, "error": type(exc).__name__}

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -48,6 +49,52 @@ def _sanitize_azure_error_detail(response: httpx.Response, api_key: str) -> str:
     if api_key:
         detail = detail.replace(api_key, "[REDACTED]")
     return detail[:_AZURE_ERROR_DETAIL_LIMIT]
+
+
+#: gpt-5.x model names, including dated versions (``gpt-5.1-2025-11-13``) (#1043).
+_GPT5_MODEL_RE = re.compile(r"gpt-5(?:\.\d+)?", re.IGNORECASE)
+
+
+def is_gpt5_deployment(deployment: str) -> bool:
+    """True when *deployment* names a gpt-5.x model (e.g. ``gpt-5.1-2025-11-13``)."""
+    return bool(_GPT5_MODEL_RE.search(deployment or ""))
+
+
+def azure_chat_payload(
+    messages: list[dict[str, str]],
+    max_tokens: int,
+    *,
+    gpt5: bool,
+    temperature: float | None = 0.1,
+) -> dict[str, Any]:
+    """Build the chat-completions body for the deployment's model family (#1043).
+
+    gpt-5.x rejects ``max_tokens`` and ``temperature`` with HTTP 400 and defaults
+    ``reasoning_effort`` to ``none``, so those deployments get
+    ``max_completion_tokens`` and an explicit ``reasoning_effort``. Older models
+    keep the legacy shape.
+    """
+    payload: dict[str, Any] = {"messages": messages}
+    if gpt5:
+        payload["max_completion_tokens"] = max_tokens
+        payload["reasoning_effort"] = "none"
+    else:
+        if temperature is not None:
+            payload["temperature"] = temperature
+        payload["max_tokens"] = max_tokens
+    return payload
+
+
+def is_unsupported_max_tokens_error(status_code: int, detail: str) -> bool:
+    """True for the HTTP 400 Azure returns when a model rejects ``max_tokens``."""
+    if status_code != 400:
+        return False
+    text = (detail or "").lower()
+    return "max_tokens" in text and (
+        "unsupported" in text
+        or "not supported" in text
+        or "max_completion_tokens" in text
+    )
 
 
 @dataclass(slots=True)
@@ -295,25 +342,51 @@ class NexusDelegationService:
         if not endpoint or not api_key:
             return DelegationResult("azure_openai", False, "", {"error": "not_configured"})
         url = f"{endpoint}/openai/deployments/{deployment}/chat/completions?api-version=2024-05-01-preview"
+        headers = {"api-key": api_key, "Content-Type": "application/json"}
+        messages = [{"role": "user", "content": prompt}]
         try:
             async with httpx.AsyncClient(timeout=timeout) as client:
+                gpt5 = is_gpt5_deployment(deployment)
                 response = await client.post(
                     url,
-                    headers={"api-key": api_key, "Content-Type": "application/json"},
-                    json={"messages": [{"role": "user", "content": prompt}], "temperature": 0.1, "max_tokens": max_tokens},
+                    headers=headers,
+                    json=azure_chat_payload(messages, max_tokens, gpt5=gpt5),
                 )
+                retried = False
+                if not gpt5 and is_unsupported_max_tokens_error(response.status_code, response.text):
+                    # The deployment was auto-upgraded to a gpt-5.x model and now
+                    # rejects max_tokens (#1043): retry once with the gpt-5 shape.
+                    gpt5 = True
+                    retried = True
+                    response = await client.post(
+                        url,
+                        headers=headers,
+                        json=azure_chat_payload(messages, max_tokens, gpt5=True),
+                    )
             if response.status_code != 200:
                 metadata: dict[str, Any] = {
                     "error": f"HTTP {response.status_code}",
                     "http_status": response.status_code,
                     "deployment": deployment,
+                    "gpt5_request": gpt5,
                 }
+                if retried:
+                    metadata["retried_gpt5_request"] = True
                 detail = _sanitize_azure_error_detail(response, api_key)
                 if detail:
                     metadata["error_detail"] = detail
                 return DelegationResult("azure_openai", False, "", metadata)
             data = response.json()
-            metadata = {"deployment": deployment, "usage": data.get("usage") or {}}
+            metadata = {
+                "deployment": deployment,
+                # The model actually served the request (may differ from the
+                # deployment name after an auto-upgrade, #1043).
+                "model": data.get("model"),
+                "usage": data.get("usage") or {},
+                "gpt5_request": gpt5,
+            }
+            if retried:
+                metadata["retried_gpt5_request"] = True
             try:
                 content = data["choices"][0]["message"]["content"]
             except (KeyError, IndexError, TypeError):

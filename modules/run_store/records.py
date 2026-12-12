@@ -207,6 +207,12 @@ def get_effective_price(
             "gpt-5.4-2026-03-05": "gpt-5.4",
             "gpt-5.5-2026-04-23": "gpt-5.5",
         },
+        # Azure reports the served model version, which carries a date suffix
+        # (#1043: gpt-4o retires to gpt-5.1 on 2027-01-14).
+        "azure_openai": {
+            "gpt-4o-2024-05-13": "gpt-4o",
+            "gpt-5.1-2025-11-13": "gpt-5.1",
+        },
     }
     alias = aliases.get(provider, {}).get(model)
     return get_applicable_price(conn, provider, alias, at_timestamp) if alias else None

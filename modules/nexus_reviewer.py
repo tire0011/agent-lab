@@ -419,7 +419,10 @@ def _run_azure(prompt: str, worktree_path: str, db_path: str | None = None,
             }
             error = None if result.success else str(metadata.get("error") or "azure failed")
             audit.finish(
-                model=metadata.get("deployment") or os.getenv("AZURE_OPENAI_DEPLOYMENT", "gpt-4o"),
+                # Prefer the model the response actually reports over the
+                # deployment name: they diverge after an auto-upgrade (#1043).
+                model=metadata.get("model") or metadata.get("deployment")
+                or os.getenv("AZURE_OPENAI_DEPLOYMENT", "gpt-4o"),
                 success=result.success, error=error, usage=usage,
                 runtime_ms=round((time.monotonic() - started) * 1000),
             )
