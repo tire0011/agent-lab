@@ -15,7 +15,10 @@ claimed in #1026): the second attempt of the failed run is fetched (#1032),
 outcome is recorded once. When the tick passes its run-store connection,
 a red Nexus tip that is not claimed yet is claimed and its failed run is
 POSTed for a rerun instead of reverting at once (#1034); the pending row is
-what :func:`process_pending` decides on later ticks.
+what :func:`process_pending` decides on later ticks. When that POST fails
+and the immediate ``reverted`` write fails too, the row is marked
+``post_failed`` so the next tick retries the revert at once instead of
+waiting out the rerun timeout (#1040).
 """
 
 from __future__ import annotations
@@ -135,20 +138,42 @@ def _claim_and_rerun(
     The claim is atomic: a row that already exists means another caller owns
     the merge, so this returns None and :func:`process_pending` handles the
     row. A successful POST leaves the pending row to later ticks; a failed
-    POST records the decision and reverts at once (fail safe).
+    POST records the decision and reverts at once (fail safe). When that
+    decision write fails too, the row is marked ``post_failed`` so the next
+    tick retries the revert at once instead of waiting out the rerun
+    timeout (#1040).
     """
     from modules import main_ci_rerun
 
     run_id = failed_run.get("id")
-    _, failed = main_ci_rerun.fetch_attempt(runner, repo_root, run_id, attempt=1)
+    conclusion, failed = main_ci_rerun.fetch_attempt(runner, repo_root, run_id, attempt=1)
+    if failed is None:
+        # Fail safe is preserved - decide() reverts on any attempt-2 failure
+        # when first_failed is empty - but flaky detection is lost, so make
+        # the missing data visible in the log (#1040).
+        logger.warning(
+            "main guard: failing tests of run %s attempt 1 unreadable (%s); "
+            "claiming %s with an empty first_failed set, so any attempt-2 "
+            "failure will revert",
+            run_id,
+            "attempt missing or unreadable" if conclusion is None else f"conclusion={conclusion}",
+            sha[:8],
+        )
     if not main_ci_rerun.claim_rerun(conn, sha, run_id, failed or set()):
         return None
     if main_ci_rerun.request_rerun(runner, repo_root, run_id):
         return None
     # Only the caller that commits the pending-to-reverted transition may
     # start the immediate revert. A failed transaction leaves recovery to
-    # process_pending.
-    if not main_ci_rerun.record_decision(conn, sha, "reverted"):
+    # process_pending - but marks the POST as failed, so the next tick reverts
+    # at once rather than waiting for an attempt 2 that will never exist.
+    try:
+        recorded = main_ci_rerun.record_decision(conn, sha, "reverted")
+    except sqlite3.Error:
+        _mark_post_failed(conn, sha)
+        raise
+    if not recorded:
+        _mark_post_failed(conn, sha)
         return None
     title = message.splitlines()[0][:120]
     if not _revert(runner, repo_root, sha, title):
@@ -156,6 +181,24 @@ def _claim_and_rerun(
     _reopen_issue(runner, repo_root, message, sha)
     return (f"Reverted Nexus merge {sha[:8]} ({title}): CI on main failed after it "
             "and its rerun could not be requested")
+
+
+def _mark_post_failed(conn: sqlite3.Connection, sha: str) -> None:
+    """Best-effort note that the rerun POST for *sha* is known to have failed.
+
+    The mark lets the next tick's :func:`process_pending` revert at once
+    instead of waiting out the rerun timeout (#1040). A failed mark is
+    logged, never raised: the row then simply stays pending and the timeout
+    path remains as the fallback.
+    """
+    from modules import main_ci_rerun
+
+    try:
+        main_ci_rerun.mark_post_failed(conn, sha)
+    except sqlite3.Error as exc:
+        logger.warning(
+            "main guard: marking the failed rerun POST for %s failed: %s", sha[:8], exc
+        )
 
 
 def _reopen_issue(runner: Runner, repo_root: str, message: str, sha: str) -> None:
@@ -217,10 +260,17 @@ def _process_row(
     messages: list[str],
 ) -> None:
     sha = str(row["merge_sha"])
-    conclusion, failed = rerun.fetch_attempt(runner, repo_root, row["run_id"], attempt=2)
-    decision = rerun.decide(row["first_failed"], conclusion, failed)
-    if decision == "wait" and _timed_out(str(row["rerun_requested_at"]), now):
+    if row.get("post_failed"):
+        # The rerun POST is known to have failed (#1040): no attempt 2 will
+        # ever exist, so revert now instead of waiting out the timeout. The
+        # tip check below still applies - a non-tip commit is never reverted.
+        failed = None
         decision = "revert"
+    else:
+        conclusion, failed = rerun.fetch_attempt(runner, repo_root, row["run_id"], attempt=2)
+        decision = rerun.decide(row["first_failed"], conclusion, failed)
+        if decision == "wait" and _timed_out(str(row["rerun_requested_at"]), now):
+            decision = "revert"
     if decision == "wait":
         return
     if decision == "keep_flaky":

@@ -163,6 +163,68 @@ class ClaimRerunTests(unittest.TestCase):
             self.assertIsNone(guard_main("/repo", runner=runner, conn=self.conn))
         self.assertFalse(runner.ran("git", "revert"))
 
+    def _post_failed_flag(self, sha="abc123"):
+        row = self.conn.execute(
+            "SELECT post_failed FROM main_ci_reruns WHERE merge_sha = ?", (sha,)).fetchone()
+        return row[0] if row else None
+
+    def test_a_failed_post_with_a_failed_decision_write_reverts_on_the_next_tick(self):
+        runner = ClaimRunner(post_fails=True)
+        with mock.patch("modules.main_ci_rerun.record_decision", return_value=False):
+            self.assertIsNone(guard_main("/repo", runner=runner, conn=self.conn))
+        # The POST failed and the reverted write did not commit: the row stays
+        # pending but is marked post_failed, so the next tick reverts at once
+        # instead of waiting out the rerun timeout (#1040).
+        self.assertEqual(self._state(), "pending")
+        self.assertEqual(self._post_failed_flag(), 1)
+        self.assertFalse(runner.ran("git", "revert"))
+        # Attempt 2 is still running; without the mark the row would just wait.
+        message = guard_main("/repo", runner=runner, conn=self.conn)
+        self.assertIn("Reverted Nexus merge abc123", message)
+        self.assertTrue(runner.ran("git", "revert", "--no-edit", "abc123"))
+        self.assertTrue(runner.ran("gh", "issue", "reopen", "410"))
+        self.assertEqual(runner.count("gh", "api", "-X", "POST"), 1)
+        self.assertEqual(self._state(), "reverted")
+
+    def test_a_raised_decision_write_still_marks_the_failed_post_for_the_next_tick(self):
+        runner = ClaimRunner(post_fails=True)
+        with mock.patch("modules.main_ci_rerun.record_decision",
+                        side_effect=sqlite3.Error("db down")):
+            message = guard_main("/repo", runner=runner, conn=self.conn)
+        self.assertIn("automatic revert was deferred", message)
+        self.assertEqual(self._state(), "pending")
+        self.assertEqual(self._post_failed_flag(), 1)
+        self.assertFalse(runner.ran("git", "revert"))
+        message = guard_main("/repo", runner=runner, conn=self.conn)
+        self.assertIn("Reverted Nexus merge abc123", message)
+        self.assertEqual(self._state(), "reverted")
+        self.assertEqual(runner.count("gh", "api", "-X", "POST"), 1)
+
+    def test_unreadable_first_attempt_failures_are_logged_and_claimed_empty(self):
+        runner = ClaimRunner()
+        with mock.patch("modules.main_ci_rerun.fetch_attempt", return_value=("failure", None)):
+            with self.assertLogs("modules.main_guard", level="WARNING") as logs:
+                self.assertIsNone(guard_main("/repo", runner=runner, conn=self.conn))
+        self.assertTrue(any("attempt 1 unreadable" in line for line in logs.output))
+        # Fail safe is preserved: the empty first_failed reverts on any
+        # attempt-2 failure, and the POST still went out exactly once.
+        self.assertEqual(pending(self.conn)[0]["first_failed"], set())
+        self.assertEqual(runner.count("gh", "api", "-X", "POST"), 1)
+        self.assertEqual(self._state(), "pending")
+
+    def test_a_missing_first_attempt_is_logged_as_unreadable(self):
+        runner = ClaimRunner()
+        with mock.patch("modules.main_ci_rerun.fetch_attempt", return_value=(None, None)):
+            with self.assertLogs("modules.main_guard", level="WARNING") as logs:
+                guard_main("/repo", runner=runner, conn=self.conn)
+        self.assertTrue(any("attempt 1 unreadable" in line for line in logs.output))
+
+    def test_readable_first_attempt_failures_are_not_logged(self):
+        runner = ClaimRunner()
+        with self.assertNoLogs("modules.main_guard", level="WARNING"):
+            guard_main("/repo", runner=runner, conn=self.conn)
+        self.assertEqual(pending(self.conn)[0]["first_failed"], {"tests/test_a.py::test_1"})
+
     def test_interruption_after_claim_recovers_via_pending_timeout(self):
         runner = ClaimRunner()
         with mock.patch("modules.main_ci_rerun.request_rerun", side_effect=KeyboardInterrupt):
