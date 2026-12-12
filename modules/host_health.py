@@ -371,7 +371,10 @@ def check(disk_path: str = "/", tmp: str | None = None,
             problems.append(problem)
     if db_path:
         gap = _record_health_tick(db_path, now)
-        if gap is not None and gap > LLAMA_RESTART_WINDOW.total_seconds():
+        # 2026-12-12: with a readable journal the restart count comes from the
+        # journal itself, so a wide tick gap hides nothing; only warn without it.
+        if (gap is not None and gap > LLAMA_RESTART_WINDOW.total_seconds()
+                and not _journal_readable()):
             window = int(LLAMA_RESTART_WINDOW.total_seconds() // 60)
             problems.append(Problem(
                 "health_tick_gap",

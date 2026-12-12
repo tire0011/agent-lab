@@ -123,6 +123,11 @@ class BootAwareTickGapTests(unittest.TestCase):
         journal = mock.patch.object(host_health, "_recent_llama_restarts", return_value=0)
         journal.start()
         self.addCleanup(journal.stop)
+        # The gap warning is about an unreadable journal (#994); see the
+        # readable-journal test below for the other case.
+        readable = mock.patch.object(host_health, "_journal_readable", return_value=False)
+        self.journal_readable = readable.start()
+        self.addCleanup(readable.stop)
         self.boot_id = self.root / "boot-id"
         self.boot_id.write_text("boot-one")
         boot = mock.patch.object(host_health, "BOOT_ID", self.boot_id)
@@ -144,6 +149,12 @@ class BootAwareTickGapTests(unittest.TestCase):
         self.assertEqual(len(problems), 1)
         self.assertFalse(problems[0].blocking)
         self.assertIn("30 min apart", problems[0].detail)
+
+    def test_no_gap_warning_while_the_journal_is_readable(self):
+        """2026-12-12: the warning kept coming after agent joined systemd-journal."""
+        self.journal_readable.return_value = True
+        self.check(self.now)
+        self.assertEqual(self.gap_problems(self.now + timedelta(minutes=30)), [])
 
     def test_gap_crossing_a_boot_change_does_not_warn(self):
         self.check(self.now)
