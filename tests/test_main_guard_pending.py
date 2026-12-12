@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 import modules.run_store as run_store
-from modules.main_ci_rerun import claim_rerun
+from modules.main_ci_rerun import claim_rerun, mark_post_failed
 from modules.main_guard import process_pending
 
 NEXUS = "Do something (#410)\n\nCloses #410\n\nNexus-Experiment: 58cb72de"
@@ -107,6 +107,29 @@ class ProcessPendingTests(unittest.TestCase):
         runner = PendingRunner(attempt=(0, ATTEMPT_RUNNING))
         self.assertEqual(process_pending(self.conn, runner, "/repo"), [])
         self.assertEqual(self._state(), "pending")
+
+    def test_a_row_whose_post_failed_reverts_at_once_without_waiting(self):
+        # #1040: the rerun POST is known to have failed, so there is no
+        # attempt 2 to wait for - even a still-running attempt 2 must not
+        # delay the revert.
+        self._claim()
+        mark_post_failed(self.conn, "abc123")
+        runner = PendingRunner(attempt=(0, ATTEMPT_RUNNING), logs={"1002": LOG_A})
+        messages = process_pending(self.conn, runner, "/repo")
+        self.assertIn("Reverted Nexus merge abc123", messages[0])
+        self.assertEqual(self._state(), "reverted")
+        self.assertTrue(runner.ran("git", "revert", "--no-edit", "abc123"))
+        self.assertTrue(runner.ran("gh", "issue", "reopen", "410"))
+
+    def test_a_post_failed_row_is_never_reverted_once_main_advanced(self):
+        self._claim()
+        mark_post_failed(self.conn, "abc123")
+        runner = PendingRunner(head_sha="def456", attempt=(0, ATTEMPT_RUNNING),
+                                logs={"1002": LOG_A})
+        messages = process_pending(self.conn, runner, "/repo")
+        self.assertIn("no longer the tip", messages[0])
+        self.assertEqual(self._state(), "reverted")
+        self.assertFalse(runner.ran("git", "revert"))
 
     def test_flaky_rerun_is_kept_and_the_event_names_both_runs(self):
         self._claim()

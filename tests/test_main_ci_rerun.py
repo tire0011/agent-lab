@@ -18,6 +18,7 @@ from modules.main_ci_rerun import (
     decide,
     failing_tests,
     fetch_attempt,
+    mark_post_failed,
     pending,
     record_decision,
     request_rerun,
@@ -151,6 +152,53 @@ class RerunStateTests(unittest.TestCase):
         self.assertEqual(rows[0]["run_id"], "2")
         self.assertEqual(rows[0]["first_failed"], {"tests/test_b.py::test_2"})
         self.assertTrue(rows[0]["rerun_requested_at"])
+        self.assertFalse(rows[0]["post_failed"])
+
+    def test_mark_post_failed_marks_only_a_pending_row_once(self):
+        conn = self._init_db()
+        claim_rerun(conn, "sha-p", 11, {"tests/test_p.py::test_1"})
+        self.assertTrue(mark_post_failed(conn, "sha-p"))
+        rows = pending(conn)
+        self.assertEqual(len(rows), 1)
+        self.assertTrue(rows[0]["post_failed"])
+        # A decided row can no longer be marked, and the flag is not re-set.
+        record_decision(conn, "sha-p", "reverted")
+        self.assertFalse(mark_post_failed(conn, "sha-p"))
+        self.assertFalse(mark_post_failed(conn, "sha-missing"))
+        row = conn.execute(
+            "SELECT post_failed FROM main_ci_reruns WHERE merge_sha = 'sha-p'"
+        ).fetchone()
+        self.assertEqual(row[0], 1)
+
+    def test_init_db_adds_post_failed_to_an_older_table(self):
+        # A database created before #1040 lacks the column; init_db must add
+        # it without touching the existing rows.
+        old = sqlite3.connect(self.db_path)
+        self.connections.append(old)
+        old.executescript(
+            """
+            CREATE TABLE main_ci_reruns (
+                merge_sha TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL,
+                rerun_requested_at TEXT NOT NULL,
+                first_failed TEXT NOT NULL,
+                state TEXT NOT NULL DEFAULT 'pending'
+                    CHECK (state IN ('pending', 'reverted', 'kept_flaky')),
+                decided_at TEXT NULL
+            );
+            INSERT INTO main_ci_reruns
+                (merge_sha, run_id, rerun_requested_at, first_failed, state)
+            VALUES ('sha-old', '5', '2026-08-13T00:00:00+00:00', '[]', 'pending');
+            """
+        )
+        old.commit()
+        old.close()
+        conn = self._init_db()
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(main_ci_reruns)")}
+        self.assertIn("post_failed", columns)
+        rows = pending(conn)
+        self.assertEqual(rows[0]["merge_sha"], "sha-old")
+        self.assertFalse(rows[0]["post_failed"])
 
     def test_record_decision_persists_across_connections(self):
         conn = self._init_db()

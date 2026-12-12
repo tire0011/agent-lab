@@ -211,7 +211,9 @@ def fetch_attempt(
 # One row per merge SHA. ``claim_rerun`` inserts with INSERT OR IGNORE, so the
 # primary key makes the claim atomic: exactly one caller ever gets True.
 # ``pending`` lists undecided rows for the guard; ``record_decision`` moves a
-# pending row to its terminal state exactly once.
+# pending row to its terminal state exactly once. ``mark_post_failed`` (#1040)
+# flags a pending row whose rerun POST is known to have failed, so the guard
+# reverts on the next tick instead of waiting out the rerun timeout.
 
 STATE_PENDING = "pending"
 DECISION_STATES = ("reverted", "kept_flaky")
@@ -227,7 +229,12 @@ def _utcnow() -> str:
 
 
 def ensure_schema(conn: sqlite3.Connection) -> None:
-    """Create ``main_ci_reruns`` if missing; called from run_store.init_db."""
+    """Create ``main_ci_reruns`` if missing; called from run_store.init_db.
+
+    ``CREATE TABLE IF NOT EXISTS`` never adds columns, so the ``post_failed``
+    column (#1040) is added to an older table with ``ALTER TABLE``, like the
+    other run-store migrations.
+    """
     conn.executescript(
         """
         CREATE TABLE IF NOT EXISTS main_ci_reruns (
@@ -236,12 +243,21 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
             rerun_requested_at TEXT NOT NULL,
             -- JSON array of the failing "tests/...::..." ids of the first run.
             first_failed TEXT NOT NULL,
+            -- 1 when the rerun POST is known to have failed, so the next tick
+            -- reverts at once instead of waiting for an attempt 2 that will
+            -- never exist (#1040).
+            post_failed INTEGER NOT NULL DEFAULT 0,
             state TEXT NOT NULL DEFAULT 'pending'
                 CHECK (state IN ('pending', 'reverted', 'kept_flaky')),
             decided_at TEXT NULL
         );
         """
     )
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(main_ci_reruns)")}
+    if "post_failed" not in columns:
+        conn.execute(
+            "ALTER TABLE main_ci_reruns ADD COLUMN post_failed INTEGER NOT NULL DEFAULT 0"
+        )
 
 
 def claim_rerun(
@@ -266,14 +282,32 @@ def claim_rerun(
     return cursor.rowcount == 1
 
 
+def mark_post_failed(conn: sqlite3.Connection, merge_sha: str) -> bool:
+    """Record that the rerun POST for *merge_sha* is known to have failed.
+
+    Only a ``pending`` row is marked, so the flag is set at most once and
+    never on an already-decided row; :func:`main_guard.process_pending` then
+    reverts the merge on the next tick instead of waiting out the rerun
+    timeout (#1040). False when no pending row exists for *merge_sha*.
+    """
+    conn.execute(f"PRAGMA busy_timeout = {_BUSY_TIMEOUT_MS}")
+    with conn:
+        cursor = conn.execute(
+            "UPDATE main_ci_reruns SET post_failed = 1 "
+            "WHERE merge_sha = ? AND state = 'pending'",
+            (merge_sha,),
+        )
+    return cursor.rowcount == 1
+
+
 def pending(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     """Rows still undecided (``state = 'pending'``), oldest claim first.
 
     ``first_failed`` is parsed back into a set of test ids, ready for
-    :func:`decide`.
+    :func:`decide`; ``post_failed`` says the rerun POST never went out.
     """
     cursor = conn.execute(
-        "SELECT merge_sha, run_id, rerun_requested_at, first_failed "
+        "SELECT merge_sha, run_id, rerun_requested_at, first_failed, post_failed "
         "FROM main_ci_reruns WHERE state = 'pending' "
         "ORDER BY rerun_requested_at, merge_sha"
     )
@@ -283,8 +317,10 @@ def pending(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             "run_id": run_id,
             "rerun_requested_at": requested_at,
             "first_failed": set(json.loads(first_failed_json)),
+            "post_failed": bool(post_failed),
         }
-        for merge_sha, run_id, requested_at, first_failed_json in cursor.fetchall()
+        for merge_sha, run_id, requested_at, first_failed_json, post_failed
+        in cursor.fetchall()
     ]
 
 
