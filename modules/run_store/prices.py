@@ -20,6 +20,10 @@ DEFAULT_MODEL_PRICES: tuple[tuple[str, str, float, float, str, str, str], ...] =
     # Azure OpenAI deployment in use (AGENTS.md): gpt-4o 2024-05-13, GlobalStandard.
     ("azure_openai", "gpt-4o", 2.50, 10.00, "USD", "2026-01-01T00:00:00Z",
      "builtin: Azure OpenAI gpt-4o (2024-05-13) GlobalStandard list price"),
+    # Auto-upgrade target after the gpt-4o retirement on 2027-01-14 (#1043):
+    # gpt-5.1 (2025-11-13), GlobalStandard.
+    ("azure_openai", "gpt-5.1", 1.25, 10.00, "USD", "2025-11-13T00:00:00Z",
+     "builtin: Azure OpenAI gpt-5.1 (2025-11-13) GlobalStandard list price"),
     # Older Codex models still appear in historical runs.
     ("codex", "gpt-5", 1.25, 10.00, "USD", "2026-01-01T00:00:00Z",
      "builtin: OpenAI gpt-5 list price"),
