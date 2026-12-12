@@ -375,6 +375,17 @@ on a new main commit (#807). Other verdicts apply only to their main commit.
   last re-verification, oldest first, and never re-verified experiments come
   first, so a timed-out experiment goes to the back of the queue (#965).
 
+Production measurement of that fairness fix (#969), taken read-only on the
+run store (`sqlite3.connect(f"file:{modules.run_store.DEFAULT_DB_PATH}?mode=ro", uri=True)`,
+table `reverifications`) with the #965 merge commit `1310ee9`
+(2026-12-08T01:48:24Z) as the cutoff: in the week before the merge
+(2026-12-01 to 2026-12-07) the queue collapsed to 1-2 distinct experiments
+re-verified per day while 354 `skipped:issue_closed` rows accumulated; after
+the merge each full day re-verified 2 distinct experiments (the whole parked
+set eligible at that point), no `skipped:issue_closed` rows were recorded,
+and the per-day count of real (non-skipped) re-verifications stayed flat
+instead of stalling on one hanging experiment.
+
 The tick logs each start-to-start interval and the maximum interval ending in
 the preceding 72 hours. Search the `nexus-tick.service` journal for
 `initiative tick start gap`. A gap of 1200 seconds or more is logged as a warning.
