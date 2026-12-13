@@ -723,10 +723,11 @@ class CliTests(unittest.TestCase):
         for f in (self.bin / "fake-tune", self.bin / "fake-bench"):
             f.chmod(0o755)
 
-    def _cmd(self, *extra, load_cmd="true"):
+    def _cmd(self, *extra, load_cmd="true", check_cmd="true"):
         return [sys.executable, str(MEASURE_SCRIPT), "--url", "http://127.0.0.1:8080",
                 "--out", str(self.out), "--tune-cmd", str(self.bin / "fake-tune"),
-                "--bench-cmd", str(self.bin / "fake-bench"), "--load-cmd", load_cmd, *extra]
+                "--bench-cmd", str(self.bin / "fake-bench"), "--load-cmd", load_cmd,
+                "--check-cmd", check_cmd, *extra]
 
     def _env(self, **extra):
         return {**os.environ, "FAKE_STATE": str(self.state), **extra}

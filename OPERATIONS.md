@@ -764,9 +764,17 @@ and `<out>/report.md` — the Markdown table to post on #699. The 10 % rule
 improves by at least 10 % against NICE=0 and nothing else gets worse (prompt
 tok/s, failed prompts, minimum MemAvailable after, maximum llama-server RSS);
 otherwise the script tunes back to NICE=0. Command templates, run count,
-NICE values and the concurrent pytest file are overridable via CLI flags
-(`--tune-cmd`, `--bench-cmd`, `--load-cmd`, `--runs`, `--nice-values`,
-`--pytest-file`, `--load-cwd`, `--load-timeout`).
+NICE values, the concurrent pytest file and the health check are overridable
+via CLI flags (`--tune-cmd`, `--bench-cmd`, `--load-cmd`, `--check-cmd`,
+`--runs`, `--nice-values`, `--pytest-file`, `--load-cwd`, `--load-timeout`).
+
+#999 (review follow-up for #997): NICE is only ever switched through Nexus'
+own tune operation (`sudo nexus-llama-model tune NICE=...`, #987), and after
+EVERY switch - each NICE value and the final winner tune - the harness runs
+`--check-cmd` (default: `systemctl is-active llama-server` must report
+`active` and `{url}/health` must answer) before any bench runs. A failed
+check aborts the measurement like any other post-tune failure and rolls back
+to `NICE=0`.
 
 Failure handling: the concurrent pytest runs in its own process group and is
 terminated and reaped after every bench, also when the bench crashes, times

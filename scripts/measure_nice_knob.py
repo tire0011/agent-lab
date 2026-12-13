@@ -22,6 +22,14 @@ Markdown report ready to post on issue #699:
 Run it while Nexus is otherwise idle: every tune restarts llama-server.
 Only the Python standard library is used.
 
+NICE is only ever switched through Nexus' own tune operation
+(``sudo nexus-llama-model tune NICE=...``, #987: it snapshots and rolls back
+outside the checkout) - never by writing the systemd drop-in directly. After
+every switch the harness confirms that ``systemctl is-active llama-server``
+is ``active`` and that the health endpoint answers (``--check-cmd``, #999)
+before it measures anything; a failed check stops the measurement and restores
+NICE=0.
+
 Failure handling (review of the first attempt):
 
 - The concurrent pytest load is always terminated and reaped, whatever
@@ -41,6 +49,12 @@ Failure handling (review of the first attempt):
 - The output directory must be absent or empty, so a second run cannot mix
   its files with an earlier (possibly crashed) one; ``summary.json`` is
   written last and atomically, it is the "measurement completed" marker.
+- After every tune switch (each NICE value and the final winner tune),
+  ``--check-cmd`` verifies that llama-server is active and its health
+  endpoint answers before any bench runs (#999). A nonzero check exit or
+  a raised check exception is an operational failure like any other
+  post-tune failure: the concurrent load is cleaned up and NICE=0 is
+  restored.
 
 Exit codes: 0 when the measurement completed (whatever the verdict; the
 verdict is in summary.json and report.md), 1 on an operational failure after
@@ -78,6 +92,13 @@ DEFAULT_NICE_VALUES = (0, -5)
 DEFAULT_PYTEST_FILE = "tests/test_benchmark.py"
 # The known safe value every failure rolls back to: no renice at all.
 SAFE_NICE = 0
+# #999: after every switch, llama-server must be active and its health
+# endpoint must answer before measuring; a nonzero exit aborts the run.
+DEFAULT_CHECK_CMD = (
+    "bash -c 'set -e; "
+    'test "$(systemctl is-active llama-server)" = active; '
+    "curl --fail --silent --show-error {url}/health >/dev/null'"
+)
 
 LOAD_TIMEOUT_SECONDS = 3600
 LOAD_STOP_GRACE_SECONDS = 10
@@ -92,6 +113,9 @@ BenchFn = Callable[[str], tuple[int, str]]
 LoadStartFn = Callable[[], Any]
 LoadWaitFn = Callable[[Any], int]
 LoadStopFn = Callable[[Any], None]
+# A callable that verifies llama-server health after a switch and returns
+# (returncode, output); #999 requires this after every tune, before measuring.
+CheckFn = Callable[[str], tuple[int, str]]
 
 
 class MeasurementError(RuntimeError):
@@ -184,16 +208,33 @@ def _rollback(tune: TuneFn) -> str | None:
     return None
 
 
+def _verify_healthy(check: CheckFn | None, nice: int) -> None:
+    """#999: after every switch, confirm the service is active and the
+    health endpoint answers before measuring; a failure is an operational
+    failure and the caller's rollback restores NICE=0."""
+    if check is None:
+        return
+    rc, output = check(f"after tune NICE={nice}")
+    if rc != 0:
+        raise MeasurementError(
+            f"llama-server health check failed after tune NICE={nice} (exit {rc}): "
+            f"{output.strip()[:500]}")
+
+
 def run_measurement(*, url: str, nice_values: list[int], runs: int, out_dir: Path,
                     pytest_file: str, tune: TuneFn, bench: BenchFn,
                     load_start: LoadStartFn, load_wait: LoadWaitFn,
-                    load_stop: LoadStopFn, load_cwd: Path | None = None) -> dict[str, Any]:
+                    load_stop: LoadStopFn, load_cwd: Path | None = None,
+                    check: CheckFn | None = None) -> dict[str, Any]:
     """Run the whole measurement; returns the summary document.
 
     The callables are injected so tests can drive this without a VM; the
-    CLI builds them from subprocesses. Raises MeasurementError on an
-    operational failure; any exception (including KeyboardInterrupt) after
-    the first tune attempt first rolls back to NICE=0.
+    CLI builds them from subprocesses. ``check`` (when given) runs after
+    every successful tune - each NICE value and the final winner tune -
+    and must confirm llama-server is active and healthy before measuring
+    (#999). Raises MeasurementError on an operational failure; any
+    exception (including KeyboardInterrupt) after the first tune attempt
+    first rolls back to NICE=0.
     """
     if len(nice_values) < 2:
         raise MeasurementError("need at least two NICE values (baseline and candidate)")
@@ -216,6 +257,7 @@ def run_measurement(*, url: str, nice_values: list[int], runs: int, out_dir: Pat
             if rc != 0:
                 raise MeasurementError(
                     f"tune NICE={value} failed (exit {rc}): {output.strip()[:500]}")
+            _verify_healthy(check, value)
             last_applied = value
             samples: list[RunSample] = []
             for i in range(1, runs + 1):
@@ -237,6 +279,7 @@ def run_measurement(*, url: str, nice_values: list[int], runs: int, out_dir: Pat
             if rc != 0:
                 raise MeasurementError(
                     f"tune NICE={verdict.winner_nice} failed (exit {rc}): {output.strip()[:500]}")
+            _verify_healthy(check, verdict.winner_nice)
         summary = {
             "url": url,
             "pytest_file": pytest_file,
@@ -309,6 +352,14 @@ def _subprocess_bench(bench_cmd: str, url: str) -> BenchFn:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
         return proc.returncode, proc.stdout
     return bench
+
+
+def _subprocess_check(check_cmd: str, url: str) -> CheckFn:
+    def check(label: str) -> tuple[int, str]:
+        cmd = shlex.split(check_cmd.replace("{url}", url))
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        return proc.returncode, (proc.stdout + proc.stderr)
+    return check
 
 
 def _signal_group(proc: subprocess.Popen, sig: int) -> bool:
@@ -417,6 +468,10 @@ def main(argv: list[str] | None = None) -> int:
                         help="bench command template; {url} is replaced, --label is appended")
     parser.add_argument("--load-cmd", default="python3 -m pytest {pytest_file} -q",
                         help="concurrent load command template; {pytest_file} is replaced")
+    parser.add_argument("--check-cmd", default=DEFAULT_CHECK_CMD,
+                        help="#999: health check run after every tune switch, before any "
+                             "bench; {url} is replaced; a nonzero exit aborts the run and "
+                             "restores NICE=0 (default: %(default)s)")
     args = parser.parse_args(argv)
     if args.runs < 1:
         parser.error("--runs must be at least 1")
@@ -432,7 +487,7 @@ def main(argv: list[str] | None = None) -> int:
             pytest_file=args.pytest_file, tune=_subprocess_tune(args.tune_cmd),
             bench=_subprocess_bench(args.bench_cmd, args.url),
             load_start=load_start, load_wait=load_wait, load_stop=load_stop,
-            load_cwd=args.load_cwd)
+            load_cwd=args.load_cwd, check=_subprocess_check(args.check_cmd, args.url))
     except MeasurementError as exc:
         print(f"measurement failed: {exc}", file=sys.stderr)
         if exc.rollback_error:
