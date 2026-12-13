@@ -675,6 +675,19 @@ Decision log for architecture and operating choices.
   built. It replaces `is_memory_eligible_event()`; the `memory_search` tool
   surface stays the same.
 
+### D-029: MLOCK stays 0 on agent-lab-vm (#975: -15.9 % tok/s; the deployed binary has no --mlock)
+
+- Status: Accepted
+- Why: PR #980 measured MLOCK=1 at 2.349 tok/s against 2.793 tok/s for MLOCK=0
+  on agent-lab-vm (-15.9 %), far below the owner's +10 % keep threshold
+  (2026-11-26, #699), and the deployed llama-server binary has no `--mlock`
+  flag, so MLOCK=0 is both the faster and the only safe setting.
+- Evidence: `docs/measurements/975_mlock_decision.md`; pinned by
+  `tests/test_issue_975_mlock_default.py` — with no MLOCK in the env or the
+  tune state, `scripts/nexus-llama-start.sh` defaults to MLOCK=0 and builds a
+  command line without `--mlock`, and `nexus-llama-model.sh tune show` reports
+  `MLOCK=0`.
+
 ## Under evaluation
 
 ### D-007: Replace unnecessary custom orchestration with OpenAI Agents SDK patterns

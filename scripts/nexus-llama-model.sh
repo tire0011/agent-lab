@@ -27,6 +27,7 @@
 #                                             preserved), then daemon-reload + restart;
 #                                             the previous drop-in is part of the same
 #                                             snapshot)
+#   nexus-llama-model tune show              (report configured MLOCK, default 0)
 #   nexus-llama-model tune restore           (write the snapshot back)
 #
 # Downloads come only from huggingface.co, only .gguf, within a size limit and
@@ -492,7 +493,19 @@ switch)
     ;;
 tune)
     shift
-    [[ $# -eq 1 ]] || die "usage: tune MLOCK=0|1 | tune NICE=-5..0 | tune restore"
+    [[ $# -eq 1 ]] || die "usage: tune show | tune MLOCK=0|1 | tune NICE=-5..0 | tune restore"
+    if [[ "$1" == show ]]; then
+        # Read the active config before entering the tune recovery path.
+        # Report the setting before the start script's binary capability check.
+        mlock=0
+        if [[ -e "$CONF" || -L "$CONF" ]]; then
+            [[ -f "$CONF" ]] || die "cannot read configuration at $CONF"
+            mlock="$(awk '/^MLOCK=/ { enabled = ($0 == "MLOCK=1") } END { print enabled ? 1 : 0 }' < "$CONF")" ||
+                die "cannot read configuration at $CONF"
+        fi
+        printf 'MLOCK=%s\n' "$mlock"
+        exit 0
+    fi
     # 0 is rejected, not test-only: it would make every tune fail and roll back.
     # Checked before anything is probed or written, so a refused tune leaves no
     # state behind.
@@ -508,7 +521,7 @@ tune)
                 NICE=-5|NICE=-4|NICE=-3|NICE=-2|NICE=-1|NICE=0) tune_kind=nice ;;
                 *) die "NICE must be -5..0" ;;
             esac ;;
-        *) die "unknown tune argument '$1' (only MLOCK=0|1, NICE=-5..0 or restore)" ;;
+        *) die "unknown tune argument '$1' (only show, MLOCK=0|1, NICE=-5..0 or restore)" ;;
     esac
     lock_configuration
     [[ -f "$CONF" ]] || die "no configuration at $CONF"
@@ -605,6 +618,6 @@ tune)
     fi
     ;;
 *)
-    die "usage: list | download <owner/repo> <file.gguf> | switch KEY=VALUE ... | tune MLOCK=0|1 | tune NICE=-5..0 | tune restore"
+    die "usage: list | download <owner/repo> <file.gguf> | switch KEY=VALUE ... | tune show | tune MLOCK=0|1 | tune NICE=-5..0 | tune restore"
     ;;
 esac
