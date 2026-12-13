@@ -1,25 +1,4 @@
-"""Pin MLOCK=0 as the decided default on agent-lab-vm (#1050, part 2 of #975).
-
-PR #980 measured MLOCK=1 at 2.349 tok/s against 2.793 tok/s for MLOCK=0
-(-15.9 %) on the VM, and the deployed llama-server binary has no --mlock
-flag, so the decided default is MLOCK=0 (DECISIONS.md D-029). This file pins
-that default without touching the live llama-server:
-
-- With no MLOCK in the environment, the conf, or the tune state,
-  `scripts/nexus-llama-start.sh` builds a command line WITHOUT --mlock - both
-  when the installed binary would accept the flag and when it would not
-  (dry-run harness pattern from tests/test_issue_987_llama_crashloop_guard.py).
-- The tune machinery reports MLOCK=0 from an empty state: applying the
-  default with `tune MLOCK=0` succeeds with no prior MLOCK anywhere and the
-  reported configuration (`list`) then shows MLOCK=0. Note: `tune show` is
-  not a supported subcommand on main (see
-  docs/measurements/975_mlock_decision.md), so the reported tune state is
-  read through `list` and the start-script dry run instead.
-- DECISIONS.md carries the decision line.
-
-No script is modified by this change: the default already exists on main
-(`scripts/nexus-llama-start.sh` sets MLOCK="0").
-"""
+"""Pin the startup and read-only tune defaults for MLOCK (#1050, #975)."""
 
 from __future__ import annotations
 
@@ -94,9 +73,13 @@ class StartScriptMlockDefaultTests(unittest.TestCase):
                     "NEXUS_LLAMA_STATE_DIR": str(state),
                     "LLAMA_SERVER_BIN": str(fake),
                 }),
+                timeout=10,
             )
+            self.assertFalse(calls.exists(), "default should skip the capability probe")
         self.assertEqual(out.returncode, 0, out.stderr)
-        return shlex.split(out.stdout), out.stderr
+        args = shlex.split(out.stdout)
+        self.assertIn("--model", args)
+        return args, out.stderr
 
     def test_no_mlock_anywhere_builds_command_line_without_mlock_even_if_supported(self):
         # The binary accepts --mlock, but the decided default MLOCK=0 means the
@@ -132,8 +115,6 @@ class TuneStateMlockDefaultTests(unittest.TestCase):
         self.conf = self.dir / "llama.env"
         self.conf.write_text(BASE_CONF.format(models=self.models))  # no MLOCK= line
         self.state = self.dir / "state"
-        self.state.mkdir()  # empty: no llama-tune.snapshot, no pending state
-        self.snapshot = self.state / "llama-tune.snapshot"
         self.dropin_dir = self.dir / "llama-server.service.d"
         self.calls = self.dir / "calls.log"
         self._fake("systemctl", f'echo "systemctl $*" >> "{self.calls}"\n')
@@ -145,6 +126,7 @@ class TuneStateMlockDefaultTests(unittest.TestCase):
             'esac'
         ))
         self._fake("llama-server", (
+            f'echo "llama-server $*" >> "{self.calls}"\n'
             'if [[ "${1:-}" == "--help" ]]; then\n'
             f'    printf %s "{MLOCK_HELP}"\n'
             '    exit 0\n'
@@ -164,34 +146,64 @@ class TuneStateMlockDefaultTests(unittest.TestCase):
             "NEXUS_LLAMA_MODEL_DIR": str(self.models),
             "NEXUS_LLAMA_STATE_DIR": str(self.state),
             "NEXUS_LLAMA_DROPIN_DIR": str(self.dropin_dir),
+            "LLAMA_SERVER_BIN": str(self.bin / "llama-server"),
             "NEXUS_LLAMA_TUNE_HEALTH_WAIT": "1",
             **env,
         }
         return subprocess.run(["bash", str(MODEL_SCRIPT), *args], env=full,
                               capture_output=True, text=True, timeout=10)
 
-    def test_nothing_configured_means_no_mlock_in_conf_or_tune_state(self):
-        self.assertNotRegex(self.conf.read_text(), r"(?m)^MLOCK=")
-        self.assertFalse(self.snapshot.exists())
-        self.assertEqual(list(self.state.iterdir()), [])
-
-    def test_tune_reports_mlock_zero_from_empty_state(self):
-        # The decided default is MLOCK=0: applying it needs no prior MLOCK in
-        # the env or the tune state, and the reported configuration then shows
-        # MLOCK=0 (`tune show` is unsupported on main, so `list` is the read
-        # path - see docs/measurements/975_mlock_decision.md).
-        result = self._run("tune", "MLOCK=0")
+    def _assert_show(self, expected):
+        result = self._run("tune", "show", NEXUS_LLAMA_TUNE_HEALTH_WAIT="0")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("tuned: MLOCK=0", result.stdout)
-        self.assertRegex(self.conf.read_text(), r"(?m)^MLOCK=0$")
-        listing = self._run("list")
-        self.assertEqual(listing.returncode, 0, listing.stderr)
-        self.assertRegex(listing.stdout, r"(?m)^  MLOCK=0$")
+        self.assertEqual(result.stdout, f"MLOCK={expected}\n")
+        self.assertEqual(result.stderr, "")
 
-    def test_default_tune_never_writes_mlock_1(self):
-        self.assertEqual(self._run("tune", "MLOCK=0").returncode, 0)
-        self.assertNotRegex(self.conf.read_text(), r"(?m)^MLOCK=1$")
-        self.assertNotRegex(self.snapshot.read_text(), r"(?m)^MLOCK=1$")
+    def test_tune_show_reports_default_twice_without_creating_state(self):
+        before = self.conf.read_bytes()
+        self.assertNotIn(b"MLOCK=", before)
+        self.assertFalse(self.state.exists())
+        for _ in range(2):
+            self._assert_show(0)
+            self.assertEqual(self.conf.read_bytes(), before)
+            self.assertFalse(self.state.exists())
+            self.assertFalse(self.dropin_dir.exists())
+            self.assertFalse(self.calls.exists())
+
+    def test_tune_show_reports_default_when_config_is_absent(self):
+        self.conf.unlink()
+        self._assert_show(0)
+        self.assertFalse(self.conf.exists())
+        self.assertFalse(self.state.exists())
+
+    def test_tune_show_uses_last_active_setting_and_leaves_interrupted_tune_alone(self):
+        self.state.mkdir()
+        pending = self.state / "llama-tune.pending"
+        pending.write_text("MLOCK=0\n")
+        with self.conf.open("a") as conf:
+            conf.write("MLOCK=0\nMLOCK=1\n")
+        before = self.conf.read_bytes()
+        self._assert_show(1)
+        self.assertEqual(self.conf.read_bytes(), before)
+        self.assertEqual(list(self.state.iterdir()), [pending])
+        self.assertEqual(pending.read_text(), "MLOCK=0\n")
+        self.assertFalse(self.calls.exists())
+
+    def test_tune_show_reader_failure_or_interruption_leaves_no_partial_state(self):
+        before = self.conf.read_bytes()
+        reader = self.bin / "awk"
+        for failure in ("exit 1", 'kill -KILL "$$"'):
+            with self.subTest(failure=failure):
+                self._fake("awk", f"echo 1\n{failure}\n")
+                result = self._run("tune", "show")
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(self.conf.read_bytes(), before)
+                self.assertFalse(self.state.exists())
+                self.assertFalse(self.dropin_dir.exists())
+                self.assertFalse(self.calls.exists())
+                reader.unlink()
+                self._assert_show(0)
 
 
 class DecisionsEntryTests(unittest.TestCase):

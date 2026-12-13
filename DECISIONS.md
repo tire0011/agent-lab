@@ -685,7 +685,8 @@ Decision log for architecture and operating choices.
 - Evidence: `docs/measurements/975_mlock_decision.md`; pinned by
   `tests/test_issue_975_mlock_default.py` — with no MLOCK in the env or the
   tune state, `scripts/nexus-llama-start.sh` defaults to MLOCK=0 and builds a
-  command line without `--mlock`.
+  command line without `--mlock`, and `nexus-llama-model.sh tune show` reports
+  `MLOCK=0`.
 
 ## Under evaluation
 
