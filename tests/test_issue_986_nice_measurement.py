@@ -10,7 +10,7 @@ pure decision logic (parse one bench JSON, summarize the runs of one NICE
 setting, apply the 10 % rule, render the #699 Markdown table).
 
 Covered here: parsing and summarizing bench output; the 10 % rule (exactly
-+10 % keeps, +9.9 % reverts, any regression - prompt tok/s, failed prompts,
++10 % reverts, +9.9 % reverts, any regression - prompt tok/s, failed prompts,
 less available memory, higher RSS - reverts, missing values are unknown,
 not regressions); the report table; and the full orchestration with fake
 tune/bench/load callables (tune order, 3 runs per setting, the load started
@@ -125,12 +125,16 @@ class TenPercentRuleTests(unittest.TestCase):
     def candidate(self, out=3.3, **kw):
         return SettingSummary.from_samples(-5, samples(-5, [out] * 3, **kw))
 
-    def test_exactly_ten_percent_keeps(self):
+    def test_exactly_ten_percent_reverts(self):
         verdict = ten_percent_rule(self.baseline(3.0), self.candidate(3.3))
         self.assertAlmostEqual(verdict.gen_improvement, 0.10)
-        self.assertTrue(verdict.keep)
-        self.assertEqual(verdict.winner_nice, -5)
+        self.assertFalse(verdict.keep)
+        self.assertEqual(verdict.winner_nice, 0)
         self.assertEqual(verdict.regressions, [])
+
+    def test_float_rounding_cannot_turn_a_tie_into_a_win(self):
+        self.assertFalse(ten_percent_rule(self.baseline(1.0), self.candidate(1.1)).keep)
+        self.assertTrue(ten_percent_rule(self.baseline(1.0), self.candidate(1.1000000001)).keep)
 
     def test_below_ten_percent_reverts(self):
         verdict = ten_percent_rule(self.baseline(3.0), self.candidate(3.29))
@@ -284,8 +288,8 @@ class RunMeasurementTests(unittest.TestCase):
         self.assertEqual(len(summary["settings"]), 2)
         self.assertAlmostEqual(summary["settings"][1]["output_tokens_per_second"]["mean"], 3.2)
 
-    def test_keeps_the_candidate_at_ten_percent_or_more(self):
-        world = FakeWorld({0: 3.0, -5: 3.3})  # exactly +10 %: keep, no final tune
+    def test_keeps_the_candidate_above_ten_percent(self):
+        world = FakeWorld({0: 3.0, -5: 3.4})  # above +10 %: keep, no final tune
         summary = self._run(world)
         self.assertEqual(world.tunes(), [0, -5])
         self.assertTrue(summary["verdict"]["keep"])
@@ -293,7 +297,7 @@ class RunMeasurementTests(unittest.TestCase):
         self.assertEqual(summary["applied_nice"], -5)
 
     def test_writes_run_files_summary_and_report(self):
-        world = FakeWorld({0: 3.0, -5: 3.3})
+        world = FakeWorld({0: 3.0, -5: 3.4})
         self._run(world)
         for value in ("0", "-5"):
             for i in (1, 2, 3):
@@ -388,6 +392,13 @@ class FailureHandlingTests(unittest.TestCase):
                 with self.assertRaises(MeasurementError):
                     self._run(world, out=out)
                 self.assert_rolled_back(world)
+
+    def test_crashed_bench_with_partial_prompt_failures_is_not_a_sample(self):
+        world = FakeWorld({0: 3.0, -5: 3.4})
+        self._bench_failing_on(world, -5, (-9, json.dumps(bench_doc(3.4, failed=1))))
+        with self.assertRaisesRegex(MeasurementError, "exit -9") as ctx:
+            self._run(world)
+        self.assert_rolled_back(world, ctx)
 
     def test_bench_nonzero_without_failed_prompts_is_an_error(self):
         world = FakeWorld({0: 3.0, -5: 3.3})
@@ -509,7 +520,7 @@ class FailureHandlingTests(unittest.TestCase):
 
     def test_kept_last_value_needs_no_final_tune(self):
         # Baseline -5, candidate 0 kept: it is already applied, no extra tune.
-        world = FakeWorld({-5: 3.0, 0: 3.3})
+        world = FakeWorld({-5: 3.0, 0: 3.4})
         summary = run_measurement(url="http://x", nice_values=[-5, 0], runs=1,
                                   out_dir=self.out, pytest_file="tests/test_benchmark.py",
                                   tune=world.tune, bench=world.bench,
@@ -605,7 +616,7 @@ class FailureHandlingTests(unittest.TestCase):
         with self.assertRaises(MeasurementError):
             self._run(FakeWorld({0: 3.0, -5: 3.3}))
         fresh = self.tmp / "out2"
-        rerun = FakeWorld({0: 3.0, -5: 3.3})
+        rerun = FakeWorld({0: 3.0, -5: 3.4})
         summary = self._run(rerun, out=fresh)
         self.assertTrue(summary["verdict"]["keep"])
         self.assertTrue((fresh / "summary.json").exists())
@@ -723,10 +734,11 @@ class CliTests(unittest.TestCase):
         for f in (self.bin / "fake-tune", self.bin / "fake-bench"):
             f.chmod(0o755)
 
-    def _cmd(self, *extra, load_cmd="true"):
+    def _cmd(self, *extra, load_cmd="true", check_cmd="true"):
         return [sys.executable, str(MEASURE_SCRIPT), "--url", "http://127.0.0.1:8080",
                 "--out", str(self.out), "--tune-cmd", str(self.bin / "fake-tune"),
-                "--bench-cmd", str(self.bin / "fake-bench"), "--load-cmd", load_cmd, *extra]
+                "--bench-cmd", str(self.bin / "fake-bench"), "--load-cmd", load_cmd,
+                "--check-cmd", check_cmd, *extra]
 
     def _env(self, **extra):
         return {**os.environ, "FAKE_STATE": str(self.state), **extra}

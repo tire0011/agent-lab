@@ -11,8 +11,8 @@ the runs of one NICE setting, applying the 10 % rule and rendering the
 Markdown table that is posted on #699. ``scripts/measure_nice_knob.py`` is
 the thin orchestrator that runs the tune/bench/pytest commands on the VM.
 
-The 10 % rule (#699 owner decision 2026-11-26): keep a knob only if
-generation speed improves by at least 10 % and nothing else gets worse
+The 10 % rule (#999 clarification for #699): keep a knob only if
+generation speed improves by more than 10 % and nothing else gets worse
 (memory for tests, OOM). Generation speed is the mean output tok/s of the
 ``all`` summary over the runs; "nothing else gets worse" is checked against
 prompt tok/s, failed prompts, the minimum available memory after the runs
@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import statistics
 from dataclasses import dataclass, field
+from fractions import Fraction
 from typing import Any
 
 RUNS_PER_SETTING = 3
@@ -140,12 +141,16 @@ def _compare(name: str, baseline: float | None, candidate: float | None,
 def ten_percent_rule(baseline: SettingSummary, candidate: SettingSummary,
                      *, threshold: float = DEFAULT_THRESHOLD) -> Verdict:
     """Apply the #699 10 % rule: keep the candidate only if generation speed
-    improves by at least ``threshold`` and nothing else gets worse."""
+    improves by more than ``threshold`` and nothing else gets worse."""
     if baseline.output_mean is None or candidate.output_mean is None or baseline.output_mean <= 0:
         verdict = Verdict(baseline, candidate, threshold, None, False)
         verdict.unknown.append("generation tok/s missing or zero on one side; rule cannot pass")
         return verdict
-    improvement = (candidate.output_mean - baseline.output_mean) / baseline.output_mean
+    # Compare decimal samples before rounding their means. Binary floats can
+    # put an exact 10 % gain on either side of the strict boundary (#999).
+    base_rate = statistics.mean(Fraction(str(v)) for v in baseline.output_values)
+    candidate_rate = statistics.mean(Fraction(str(v)) for v in candidate.output_values)
+    improvement = (candidate_rate - base_rate) / base_rate
     regressions: list[str] = []
     unknown: list[str] = []
     if candidate.failed_total > 0:
@@ -160,10 +165,8 @@ def ten_percent_rule(baseline: SettingSummary, candidate: SettingSummary,
             regressions.append(regression)
         if note:
             unknown.append(note)
-    # The epsilon makes an exact +10.0 % pass regardless of float rounding of
-    # the means (fmean([3.3, 3.3, 3.3]) is 3.2999999999999994).
-    keep = improvement >= threshold - 1e-9 and not regressions
-    return Verdict(baseline, candidate, threshold, improvement, keep,
+    keep = improvement > Fraction(str(threshold)) and not regressions
+    return Verdict(baseline, candidate, threshold, float(improvement), keep,
                    regressions=regressions, unknown=unknown)
 
 
@@ -195,7 +198,7 @@ def render_markdown_report(verdict: Verdict, *, url: str, runs_per_setting: int,
     lines += [
         "",
         f"Generation speed change NICE={cand.nice} vs NICE={base.nice}: **{pct}** "
-        f"(10 % rule threshold: >= +{(verdict.threshold * 100):.0f} %).",
+        f"(10 % rule threshold: > +{(verdict.threshold * 100):.0f} %).",
     ]
     if verdict.regressions:
         lines.append("")
