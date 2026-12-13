@@ -60,3 +60,25 @@ No tune, switch, or restart was issued. Observed only:
 - `GET http://127.0.0.1:8080/health` → `{"status":"ok"}`.
 - `llama-server --help` exposes no `--mlock` flag (0 matches), consistent with
   the shim note above.
+
+Re-checked read-only at 2026-12-13 00:43 UTC (second attempt): `llama.env`
+line 7 still `MLOCK=0`, drop-in `10-mlock.conf` still only
+`[Service] LimitMEMLOCK=infinity`, `systemctl is-active llama-server` →
+`active`, `GET /health` → `{"status":"ok"}`. `tune show` was not invoked
+again: any `nexus-llama-model` invocation takes the tune lock and may recover
+a killed tune, which is a write, so the state was read from the files only.
+
+## Posted on #699
+
+The same six-run table, both averages, the owner rule, the verdict MLOCK=0
+and the live state are posted as one comment on #699:
+
+- Comment: https://github.com/tire0011/agent-lab/issues/699#issuecomment-7662649970
+- Comment ID: `7662649970`, created 2026-12-13T00:15:35Z, heading
+  "MLOCK decision record (#1049, part 1 of #975)"
+
+Idempotency: the comment was posted once by the first attempt (experiment
+43732c6e). The second attempt fetched the #699 comments, found exactly one
+comment containing `#1049`, checked that its table rows match this file, and
+did **not** post a duplicate. A rerun should do the same: look for an existing
+`#1049` comment on #699 before posting, and only post if none exists.
