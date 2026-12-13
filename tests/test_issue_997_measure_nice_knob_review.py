@@ -241,7 +241,7 @@ class LoadStopErrorTests(unittest.TestCase):
                     self.assertIn("bench crashed", stderr)
 
     def test_clean_runs_record_a_null_load_stop_error(self):
-        world = FakeWorld({0: 3.0, -5: 3.3})
+        world = FakeWorld({0: 3.0, -5: 3.4})
         summary, stderr = self._call(world)
         self.assertIsInstance(summary, dict)
         self.assertTrue(summary["verdict"]["keep"])

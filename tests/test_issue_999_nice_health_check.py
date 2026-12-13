@@ -63,7 +63,7 @@ class PostSwitchCheckTests(unittest.TestCase):
         return check, calls
 
     def test_check_runs_after_every_tune_before_the_benches_of_that_setting(self):
-        world = FakeWorld({0: 3.0, -5: 3.2})  # +6.7 %: revert, final tune back to 0
+        world = FakeWorld({0: 3.0, -5: 3.3})  # exactly +10 %: revert, final tune back to 0
         check, calls = self._recording_check(world)
         summary = self._run(world, check)
         self.assertEqual(world.tunes(), [0, -5, 0])
@@ -77,8 +77,40 @@ class PostSwitchCheckTests(unittest.TestCase):
                 self.assertEqual(kinds[i + 1], "check")
         self.assertLess(kinds.index("check"), kinds.index("bench"))
 
+        self.assertEqual(summary["applied_nice"], 0)
+        self.assertEqual(kinds.count("load_stop"), 6)
+        report = (self.out / "report.md").read_text()
+        self.assertIn("> +10 %", report)
+        self.assertIn("revert to NICE=0", report)
+
+    def test_candidate_crash_or_interrupt_cleans_up_before_verified_rollback(self):
+        for error in (KeyboardInterrupt, RuntimeError):
+            with self.subTest(error=error):
+                self.out = self.out.parent / error.__name__
+                world = FakeWorld({0: 3.0, -5: 3.4})
+                check, calls = self._recording_check(world)
+                bench = world.bench
+
+                def fail_halfway(label):
+                    if label == "nice=-5 run=2":
+                        raise error()
+                    return bench(label)
+
+                world.bench = fail_halfway
+                expected = KeyboardInterrupt if error is KeyboardInterrupt else MeasurementError
+                with self.assertRaises(expected):
+                    self._run(world, check)
+                self.assertFalse(world.running_loads)
+                self.assertEqual([e[0] for e in world.events[-3:]], ["load_stop", "tune", "check"])
+                self.assertEqual(world.tunes(), [0, -5, 0])
+                self.assertEqual(calls[-1], "after tune NICE=0")
+                self.assertFalse((self.out / "summary.json").exists())
+                with self.assertRaisesRegex(MeasurementError, "not empty"):
+                    self._run(world, check)
+                self.assertEqual(world.tunes(), [0, -5, 0])
+
     def test_no_check_after_a_winner_tune_that_is_already_applied(self):
-        world = FakeWorld({0: 3.0, -5: 3.3})  # exactly +10 %: keep, no final tune
+        world = FakeWorld({0: 3.0, -5: 3.4})  # above +10 %: keep, no final tune
         check, calls = self._recording_check(world)
         summary = self._run(world, check)
         self.assertEqual(world.tunes(), [0, -5])
@@ -93,12 +125,12 @@ class PostSwitchCheckTests(unittest.TestCase):
             self._run(world, check)
         self.assertIn("health check failed after tune NICE=0 (exit 3)", str(ctx.exception))
         self.assertIn("inactive", str(ctx.exception))
-        self.assertEqual(calls, ["after tune NICE=0"])
+        self.assertEqual(calls, ["after tune NICE=0"] * 2)
         self.assertEqual(world.tunes(), [0, 0])  # rolled back to the safe baseline
         self.assertEqual([e for e in world.events if e[0] == "bench"], [])
         self.assertFalse((self.out / "summary.json").exists())
-        self.assertTrue(ctx.exception.rolled_back)
-        self.assertIsNone(ctx.exception.rollback_error)
+        self.assertFalse(ctx.exception.rolled_back)
+        self.assertIn("rollback health verification failed", ctx.exception.rollback_error)
 
     def test_failed_check_after_candidate_tune_rolls_back(self):
         world = FakeWorld({0: 3.0, -5: 3.3})
@@ -140,7 +172,8 @@ class PostSwitchCheckTests(unittest.TestCase):
         self.assertIn("OSError", str(ctx.exception))
         self.assertIn("curl exploded", str(ctx.exception))
         self.assertEqual(world.tunes(), [0, 0])
-        self.assertTrue(ctx.exception.rolled_back)
+        self.assertFalse(ctx.exception.rolled_back)
+        self.assertIn("curl exploded", ctx.exception.rollback_error)
 
     def test_check_none_keeps_the_pre_999_behavior(self):
         world = FakeWorld({0: 3.0, -5: 3.2})
@@ -153,12 +186,12 @@ class PostSwitchCheckTests(unittest.TestCase):
 class CliHealthCheckTests(CliTests):
     """End-to-end through main() with a fake health check command."""
 
-    def test_cli_failing_check_exits_1_and_restores_nice_0(self):
+    def test_cli_unhealthy_rollback_exits_2(self):
         result = subprocess.run(self._cmd(check_cmd="false"), capture_output=True,
                                 text=True, timeout=60, env=self._env())
-        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn("health check failed after tune NICE=0", result.stderr)
-        self.assertIn("rolled back to NICE=0", result.stderr)
+        self.assertIn("rollback health verification failed", result.stderr)
         self.assertEqual((self.state / "nice").read_text().strip(), "0")
         self.assertEqual(self._tunes(), ["0", "0"])
         self.assertFalse((self.out / "summary.json").exists())

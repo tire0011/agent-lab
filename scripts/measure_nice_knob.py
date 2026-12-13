@@ -6,7 +6,7 @@ each NICE value (default: 0, then -5) apply ``nexus-llama-model tune
 NICE=<value>`` and run ``scripts/bench_local_speed.py`` three times, each
 time with a pytest file running concurrently (the VM's 2 vCPUs are shared
 with the test run). Then apply the 10 % rule from #699 (generation speed up
-by at least 10 % and nothing else worse - see modules/nice_knob_bench.py),
+by more than 10 % and nothing else worse - see modules/nice_knob_bench.py),
 leave the winning NICE value applied and write the numbers as JSON plus a
 Markdown report ready to post on issue #699:
 
@@ -49,7 +49,7 @@ Failure handling (review of the first attempt):
 - The output directory must be absent or empty, so a second run cannot mix
   its files with an earlier (possibly crashed) one; ``summary.json`` is
   written last and atomically, it is the "measurement completed" marker.
-- After every tune switch (each NICE value and the final winner tune),
+- After every tune switch (each NICE value, the final winner tune and rollback),
   ``--check-cmd`` verifies that llama-server is active and its health
   endpoint answers before any bench runs (#999). A nonzero check exit or
   a raised check exception is an operational failure like any other
@@ -172,10 +172,10 @@ def _run_one(label: str, *, bench: BenchFn, load_start: LoadStartFn,
             raise MeasurementError(f"bench '{label}' output is not a JSON object (exit {rc})")
         # bench_local_speed.py exits 1 when prompts failed; that is a measured
         # result (counted as a regression by the 10 % rule). Any other nonzero
-        # exit without failed prompts in its JSON is an operational failure.
+        # exit is an operational failure, even if partial results were printed.
         failed = ((doc.get("summary") or {}).get("all") or {}).get("failed") or 0
-        if rc != 0 and not failed:
-            raise MeasurementError(f"bench '{label}' failed (exit {rc}) without reporting failed prompts")
+        if rc != 0 and not (rc == 1 and failed):
+            raise MeasurementError(f"bench '{label}' failed (exit {rc})")
         return doc, load_rc
     except BaseException as exc:
         run_error = exc
@@ -197,7 +197,7 @@ def _run_one(label: str, *, bench: BenchFn, load_start: LoadStartFn,
             raise
 
 
-def _rollback(tune: TuneFn) -> str | None:
+def _rollback(tune: TuneFn, check: CheckFn | None) -> str | None:
     """Restore SAFE_NICE; returns an error description or None on success."""
     try:
         rc, output = tune(SAFE_NICE)
@@ -205,6 +205,10 @@ def _rollback(tune: TuneFn) -> str | None:
         return f"rollback tune NICE={SAFE_NICE} raised {type(exc).__name__}: {exc}"
     if rc != 0:
         return f"rollback tune NICE={SAFE_NICE} failed (exit {rc}): {output.strip()[:500]}"
+    try:
+        _verify_healthy(check, SAFE_NICE)
+    except BaseException as exc:
+        return f"rollback health verification failed: {type(exc).__name__}: {exc}"
     return None
 
 
@@ -230,7 +234,7 @@ def run_measurement(*, url: str, nice_values: list[int], runs: int, out_dir: Pat
 
     The callables are injected so tests can drive this without a VM; the
     CLI builds them from subprocesses. ``check`` (when given) runs after
-    every successful tune - each NICE value and the final winner tune -
+    every successful tune - each NICE value, the final winner tune and rollback -
     and must confirm llama-server is active and healthy before measuring
     (#999). Raises MeasurementError on an operational failure; any
     exception (including KeyboardInterrupt) after the first tune attempt
@@ -324,7 +328,7 @@ def run_measurement(*, url: str, nice_values: list[int], runs: int, out_dir: Pat
     except BaseException as exc:
         if not tuned:
             raise
-        rollback_error = _rollback(tune)
+        rollback_error = _rollback(tune, check)
         if isinstance(exc, MeasurementError):
             exc.rollback_error = rollback_error
             exc.rolled_back = rollback_error is None

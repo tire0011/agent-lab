@@ -761,7 +761,7 @@ Run it while Nexus is otherwise idle (every tune restarts llama-server).
 Output per run is `<out>/nice-<value>-run-<i>.json`, plus `<out>/summary.json`
 and `<out>/report.md` — the Markdown table to post on #699. The 10 % rule
 (modules/nice_knob_bench.py): keep NICE=-5 only if the mean generation tok/s
-improves by at least 10 % against NICE=0 and nothing else gets worse (prompt
+improves by more than 10 % against NICE=0 and nothing else gets worse (prompt
 tok/s, failed prompts, minimum MemAvailable after, maximum llama-server RSS);
 otherwise the script tunes back to NICE=0. Command templates, run count,
 NICE values, the concurrent pytest file and the health check are overridable
@@ -770,7 +770,7 @@ via CLI flags (`--tune-cmd`, `--bench-cmd`, `--load-cmd`, `--check-cmd`,
 
 #999 (review follow-up for #997): NICE is only ever switched through Nexus'
 own tune operation (`sudo nexus-llama-model tune NICE=...`, #987), and after
-EVERY switch - each NICE value and the final winner tune - the harness runs
+EVERY switch, including rollback, the harness runs
 `--check-cmd` (default: `systemctl is-active llama-server` must report
 `active` and `{url}/health` must answer) before any bench runs. A failed
 check aborts the measurement like any other post-tune failure and rolls back
@@ -784,7 +784,7 @@ nonzero pytest exit aborts the measurement (such a run never counts). Any
 failure after the first tune - including a failed run/report/summary write
 and a failed final winner tune - rolls back to `NICE=0`. Exit codes: `0`
 completed, `1` failed (rolled back to `NICE=0`, or nothing tuned yet), `2`
-the rollback itself failed (check `systemctl status llama-server` and
+the rollback or its health check failed (check `systemctl status llama-server` and
 `/etc/systemd/system/llama-server.service.d/20-nice.conf` by hand), `130`
 interrupted. `--out` must be absent or empty, so a rerun after a crash needs
 a fresh directory; `summary.json` is written last and marks a completed run.
