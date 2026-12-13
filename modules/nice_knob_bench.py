@@ -22,6 +22,7 @@ either side cannot count as worse and is reported as ``unknown``.
 
 from __future__ import annotations
 
+import math
 import statistics
 from dataclasses import dataclass, field
 from fractions import Fraction
@@ -145,6 +146,12 @@ def ten_percent_rule(baseline: SettingSummary, candidate: SettingSummary,
     if baseline.output_mean is None or candidate.output_mean is None or baseline.output_mean <= 0:
         verdict = Verdict(baseline, candidate, threshold, None, False)
         verdict.unknown.append("generation tok/s missing or zero on one side; rule cannot pass")
+        return verdict
+    if not (math.isfinite(baseline.output_mean) and math.isfinite(candidate.output_mean)):
+        # A non-finite mean (nan/inf from the bench) would make
+        # Fraction(str(v)) raise ValueError; the rule cannot pass on it.
+        verdict = Verdict(baseline, candidate, threshold, None, False)
+        verdict.unknown.append("generation tok/s non-finite on one side; rule cannot pass")
         return verdict
     # Compare decimal samples before rounding their means. Binary floats can
     # put an exact 10 % gain on either side of the strict boundary (#999).
