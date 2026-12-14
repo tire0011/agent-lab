@@ -55,6 +55,61 @@
         "controller"
       ],
       "description": "Gemini API via its OpenAI-compatible endpoint, free tier with per-project rate limits (429 falls through). Key from Google AI Studio. Slow to answer (it thinks first; a 120 s timeout was seen on 2026-11-06), so it is tried last."
+    },
+    {
+      "id": "openrouter-glm-5.3",
+      "base_url": "https://openrouter.ai/api/v1",
+      "api_key_env": "OPENROUTER_API_KEY",
+      "cost": "free",
+      "model": "z-ai/glm-5.3:free",
+      "roles": [
+        "coding",
+        "analysis",
+        "planning",
+        "review",
+        "controller"
+      ],
+      "description": "Z.ai GLM 5.3 via OpenRouter's free tier (1M context): strong at code. Rate-limited; 429 falls through to the next model."
+    },
+    {
+      "id": "openrouter-nemotron-3-ultra",
+      "base_url": "https://openrouter.ai/api/v1",
+      "api_key_env": "OPENROUTER_API_KEY",
+      "cost": "free",
+      "model": "nvidia/nemotron-3-ultra-550b-a55b:free",
+      "roles": [
+        "analysis",
+        "planning",
+        "review"
+      ],
+      "description": "NVIDIA Nemotron 3 Ultra (550B MoE, 55B active) via OpenRouter's free tier: large model for analysis and review."
+    },
+    {
+      "id": "openrouter-gemma-4-31b",
+      "base_url": "https://openrouter.ai/api/v1",
+      "api_key_env": "OPENROUTER_API_KEY",
+      "cost": "free",
+      "model": "google/gemma-4-31b-it:free",
+      "roles": [
+        "analysis",
+        "planning",
+        "review",
+        "controller"
+      ],
+      "description": "Google Gemma 4 31B via OpenRouter's free tier (262k context): solid general model."
+    },
+    {
+      "id": "openrouter-nemotron-3.5-lightning",
+      "base_url": "https://openrouter.ai/api/v1",
+      "api_key_env": "OPENROUTER_API_KEY",
+      "cost": "free",
+      "model": "nvidia/nemotron-3.5-lightning:free",
+      "roles": [
+        "analysis",
+        "planning",
+        "controller"
+      ],
+      "description": "NVIDIA Nemotron 3.5 Lightning via OpenRouter's free tier: fast model for many small calls."
     }
   ]
 }
