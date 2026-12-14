@@ -119,6 +119,16 @@ def starter_pack(db_path: str, repo_root: str, now: datetime) -> str:
                               OR (provider = 'azure_openai' AND run_kind IN ('review','weekly_review')))
                        GROUP BY provider, cost_currency ORDER BY provider, cost_currency""",
                      (since, now.isoformat())),
+                "pricing gaps across all runs (category, provider, model, runs, tokens)":
+                    ("""SELECT CASE WHEN COALESCE(actual_cost, estimated_cost) IS NULL
+                                    THEN 'unknown price' ELSE 'unconfirmed zero' END,
+                               provider, model, COUNT(*), SUM(total_tokens)
+                        FROM runs
+                        WHERE julianday(timestamp) BETWEEN julianday(?) AND julianday(?)
+                          AND cost_status IS NOT 'subscription'
+                          AND COALESCE(actual_cost, estimated_cost, 0) = 0
+                        GROUP BY 1, 2, 3 ORDER BY 1, 2, 3""",
+                     (since, now.isoformat())),
             }
             for title, (sql, args) in sections.items():
                 lines.append(f"## {title}")
