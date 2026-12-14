@@ -31,6 +31,24 @@ class WeeklyReviewTests(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
+    def test_pricing_gaps_group_tokens_by_model_and_exclude_subscriptions(self):
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("CREATE TABLE runs(timestamp, provider, model, total_tokens, "
+                         "actual_cost, estimated_cost, cost_status, run_kind, cost_currency)")
+            conn.executemany("INSERT INTO runs VALUES (?, ?, ?, ?, ?, NULL, ?, NULL, NULL)", [
+                (NOW.isoformat(), "azure_openai", "router", 100, None, "unknown"),
+                (NOW.isoformat(), "azure_openai", "router", 50, None, "unknown"),
+                (NOW.isoformat(), "vibe", "coder", 200, 0, "actual"),
+                (NOW.isoformat(), "claude", "covered", 100, 0, "subscription"),
+                (NOW.isoformat(), "vibe", "priced", 100, 1, "actual"),
+                ((NOW - timedelta(days=8)).isoformat(), "vibe", "old", 20, 0, "actual"),
+            ])
+        gaps = weekly_review.starter_pack(self.db, self.repo, NOW).split(
+            "## pricing gaps")[1].split("## host")[0]
+        self.assertIn("unknown price | azure_openai | router | 2 | 150", gaps)
+        self.assertIn("unconfirmed zero | vibe | coder | 1 | 200", gaps)
+        self.assertEqual(gaps.count(" | "), 8)
+
     def open_issue(self, title, body):
         self.issues.append((title, body))
 

@@ -37,6 +37,20 @@ class ReverifyWatchdogTests(unittest.TestCase):
                            '2020-01-01', 'parked', 'timing check failed closed: original evidence')"""
             )
 
+    def test_three_failures_pause_same_head_even_after_cooldown(self):
+        from modules.experiment_service.reverify import parked_candidates
+
+        with self.service._conn:
+            self.service._conn.executemany(
+                """INSERT INTO reverifications (experiment_id, main_commit_sha, old_branch_sha,
+                   verdict, created_at, finished_at) VALUES ('exp', ?, 'old', ?, '2020', '2020')""",
+                [("a", "still_blocked:tests"), ("b", "reverify_timeout"), ("c", "rebase_conflict")],
+            )
+        with patch("modules.experiment_service.reverify._branch_sha", return_value="old") as head:
+            self.assertEqual(parked_candidates(self.service, "d"), [])
+            head.return_value = "new"
+            self.assertEqual(parked_candidates(self.service, "d"), ["exp"])
+
     def test_fake_clock_deadline_kills_process_and_records_timeout(self):
         # Include a child in a separate session, as the normal test runner does.
         process = subprocess.Popen(
@@ -77,6 +91,7 @@ class ReverifyWatchdogTests(unittest.TestCase):
         process = subprocess.Popen([sys.executable, "-c", "raise SystemExit(3)"])
         attempt_root = self.root / "attempt"
         attempt_root.mkdir()
+        (attempt_root / "attempt.sha").write_text("old")
         with (
             patch.object(reverify_worker.subprocess, "Popen", return_value=process),
             patch.object(reverify_worker.tempfile, "mkdtemp", return_value=str(attempt_root)),
@@ -89,6 +104,7 @@ class ReverifyWatchdogTests(unittest.TestCase):
         self.assertEqual(list_reverifications(self.service)[0]["verdict"], verdict)
         self.assertEqual(self.service.get_experiment("exp").status, "needs_review")
         self.assertFalse(attempt_root.exists())
+        self.assertEqual(list_reverifications(self.service)[0]["old_branch_sha"], "old")
         # The next hand-off at the same main commit does not retry the branch.
         self.assertEqual(parked_candidates(self.service, "main-sha"), [])
 

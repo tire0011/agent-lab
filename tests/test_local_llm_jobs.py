@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -483,6 +484,34 @@ class SchemaMigrationTests(unittest.TestCase):
 
 
 class SharedJobServiceTests(unittest.TestCase):
+    def test_process_exit_finishes_claim_without_explicit_release(self):
+        script = """
+import asyncio, sys, threading
+from modules.local_llm_jobs import acquire_local_llm_job_service
+
+started = threading.Event()
+class Client:
+    async def complete(self, **kwargs):
+        started.set()
+        await asyncio.sleep(0.3)
+        return "finished"
+
+jobs = acquire_local_llm_job_service(db_path=sys.argv[1], llama_client=Client())
+jobs.submit("evaluate", role="experiment_reflection")
+assert started.wait(5)
+# End the process with one job in flight and another still queued.
+jobs.submit("later")
+"""
+        with tempfile.TemporaryDirectory() as root:
+            db = str(Path(root) / "jobs.db")
+            subprocess.run([sys.executable, "-c", script, db], check=True, timeout=12)
+            with sqlite3.connect(db) as conn:
+                rows = conn.execute(
+                    "SELECT prompt, status, result FROM local_llm_jobs ORDER BY prompt"
+                ).fetchall()
+            self.assertEqual(rows, [("evaluate", "succeeded", "finished"),
+                                    ("later", "queued", None)])
+
     """One worker per database, so features cannot race llama-server (#167)."""
 
     def test_acquire_shares_one_service_and_releases_it_once_unused(self):

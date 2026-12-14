@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import sqlite3
+import subprocess
 import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -215,14 +216,25 @@ def parked_candidates(service: Any, main_commit_sha: str, limit: int = 3,
     main commits (#964): one failed row keeps the per-SHA rule, but repeated
     failures (e.g. a branch the watchdog kept killing) must not burn test
     minutes on every new commit. After the cooldown the experiment is
-    eligible again. All other verdicts keep the per-SHA rule.
+    eligible again unless the last three attempts failed on the same
+    published branch head (#1056). Skips do not constitute attempts.
     """
     moment = now or datetime.now(timezone.utc)
     cutoff = (moment - CLOSED_ISSUE_COOLDOWN).isoformat()
     failed_cutoff = (moment - _failed_reverify_cooldown()).isoformat()
     with service._lock:
         rows = service._conn.execute(
-            """SELECT e.id FROM experiments e
+            """SELECT e.id, e.branch_name, (
+                   SELECT old_branch_sha FROM (
+                       SELECT old_branch_sha, verdict FROM reverifications
+                       WHERE experiment_id=e.id AND verdict NOT GLOB 'skipped:*'
+                       ORDER BY created_at DESC, id DESC LIMIT 3
+                   )
+                   WHERE old_branch_sha IS NOT NULL AND old_branch_sha <> ''
+                     AND (verdict GLOB 'still_blocked:*'
+                          OR verdict IN ('reverify_timeout','rebase_conflict','hung_test'))
+                   GROUP BY old_branch_sha HAVING COUNT(*)=3
+               ) AS paused_sha FROM experiments e
                WHERE e.status=? AND e.error LIKE 'timing check failed closed%'
                  AND NOT EXISTS (
                    SELECT 1 FROM reverifications r
@@ -233,21 +245,36 @@ def parked_candidates(service: Any, main_commit_sha: str, limit: int = 3,
                    WHERE c.experiment_id=e.id AND c.verdict=?
                      AND c.created_at>=?
                  )
-                 AND e.id NOT IN (
+                 AND (paused_sha IS NOT NULL OR e.id NOT IN (
                    SELECT f.experiment_id FROM reverifications f
                    WHERE f.verdict GLOB 'still_blocked:*' OR f.verdict='reverify_timeout'
                    GROUP BY f.experiment_id
                    HAVING COUNT(*)>=2 AND MAX(f.created_at)>=?
-                 )
+                 ))
                ORDER BY (
                    SELECT MAX(l.created_at) FROM reverifications l
                    WHERE l.experiment_id=e.id
-                 ) ASC NULLS FIRST, e.created_at DESC, e.id DESC
-               LIMIT ?""",
+                 ) ASC NULLS FIRST, e.created_at DESC, e.id DESC""",
             (STATUS_NEEDS_REVIEW, main_commit_sha, SKIPPED_ISSUE_CLOSED, cutoff,
-             failed_cutoff, max(0, limit)),
+             failed_cutoff),
         ).fetchall()
-    return [str(row[0]) for row in rows]
+    # Resolve heads outside the database lock. Apply the limit after skipping
+    # paused branches so they cannot crowd out other parked experiments.
+    candidates = []
+    for experiment_id, branch, paused_sha in rows:
+        if len(candidates) >= limit:
+            break
+        if paused_sha:
+            try:
+                head = _branch_sha(str(service.repo_root), branch) if branch else None
+            except (OSError, subprocess.TimeoutExpired):
+                # An unavailable branch cannot prove a change. Other parked
+                # experiments should still get their turn.
+                continue
+            if not head or head == paused_sha:
+                continue
+        candidates.append(str(experiment_id))
+    return candidates
 
 
 def reverify_parked(
@@ -310,6 +337,9 @@ def reverify_parked(
         if old_sha is None:
             reason = "branch does not exist locally or on origin"
         else:
+            if outcome_path is not None:
+                # The supervisor needs the attempted head even on a hard kill.
+                outcome_path.with_name("attempt.sha").write_text(old_sha, encoding="ascii")
             add = _run_git(["worktree", "add", "--detach", str(worktree), old_sha], cwd=repo)
             if add.returncode:
                 raise RuntimeError(add.stderr.strip() or "could not create re-verification worktree")

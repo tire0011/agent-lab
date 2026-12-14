@@ -45,6 +45,13 @@ def _max_attempts() -> int:
     return value if value > 0 else _DEFAULT_MAX_ATTEMPTS
 
 
+def _attempt_sha(root: Path) -> str | None:
+    try:
+        return (root / "attempt.sha").read_text(encoding="ascii").strip() or None
+    except OSError:
+        return None
+
+
 def _supervise_attempt(service: ExperimentService, db_path: str, experiment_id: str,
                        main_sha: str, *, timeout: float) -> str | None:
     started = _now()
@@ -70,7 +77,7 @@ def _supervise_attempt(service: ExperimentService, db_path: str, experiment_id: 
             # a task blocked in I/O after SIGKILL.
             verdict = "reverify_timeout"
             _record(service, experiment_id, issue, main_sha, experiment.branch_name,
-                    None, None, verdict, f"wall-clock limit of {timeout:g}s", started)
+                    _attempt_sha(root), None, verdict, f"wall-clock limit of {timeout:g}s", started)
             try:
                 process.wait(timeout=5)
             except subprocess.TimeoutExpired:
@@ -84,7 +91,7 @@ def _supervise_attempt(service: ExperimentService, db_path: str, experiment_id: 
                 logger.warning("re-verification of %s exited %s", experiment_id, process.returncode)
                 verdict = f"still_blocked:reverification worker exited with code {process.returncode}"
                 _record(service, experiment_id, issue, main_sha, experiment.branch_name,
-                        None, None, verdict, None, started)
+                        _attempt_sha(root), None, verdict, None, started)
             else:
                 verdict = _publish_outcome(service, root)
         return verdict
