@@ -135,6 +135,24 @@ class SelectReverificationTests(_RepoCase):
         )
         self.assertEqual(selection.fallback_reason, tv.FALLBACK_SHARED_INFRASTRUCTURE)
 
+    def test_changed_fixture_includes_unchanged_readers_even_after_deletion(self) -> None:
+        _write(self.repo / "tests/test_join.py",
+               'from pathlib import Path\nDATA = Path("fixtures") / "sample.json"\n')
+        _write(self.repo / "tests/test_open.py",
+               'def load(): return open("tests/fixtures/sample.json")\n')
+        _write(self.repo / "tests/test_other.py", 'NAME = "other.json"\n')
+        fixture = self.repo / "tests/fixtures/sample.json"
+        _write(fixture, "[]")
+        for deleted in (False, True):
+            if deleted:
+                fixture.unlink()
+            selection = tv.select_reverification_tests(
+                None, self.repo, changed_paths=["tests/test_worker.py", "tests/fixtures/sample.json"],
+            )
+            self.assertEqual(selection.tests, [
+                "tests/test_join.py", "tests/test_open.py", "tests/test_worker.py",
+            ])
+
     def test_unrelated_data_and_docs_inside_tests_do_not_force_the_full_suite(self) -> None:
         # Review of 6de366e6: a discoverable test plus unrelated tests/ data
         # or docs is not shared infrastructure in a re-verification.
@@ -300,8 +318,8 @@ class SelectReverificationTests(_RepoCase):
     def test_a_present_but_unscanned_own_test_is_never_guessed(self) -> None:
         real_scan = tv.scan_test_tree
 
-        def scan_missing_own(root):
-            tree = dict(real_scan(root))
+        def scan_missing_own(root, **kwargs):
+            tree = dict(real_scan(root, **kwargs))
             tree.pop("tests/test_worker.py", None)
             return tree
 
