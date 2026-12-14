@@ -98,6 +98,16 @@ class CandidateTests(unittest.TestCase):
             self.assertEqual(self.service._issue_candidates(), [])
         self.assertEqual(self.comment.call_count, 2)
 
+    def test_blank_body_logs_probe_without_changing_prompt(self):
+        self.issue["body"] = ""
+        self.service._planned_issue(self.service._issue_candidates())
+        prompt = planning_prompt(self.planner.choose.call_args.args[0])
+        self.assertEqual(prompt, planning_prompt([self.issue]))
+        row = self.service._conn.execute(
+            "SELECT to_status FROM activity_log WHERE event='issue_done_probe'"
+        ).fetchone()
+        self.assertEqual(row[0], "not_done")
+
     def test_planner_only(self):
         candidates = self.service._issue_candidates()
         self.service._planned_issue(candidates)

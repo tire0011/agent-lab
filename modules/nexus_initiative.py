@@ -889,9 +889,10 @@ class NexusInitiativeService:
                 self._record_done_probe(issue, result)
             if result.verdict == "likely_done":
                 continue
-            candidate.payload["done_probe"] = (
-                f"Done probe: {result.verdict} ({result.ratio:.0%} found)"
-            )
+            if raw_body.strip():
+                candidate.payload["done_probe"] = (
+                    f"Done probe: {result.verdict} ({result.ratio:.0%} found)"
+                )
             candidates.append(candidate)
         if record_skips:
             # Heal a split whose creation was interrupted (#821 review); the
