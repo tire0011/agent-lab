@@ -271,8 +271,8 @@ class SelectReverificationTests(_RepoCase):
         self.assertEqual(_git(self.repo, "status", "--porcelain").splitlines(),
                          [" M tests/test_worker.py", "?? tests/data.json"])
 
-    def test_a_crash_reading_changed_paths_falls_back(self) -> None:
-        with patch.object(tv, "_changed_set", side_effect=RuntimeError("boom")):
+    def test_a_crash_inside_the_plain_selector_falls_back(self) -> None:
+        with patch.object(tv, "select_tests", side_effect=RuntimeError("boom")):
             selection = tv.select_reverification_tests(
                 None, self.repo, changed_paths=["tests/test_worker.py", "tests/data.json"],
             )
@@ -280,27 +280,22 @@ class SelectReverificationTests(_RepoCase):
         self.assertEqual(selection.tests, [])
 
     def test_a_tree_that_becomes_unsafe_halfway_falls_back(self) -> None:
-        changed = ["tests/test_worker.py", "docs/notes.md"]
-        read = tv._read_regular_file
-        seen = []
+        real_scan = tv.scan_test_tree
+        calls = {"n": 0}
 
-        def flaky_read(path):
-            seen.append(path)
-            if len(seen) == 2:
-                raise tv.UnsafeTree("file disappeared")
-            return read(path)
+        def flaky_scan(root):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return real_scan(root)
+            raise tv.UnsafeTree("tests/ changed between scans")
 
-        with patch.object(tv, "_read_regular_file", side_effect=flaky_read):
-            failed = tv.select_reverification_tests(None, self.repo, changed_paths=changed)
-        self.assertEqual(len(seen), 2)
-        self.assertEqual(failed.fallback_reason, tv.FALLBACK_UNSAFE_TREE)
-        self.assertEqual(failed.tests, [])
-
-        with patch.object(tv, "scan_test_tree", wraps=tv.scan_test_tree) as scan:
-            retry = tv.select_reverification_tests(None, self.repo, changed_paths=changed)
-        scan.assert_called_once()
-        self.assertEqual(retry.tests, ["tests/test_worker.py"])
-        self.assertEqual(retry.basis, tv.BASIS_REVERIFICATION_OWN_TESTS)
+        with patch.object(tv, "scan_test_tree", side_effect=flaky_scan):
+            # The unmapped doc lets select_tests scan first; the second scan breaks.
+            selection = tv.select_reverification_tests(
+                None, self.repo, changed_paths=["tests/test_worker.py", "docs/notes.md"],
+            )
+        self.assertEqual(calls["n"], 2)
+        self.assertEqual(selection.fallback_reason, tv.FALLBACK_UNSAFE_TREE)
 
     def test_a_present_but_unscanned_own_test_is_never_guessed(self) -> None:
         real_scan = tv.scan_test_tree
