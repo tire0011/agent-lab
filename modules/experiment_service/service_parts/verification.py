@@ -1558,9 +1558,8 @@ class VerificationMixin:
             )
             return [], SUBSET_FALLBACK_DIFF_UNAVAILABLE, ""
         # #1061: a parked re-verification with a partly unmapped change runs
-        # the experiment's own test files, likely readers of changed tests/
-        # data files, plus the smoke set, not the full suite; any other kind
-        # keeps the plain selection.
+        # the experiment's own test files plus the smoke set, not the full
+        # suite; any other kind keeps the plain selection.
         selector = (
             select_reverification_tests
             if verification_kind == "reverification"
