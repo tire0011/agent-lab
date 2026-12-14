@@ -110,6 +110,46 @@
         "controller"
       ],
       "description": "NVIDIA Nemotron 3.5 Lightning via OpenRouter's free tier: fast model for many small calls."
+    },
+    {
+      "id": "requesty-nemotron-3-ultra",
+      "base_url": "https://router.requesty.ai/v1",
+      "api_key_env": "REQUESTY_API_KEY",
+      "cost": "free",
+      "model": "nvidia/nemotron-3-ultra-550b-a55b",
+      "roles": [
+        "analysis",
+        "planning",
+        "review"
+      ],
+      "description": "NVIDIA Nemotron 3 Ultra via Requesty (price 0 on 2026-12-14): a second rate-limit pool next to OpenRouter. Keep the Requesty key without credit."
+    },
+    {
+      "id": "requesty-gemma-4-31b",
+      "base_url": "https://router.requesty.ai/v1",
+      "api_key_env": "REQUESTY_API_KEY",
+      "cost": "free",
+      "model": "google/gemma-4-31b-it",
+      "roles": [
+        "analysis",
+        "planning",
+        "review",
+        "controller"
+      ],
+      "description": "Google Gemma 4 31B via Requesty (price 0 on 2026-12-14): a second rate-limit pool next to OpenRouter. Keep the Requesty key without credit."
+    },
+    {
+      "id": "requesty-nemotron-3.5-lightning",
+      "base_url": "https://router.requesty.ai/v1",
+      "api_key_env": "REQUESTY_API_KEY",
+      "cost": "free",
+      "model": "nvidia/nemotron-3.5-lightning-30b-a3b",
+      "roles": [
+        "analysis",
+        "planning",
+        "controller"
+      ],
+      "description": "NVIDIA Nemotron 3.5 Lightning via Requesty (price 0 on 2026-12-14): fast model, second pool. Keep the Requesty key without credit."
     }
   ]
 }
