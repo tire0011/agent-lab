@@ -151,6 +151,12 @@ WAITING_MARKER = "<!-- nexus-waiting-for-answer -->"
 DECISION_NO_WORK = "dispatch_no_work"
 DECISION_WAITING_ON_ISSUE = "waiting_on_issue"
 DECISION_CLOSED_AS_DONE = "closed_as_done"
+# Owner 2026-12-14: with nothing workable Nexus sat idle for hours (39 idle
+# ticks on one morning). Then the planner opens the next step itself, at most
+# once per IDLE_REFILL_EVERY; a step touching a safeguard stays a proposal.
+DECISION_IDLE_REFILL = "idle_refill"
+IDLE_REFILL_EVERY = timedelta(hours=6)
+IDLE_REFILL_MARK = "Opened by the Nexus planning step because no open issue was workable."
 _MAX_NO_WORK_PICKS = 2
 _MIN_DONE_CHARS = 80
 # Reasons only _check_goal_policy produces. A rejection with one of them is
@@ -2275,6 +2281,8 @@ class NexusInitiativeService:
                 if extra_provider is not None:
                     found = [c for c in self.candidates() if c.kind in (KIND_ISSUE, KIND_IDEA)]
                     if not found:
+                        # Paid extra starts are left but nothing is workable.
+                        self._idle_refill(tick_id)
                         extra_provider = None
             if not found:
                 return self._record(
@@ -2293,6 +2301,7 @@ class NexusInitiativeService:
                     "idle", detail="every candidate is preflight-blocked on this main", tick_id=tick_id,
                 ))
         if not found:
+            self._idle_refill(tick_id)
             return self._record(
                 InitiativeDecision("idle", detail="no actionable work found", tick_id=tick_id)
             )
@@ -2554,6 +2563,59 @@ class NexusInitiativeService:
             self.controller.handle_idea(candidate.ref)
             return False
         raise RuntimeError(f"unknown candidate kind {candidate.kind!r}")
+
+    def _idle_refill(self, tick_id: str) -> None:
+        """Let the planner open the next step when nothing is workable.
+
+        At most once per ``IDLE_REFILL_EVERY``. The planner may also split an
+        issue that is out of attempts. A step whose text names a safeguard
+        becomes a ``proposal`` for the owner instead of open work. Best
+        effort: a failure here never fails the tick.
+        """
+        if self._planner is None or self._issue_creator is None:
+            return
+        try:
+            last = self._conn.execute(
+                "SELECT MAX(created_at) FROM nexus_initiative_log WHERE decision = ?",
+                (DECISION_IDLE_REFILL,),
+            ).fetchone()[0]
+            when = _parse_timestamp(str(last)) if last else None
+            if when is not None and _utcnow() - when < IDLE_REFILL_EVERY:
+                return
+            # Recorded first: a failing planner is not asked again every tick.
+            self._record(InitiativeDecision(
+                DECISION_IDLE_REFILL, detail="asking the planner for the next step", tick_id=uuid.uuid4().hex,
+            ))
+            choice = self._planner.choose(
+                [],
+                recent=self._recent_experiments(),
+                exhausted=getattr(self, "_exhausted_issues", []),
+                proposals=getattr(self, "_open_proposal_titles", []),
+                decisions=self._owner_decisions(),
+                mission=self._text_setting("nexus.planner_mission"),
+                budget_left=(self.daily_budget - self._spent_today()) if self.daily_budget else None,
+                reflections=self._reflection_ideas(),
+                tick_id=tick_id,
+                idle=True,
+            )
+            if choice is None:
+                return
+            if choice.split_parts:
+                self._split_issue(choice.split_issue, choice.split_parts, choice.reason, [])
+            if not choice.proposal_title:
+                return
+            title, body = choice.proposal_title, choice.proposal_body
+            text = f"{title}\n{body}".lower()
+            if any(word in text for word in SAFEGUARD_WORDS):
+                if self._proposal_creator is not None:
+                    self._proposal_creator(title, body)
+                return
+            number = self._issue_creator(title, f"{body}\n\n---\n{IDLE_REFILL_MARK} {choice.reason}")
+            self._record(InitiativeDecision(
+                DECISION_IDLE_REFILL, detail=f"opened #{number}: {title}"[:500], tick_id=uuid.uuid4().hex,
+            ))
+        except Exception as exc:  # noqa: BLE001 - never fails the tick
+            logger.warning("initiative: idle refill failed: %s", exc)
 
     def _after_issue_dispatch(self, candidate: Candidate, outcome: Any) -> None:
         """A question goes onto the issue; picks without work are counted and,
