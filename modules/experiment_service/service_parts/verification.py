@@ -23,6 +23,12 @@ from modules.central_logging import ExperimentLogger, sanitize_command
 from modules.experiment_evaluation import parse_git_status_short
 from modules.github_work_tracking import failing_test_names
 from modules.implementation_dispatch import run_dispatch
+from modules.measurement_refs import (
+    FAILURE_PREFIX,
+    MEASUREMENT_REF_CHECK_ENV_VAR,
+    check_changed_measurement_docs,
+    measurement_ref_check_enabled,
+)
 from modules.review_size_stats import DiffSize, parse_numstat
 from modules.redaction import redact_outbound
 from modules.run_store import get_setting, replace_failure_triage, set_setting
@@ -398,6 +404,52 @@ class VerificationMixin:
                 )
             changed.update(line for line in proc.stdout.splitlines() if line)
         return changed
+
+
+    def _measurement_ref_gate(
+        self, experiment_id: str, worktree_path: str, elog: ExperimentLogger,
+    ) -> str | None:
+        """#1066: measurement records may only cite code on this branch.
+
+        Every ``docs/measurements/*.md`` added or changed by the experiment's
+        diff is checked against the experiment worktree; any missing ref fails
+        verification with ``measurement record cites code not on this branch:
+        <refs>``. ``NEXUS_MEASUREMENT_REF_CHECK=0`` disables the check. Returns
+        the failure message, or None when the check passes (or is off).
+        """
+        if not measurement_ref_check_enabled():
+            elog.info(
+                "verifying", "measurement_ref_check_skipped",
+                f"Measurement reference check disabled by {MEASUREMENT_REF_CHECK_ENV_VAR}=0",
+            )
+            return None
+        try:
+            base_commit = self.get_experiment(experiment_id).base_commit_sha
+            changed = sorted(
+                self._files_changed_since(base_commit, worktree_path, elog)
+                if base_commit else set()
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            # An incomplete file list must not silently pass the docs it misses,
+            # but a git failure here is not evidence of a bad citation either.
+            elog.warning(
+                "verifying", "measurement_ref_check_skipped",
+                "Could not list the experiment's changed files; skipping the "
+                "measurement reference check", exc=exc,
+            )
+            return None
+        hits = check_changed_measurement_docs(changed, worktree_path)
+        if hits:
+            message = FAILURE_PREFIX + ", ".join(hits)
+            elog.warning(
+                "verifying", "measurement_ref_check_failed", message, refs=hits,
+            )
+            return message
+        elog.info(
+            "verifying", "measurement_ref_check_passed",
+            "All cited code in the changed measurement records exists on this branch",
+        )
+        return None
 
 
     def _baseline_recheck(
@@ -2056,6 +2108,18 @@ class VerificationMixin:
                 elog.error(
                     "verifying", "quality_evaluation_exception",
                     "Exception while running deterministic quality evaluation", exc=exc,
+                )
+
+        # #1066: a measurement record may only cite code that exists on this
+        # branch; the check runs against the experiment worktree, not main.
+        if final_status == STATUS_SUCCEEDED:
+            measurement_ref_error = self._measurement_ref_gate(experiment_id, worktree_path, elog)
+            if measurement_ref_error is not None:
+                final_status = STATUS_NEEDS_REVIEW
+                error = measurement_ref_error
+                elog.warning(
+                    "verifying", "measurement_ref_check_failed",
+                    measurement_ref_error,
                 )
 
         self._record_verification_run(
