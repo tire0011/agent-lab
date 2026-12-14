@@ -187,8 +187,12 @@ run continues for as long as tests keep starting and finishing.
   re-verification (#1061) whose change is partly unmapped (docs, prompts,
   data files - also `tests/data.json` or `tests/README.md`) still runs a
   subset when it changed at least one test file: its own changed/added test
-  files, the importers of its changed modules and the smoke set
-  (`selection_basis=reverification_own_tests`). It keeps the full suite for
+  files, importers of changed modules, likely fixture readers and the smoke set
+  (`selection_basis=reverification_own_tests`). For changed data under
+  `tests/`, a test counts as a likely reader if a string literal contains
+  the filename as a path component. Duplicate filenames can add extra tests.
+  Dynamic names, globs and indirect reads through helpers can escape detection.
+  See [the #1064 measurement](docs/measurements/1064.md). It keeps the full suite for
   shared infrastructure (conftest, verification_env, run_store, ...), an
   executable Python helper inside `tests/`, or no changed test file
   (`unmapped_change`). A subset run never updates the remembered full-suite

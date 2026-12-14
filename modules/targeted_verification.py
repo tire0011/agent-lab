@@ -208,13 +208,15 @@ def _read_regular_file(path: Path) -> bytes:
         os.close(fd)
 
 
-def _imports(source: bytes, name: str) -> set[str]:
+def _imports(source: bytes, name: str, literals: set[str] | None = None) -> set[str]:
     try:
         tree = ast.parse(source, filename=name)
     except (SyntaxError, ValueError) as exc:
         raise UnsafeTree(f"{name} does not parse: {exc}") from exc
     found: set[str] = set()
     for node in ast.walk(tree):
+        if literals is not None and isinstance(node, ast.Constant) and isinstance(node.value, str):
+            literals.update(node.value.replace("\\", "/").split("/"))
         if isinstance(node, ast.Import):
             found.update(alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
@@ -223,9 +225,12 @@ def _imports(source: bytes, name: str) -> set[str]:
     return found
 
 
-def scan_test_tree(repo: str | os.PathLike[str]) -> dict[str, set[str]]:
+def scan_test_tree(
+    repo: str | os.PathLike[str], *, literal_parts: dict[str, set[str]] | None = None,
+) -> dict[str, set[str]]:
     """``{"tests/test_x.py": imported module names}`` for the full suite's files.
 
+    If requested, collect path components from string literals in the same pass.
     Only regular files directly inside ``tests/`` that ``discover`` would load
     are read. A test-named symlink, FIFO, device or directory, an oversized or
     unparsable file, or a symlinked/missing ``tests/`` raises ``UnsafeTree``.
@@ -249,7 +254,9 @@ def scan_test_tree(repo: str | os.PathLike[str]) -> dict[str, set[str]]:
         if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
             raise UnsafeTree(f"{TEST_ROOT}/{entry.name} is not a regular file")
         data = _read_regular_file(Path(entry.path))
-        found[f"{TEST_ROOT}/{entry.name}"] = _imports(data, entry.name)
+        path = f"{TEST_ROOT}/{entry.name}"
+        parts = literal_parts.setdefault(path, set()) if literal_parts is not None else None
+        found[path] = _imports(data, entry.name, parts)
     return found
 
 
@@ -381,7 +388,7 @@ def select_reverification_tests(
     is unmapped (a doc, a prompt, a data file - also one inside ``tests/``
     such as ``tests/data.json`` or ``tests/README.md``), this runs the
     experiment's own changed or added test files, the tests importing its
-    changed modules, and the smoke set, instead of the full suite.
+    changed modules, likely fixture readers, and the smoke set.
 
     The full suite stays for everything else: shared infrastructure
     (:func:`is_shared_infrastructure`: conftest, verification_env, run_store
@@ -417,7 +424,14 @@ def select_reverification_tests(
             return Selection([], FALLBACK_SHARED_INFRASTRUCTURE)
         root = Path(repo)
         try:
-            tree = scan_test_tree(root)
+            # Match by basename so Path joins and relative paths both work,
+            # even for deleted fixtures. Duplicate names can only add tests.
+            data_names = {
+                Path(path).name for path in changed
+                if path.startswith(f"{TEST_ROOT}/") and not is_discoverable_test(path)
+            }
+            literals: dict[str, set[str]] = {}
+            tree = scan_test_tree(root, literal_parts=literals) if data_names else scan_test_tree(root)
         except UnsafeTree:
             return Selection([], FALLBACK_UNSAFE_TREE)
         own: set[str] = set()
@@ -436,7 +450,8 @@ def select_reverification_tests(
             # No (existing) test file changed: the smoke set alone - and the
             # importers of the mapped part - cannot verify an unmapped change.
             return Selection([], FALLBACK_UNMAPPED_CHANGE)
-        selected = own | covering
+        readers = {test for test, parts in literals.items() if not data_names.isdisjoint(parts)}
+        selected = own | covering | readers
         selected.update(smoke for smoke in SMOKE_TESTS if smoke in tree)
     except Exception:  # noqa: BLE001 - a failed selection falls back, never crashes verification
         return Selection([], FALLBACK_PARSE_ERROR)
