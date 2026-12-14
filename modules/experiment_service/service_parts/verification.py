@@ -26,7 +26,11 @@ from modules.implementation_dispatch import run_dispatch
 from modules.review_size_stats import DiffSize, parse_numstat
 from modules.redaction import redact_outbound
 from modules.run_store import get_setting, replace_failure_triage, set_setting
-from modules.targeted_verification import is_discoverable_test, select_tests
+from modules.targeted_verification import (
+    is_discoverable_test,
+    select_reverification_tests,
+    select_tests,
+)
 from modules.test_run_log import global_heartbeat_bridge
 from modules import gate_self_repair as gate_self_repair_module
 from modules import timing_check as timing_check_module
@@ -1522,23 +1526,28 @@ class VerificationMixin:
 
     def _plan_test_subset(
         self, experiment_id: str, worktree_path: str, elog: ExperimentLogger,
-    ) -> tuple[list[str], str | None]:
-        """``(test_paths, fallback_reason)`` for a local test run (#989 part 2).
+        *, verification_kind: str = "verification",
+    ) -> tuple[list[str], str | None, str]:
+        """``(test_paths, fallback_reason, basis)`` for a local test run (#989 part 2).
 
-        Non-empty paths: run exactly those via :func:`targeted_test_command`.
-        Empty paths: run the configured full suite unchanged; the reason says
-        why (``disabled`` for the kill switch). Never raises.
+        Non-empty paths: run exactly those via :func:`targeted_test_command`;
+        ``basis`` says how they were chosen (``Selection.basis``). Empty
+        paths: run the configured full suite unchanged; the reason says why
+        (``disabled`` for the kill switch) and ``basis`` is ``""``. Never
+        raises. A re-verification (#1061) selects via
+        :func:`select_reverification_tests`, so a partly unmapped change still
+        runs the experiment's own test files plus the smoke set.
         """
         if not targeted_verification_enabled():
-            return [], SUBSET_FALLBACK_DISABLED
+            return [], SUBSET_FALLBACK_DISABLED, ""
         if not self._uses_default_test_command():
-            return [], SUBSET_FALLBACK_UNSUPPORTED_COMMAND
+            return [], SUBSET_FALLBACK_UNSUPPORTED_COMMAND, ""
         try:
             base_commit = self.get_experiment(experiment_id).base_commit_sha
         except Exception:  # noqa: BLE001 - no subset without a known base
             base_commit = None
         if not base_commit:
-            return [], SUBSET_FALLBACK_NO_BASE_COMMIT
+            return [], SUBSET_FALLBACK_NO_BASE_COMMIT, ""
         try:
             changed = self._targeted_changed_paths(base_commit, worktree_path, elog)
         except Exception as exc:  # noqa: BLE001 - an incomplete diff runs the full suite
@@ -1547,17 +1556,25 @@ class VerificationMixin:
                 "Could not list the changed paths against the experiment base; "
                 "running the full suite", exc=exc,
             )
-            return [], SUBSET_FALLBACK_DIFF_UNAVAILABLE
+            return [], SUBSET_FALLBACK_DIFF_UNAVAILABLE, ""
+        # #1061: a parked re-verification with a partly unmapped change runs
+        # the experiment's own test files plus the smoke set, not the full
+        # suite; any other kind keeps the plain selection.
+        selector = (
+            select_reverification_tests
+            if verification_kind == "reverification"
+            else select_tests
+        )
         try:
-            selection = select_tests(None, worktree_path, changed_paths=changed)
+            selection = selector(None, worktree_path, changed_paths=changed)
         except Exception:  # noqa: BLE001 - the selector already falls back; belt and braces
-            return [], SUBSET_FALLBACK_SELECTION_ERROR
+            return [], SUBSET_FALLBACK_SELECTION_ERROR, ""
         if selection.is_fallback:
-            return [], str(selection.fallback_reason)
+            return [], str(selection.fallback_reason), ""
         paths = list(selection.tests)
         if not paths or not all(is_discoverable_test(path) for path in paths):
-            return [], SUBSET_FALLBACK_SELECTION_ERROR
-        return paths, None
+            return [], SUBSET_FALLBACK_SELECTION_ERROR, ""
+        return paths, None, str(getattr(selection, "basis", "") or "")
 
     @staticmethod
     def _log_verification_subset(
@@ -1567,6 +1584,7 @@ class VerificationMixin:
         runtime_seconds: float,
         verification_kind: str,
         completed: bool,
+        selection_basis: str = "",
     ) -> None:
         """The one ``verification_subset`` event of a local test run (#989)."""
         elog.info(
@@ -1582,6 +1600,9 @@ class VerificationMixin:
             verification_kind=verification_kind,
             tests=", ".join(subset_paths),
             completed=completed,
+            # #1061: "reverification_own_tests" when a re-verification ran its
+            # own tests despite an unmapped change; "" for the full suite.
+            selection_basis=selection_basis if subset_paths else "",
         )
 
     def _verify(
@@ -1753,8 +1774,8 @@ class VerificationMixin:
             # #989 part 2: on the VM, run only the selected test files -
             # unless the kill switch is set or the selection falls back to
             # the full suite, which then runs exactly as configured.
-            subset_paths, subset_fallback = self._plan_test_subset(
-                experiment_id, worktree_path, elog,
+            subset_paths, subset_fallback, subset_basis = self._plan_test_subset(
+                experiment_id, worktree_path, elog, verification_kind=verification_kind,
             )
             targeted_run = bool(subset_paths)
             if targeted_run:
@@ -1801,6 +1822,7 @@ class VerificationMixin:
                 self._log_verification_subset(
                     elog, subset_paths, subset_fallback,
                     time.monotonic() - subset_started, verification_kind, subset_completed,
+                    selection_basis=subset_basis,
                 )
             if abort_on_test_stall and test_run.stalled:
                 test_id = test_run.aborted_test_id
