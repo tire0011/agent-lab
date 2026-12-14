@@ -21,7 +21,9 @@ from pathlib import Path
 from typing import Any, Callable
 
 from modules import github_authorization
-from modules import issue_approvals
+from modules import issue_approvals, issue_done_probe
+from modules.run_store import insert_activity
+from modules.run_store.schema import ACTIVITY_SCHEMA
 from modules import review_size_stats
 from modules.experiment_evaluation import summarize_error
 from modules.experiment_service import policy as goal_policy
@@ -430,6 +432,11 @@ class NexusInitiativeService:
         self._conn.close()
 
     def _ensure_schema(self) -> None:
+        self._conn.executescript(ACTIVITY_SCHEMA)
+        self._conn.execute(
+            "CREATE TABLE IF NOT EXISTS nexus_done_comments "
+            "(repository TEXT, issue INTEGER, PRIMARY KEY(repository, issue))"
+        )
         with self._conn:
             self._conn.execute(
                 """
@@ -877,6 +884,15 @@ class NexusInitiativeService:
             )
             if self._fails_goal_policy(candidate, skipped, policy_hash, record=record_skips):
                 continue
+            result = issue_done_probe.probe(raw_body, str(self._preflight_repo()))
+            if record_skips:
+                self._record_done_probe(issue, result)
+            if result.verdict == "likely_done":
+                continue
+            if raw_body.strip():
+                candidate.payload["done_probe"] = (
+                    f"Done probe: {result.verdict} ({result.ratio:.0%} found)"
+                )
             candidates.append(candidate)
         if record_skips:
             # Heal a split whose creation was interrupted (#821 review); the
@@ -884,6 +900,41 @@ class NexusInitiativeService:
             # approval re-check inside _split_issue.
             self._resume_incomplete_splits()
         return candidates
+
+    def _record_done_probe(self, issue: dict, result: issue_done_probe.DoneProbe) -> None:
+        number = int(issue["number"])
+        with self._conn:
+            insert_activity(
+                self._conn, timestamp=_utcnow().isoformat(), entity_type="issue",
+                entity_id=str(number), event="issue_done_probe", to_status=result.verdict,
+                message=json.dumps({"issue": number, "verdict": result.verdict, "ratio": result.ratio}),
+            )
+        if result.verdict != "likely_done" or self._issue_commenter is None:
+            return
+        marker = "<!-- nexus-done-probe -->"
+        if any(marker in str(c.get("body") if isinstance(c, dict) else c)
+               for c in issue.get("comments") or []):
+            return
+        # Reserve before posting, even when concurrent ticks have stale comment lists.
+        key = (self._repository or "", number)
+        with self._conn:
+            if not self._conn.execute(
+                "INSERT OR IGNORE INTO nexus_done_comments VALUES (?, ?)", key
+            ).rowcount:
+                return
+        try:
+            anchors = ", ".join(f"`{a}`" for a in result.found)
+            self._issue_commenter(
+                number, f"{marker}\nNexus found these anchors in the checkout: {anchors}. "
+                "Skipping a paid start. Please verify the requested behavior and close "
+                "this issue if the work is complete.",
+            )
+        except Exception as exc:
+            with self._conn:
+                self._conn.execute(
+                    "DELETE FROM nexus_done_comments WHERE repository = ? AND issue = ?", key
+                )
+            logger.warning("initiative: done probe comment failed for #%s: %s", number, exc)
 
     def _comment_waiting_for_approval(self, number: int, reason: str) -> None:
         if self._issue_commenter is None:
@@ -1811,7 +1862,8 @@ class NexusInitiativeService:
             return []
         self._planner_called = True
         choice = self._planner.choose(
-            [{"number": int(c.ref), "title": c.title, "body": c.payload.get("body", "")} for c in issues],
+            [{"number": int(c.ref), "title": c.title, "body": c.payload.get("body", ""),
+              "done_probe": c.payload.get("done_probe")} for c in issues],
             recent=self._recent_experiments(),
             exhausted=self._exhausted_issues,
             proposals=self._open_proposal_titles,

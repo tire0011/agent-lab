@@ -179,6 +179,8 @@ def planning_prompt(
     lines = []
     for issue in issues:
         body = " ".join(str(issue.get("body") or "").split())[:_BODY_CHARS]
+        if issue.get("done_probe"):
+            body = f"{issue['done_probe']}\n{body}"
         lines.append(f"#{issue['number']} {issue['title']}\n{body}")
     history = [_history_line(r) for r in recent or []]
     health = ""
