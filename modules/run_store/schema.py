@@ -63,6 +63,23 @@ def _apply_durability(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA synchronous = NORMAL")
 
 
+ACTIVITY_SCHEMA = """
+        CREATE TABLE IF NOT EXISTS activity_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            timestamp TEXT NOT NULL,
+            entity_type TEXT NOT NULL,
+            entity_id TEXT NOT NULL,
+            event TEXT NOT NULL,
+            from_status TEXT NULL,
+            to_status TEXT NULL,
+            message TEXT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_activity_log_timestamp ON activity_log(timestamp);
+        CREATE INDEX IF NOT EXISTS idx_activity_log_entity ON activity_log(entity_type, entity_id);
+"""
+
+
 def init_db(db_path: str = DEFAULT_DB_PATH) -> sqlite3.Connection:
     conn = _connect(db_path)
     conn.executescript(
@@ -246,20 +263,7 @@ def init_db(db_path: str = DEFAULT_DB_PATH) -> sqlite3.Connection:
         CREATE INDEX IF NOT EXISTS idx_mailbox_status ON mailbox_messages(status);
         CREATE INDEX IF NOT EXISTS idx_knowledge_category ON knowledge(category);
 
-        CREATE TABLE IF NOT EXISTS activity_log (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            timestamp TEXT NOT NULL,
-            entity_type TEXT NOT NULL,
-            entity_id TEXT NOT NULL,
-            event TEXT NOT NULL,
-            from_status TEXT NULL,
-            to_status TEXT NULL,
-            message TEXT NULL
-        );
-
-        CREATE INDEX IF NOT EXISTS idx_activity_log_timestamp ON activity_log(timestamp);
-        CREATE INDEX IF NOT EXISTS idx_activity_log_entity ON activity_log(entity_type, entity_id);
-
+        """ + ACTIVITY_SCHEMA + """
         CREATE TABLE IF NOT EXISTS verification_runs (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             experiment_id TEXT NOT NULL,
