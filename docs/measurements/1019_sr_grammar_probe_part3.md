@@ -1,5 +1,12 @@
 # Issue #1019 probe record: SR grammar probe part 3, a bounded --resume tick of both arms
 
+> **Correction (#1066):** the compare verdict and the --resume/--seed options
+> cited below came from the unmerged #1017 branch (PR #1020, blocked in
+> review), not from main. The numbers in this record are informational only
+> until #1017's parts merge.
+Planned: `modules.sr_grammar_probe.compare`
+Planned: `scripts/hunk_replay.py --arm off|on --resume --seed 42`
+
 Part 3 of #707 (split into #1017 part 1, #1018 part 2, #1019 part 3). This
 document records one bounded run of the two probe arms; per the issue, an
 `incomplete` compare means progress is posted on #707 and no code change is
@@ -14,7 +21,9 @@ untouched and #707 stays open).
   derived from the production DB snapshot named by `NEXUS_PROD_DB_SNAPSHOT`
   (read-only copy; the live database is never opened).
 - Both arms run through the part-1 driver (`scripts/hunk_replay.py --arm
-  off|on --resume --seed 42`, experiment `2584e63f` / commit `e2c4270`):
+  off|on`, experiment `2584e63f` / commit `e2c4270`); per the correction
+  above, the extra options were part of unmerged PR #1020:
+Planned: `scripts/hunk_replay.py --arm off|on --resume --seed 42`
   `--resume` skips units with a scored row for the arm's variant and retries
   interrupted unscored ones, seed 42 is passed to the local model, and the
   rows land in `local_replay_units` with variant `sr_off`/`sr_on` and
@@ -35,7 +44,7 @@ Units done per arm:
 - `sr_on`: 4 finished units (4 scored); experiment 1 of 98 done,
   `compute_budget` still todo.
 
-`modules.sr_grammar_probe.compare` (part 1) over the two arms' rows:
+Planned: `modules.sr_grammar_probe.compare` (part 1) over the two arms' rows:
 
 - verdict: `incomplete`
 - missing: `01d03ab57e454f8c8670850e239507d1:modules/prompt_budget.py:compute_budget`
