@@ -183,7 +183,15 @@ run continues for as long as tests keep starting and finishing.
   (`shared_infrastructure`, `parse_error`, `unmapped_change`, `unsafe_tree`,
   `empty_selection`, `no_base_commit`, `diff_unavailable`). Each local run logs
   one `verification_subset` event (`subset_size`, `fallback_reason`,
-  `runtime_seconds`). A subset run never updates the remembered full-suite
+  `runtime_seconds`, `verification_kind`, `selection_basis`). A
+  re-verification (#1061) whose change is partly unmapped (docs, prompts,
+  data files - also `tests/data.json` or `tests/README.md`) still runs a
+  subset when it changed at least one test file: its own changed/added test
+  files, the importers of its changed modules and the smoke set
+  (`selection_basis=reverification_own_tests`). It keeps the full suite for
+  shared infrastructure (conftest, verification_env, run_store, ...), an
+  executable Python helper inside `tests/`, or no changed test file
+  (`unmapped_change`). A subset run never updates the remembered full-suite
   test total. The GitHub CI `unittest` check stays the merge gate.
 - `NEXUS_TIMING_CHECK` (default on; only `0` turns it off, and then there is
   no second run) - slow-machine check (#681, #689). Once the normal tests are

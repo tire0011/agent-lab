@@ -33,8 +33,12 @@ The scan never follows symlinks and never opens anything but regular files
 test-named FIFO can not block the verifier before its watchdog starts.
 
 A parked re-verification (#1061) uses :func:`select_reverification_tests`
-instead: on an ``unmapped_change`` it runs the experiment's own changed or
-added test files plus the smoke set rather than the full suite.
+instead: when the change is only partly unmapped (docs, prompts, data files,
+also ``tests/data.json``) and it changed at least one test file, it runs the
+experiment's own changed or added test files, the importers of its changed
+modules and the smoke set rather than the full suite. Shared infrastructure,
+executable helpers inside ``tests/`` and a change without any test file keep
+the full suite.
 """
 
 from __future__ import annotations
@@ -44,7 +48,7 @@ import os
 import re
 import stat
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Iterable
 
@@ -95,6 +99,12 @@ FALLBACK_UNMAPPED_CHANGE = "unmapped_change"
 FALLBACK_UNSAFE_TREE = "unsafe_tree"
 FALLBACK_EMPTY_SELECTION = "empty_selection"
 
+#: ``Selection.basis`` values, stable strings for the ``verification_subset``
+#: event: a regular import-mapped subset, or a re-verification that runs the
+#: experiment's own tests although part of its change is unmapped (#1061).
+BASIS_MAPPED = "mapped"
+BASIS_REVERIFICATION_OWN_TESTS = "reverification_own_tests"
+
 # Strict ``diff --git`` header: both sides plain, unquoted, without spaces.
 _STRICT_HEADER = re.compile(r"^diff --git a/(\S+) b/(\S+)$")
 _FILE_LINE = re.compile(r"^(?:---|\+\+\+) (?:[ab]/(\S+)|/dev/null)$")
@@ -114,6 +124,8 @@ class Selection:
 
     tests: list[str]
     fallback_reason: str | None
+    #: How a usable subset was chosen (``BASIS_*``); ``""`` on a fallback.
+    basis: str = field(default="", compare=False)
 
     @property
     def is_fallback(self) -> bool:
@@ -316,26 +328,21 @@ def select_tests(
         selected.update(smoke for smoke in SMOKE_TESTS if smoke in tree)
     except Exception:  # noqa: BLE001 - a failed selection falls back, never crashes verification
         return Selection([], FALLBACK_PARSE_ERROR)
-    return Selection(sorted(selected), None)
+    return Selection(sorted(selected), None, BASIS_MAPPED)
 
 
-def _resolve_changed_paths(
+def _changed_set(
     diff: str | None,
     changed_paths: Iterable[str] | None,
 ) -> tuple[set[str] | None, str | None]:
-    """Normalize the change description to repo-relative paths.
-
-    Returns ``(changed, None)``, or ``(None, fallback_reason)`` when the
-    change cannot be read losslessly or is empty.
-    """
+    """``(changed, None)`` or ``(None, fallback_reason)``, as ``select_tests`` reads it."""
     if changed_paths is not None:
         changed_list = list(changed_paths)
         if not all(_valid_relative_path(path) for path in changed_list):
             return None, FALLBACK_PARSE_ERROR
-        changed = set(changed_list)
-        if not changed:
+        if not changed_list:
             return None, FALLBACK_EMPTY_SELECTION
-        return changed, None
+        return set(changed_list), None
     if not isinstance(diff, str):
         return None, FALLBACK_PARSE_ERROR
     if not diff.strip():
@@ -346,6 +353,21 @@ def _resolve_changed_paths(
     return parsed, None
 
 
+def is_executable_test_helper(path: str) -> bool:
+    """A non-discoverable Python file inside ``tests/`` (helper, fake server).
+
+    Tests load such files by other names or run them as subprocesses by path,
+    so no import scan can tell which tests a change to one affects.
+    """
+    parsed = PurePosixPath(path)
+    return (
+        len(parsed.parts) >= 2
+        and parsed.parts[0] == TEST_ROOT
+        and parsed.suffix == ".py"
+        and not is_discoverable_test(path)
+    )
+
+
 def select_reverification_tests(
     diff: str | None,
     repo: str | os.PathLike[str],
@@ -354,52 +376,68 @@ def select_reverification_tests(
 ) -> Selection:
     """Select the test subset for a parked re-verification run (#1061).
 
-    A re-verification re-runs an already CI-verified change, so when the
-    change itself is unmapped (``unmapped_change``) the experiment's own
-    changed or added test files plus the smoke set still exercise it,
-    instead of the full suite. Every other fallback of
-    :func:`select_tests` keeps the full suite: shared infrastructure
-    (conftest, verification_env, run_store schema, a non-test file inside
-    ``tests/``), parse errors, an unsafe tree, an empty change - and an
-    unmapped change that touched no test file at all, because the smoke
-    set alone never verifies the change itself.
+    A re-verification re-runs a change GitHub CI usually already verified.
+    When :func:`select_tests` would fall back only because part of the change
+    is unmapped (a doc, a prompt, a data file - also one inside ``tests/``
+    such as ``tests/data.json`` or ``tests/README.md``), this runs the
+    experiment's own changed or added test files, the tests importing its
+    changed modules, and the smoke set, instead of the full suite.
+
+    The full suite stays for everything else: shared infrastructure
+    (:func:`is_shared_infrastructure`: conftest, verification_env, run_store
+    schema, ...), an executable Python helper inside ``tests/``
+    (:func:`is_executable_test_helper`), an unreadable change, an unsafe
+    tree, an empty change - and a change without any existing changed test
+    file, because the smoke set alone never verifies the change itself (the
+    reason is then ``unmapped_change`` as for a plain verification).
+
+    Pure and deterministic: it only reads the checkout, so an interrupted or
+    repeated call leaves nothing behind and repeats the same answer. Never
+    raises; any error falls back to the full suite.
     """
-    if changed_paths is not None:
-        changed_paths = list(changed_paths)
-    selection = select_tests(diff, repo, changed_paths=changed_paths)
-    if not selection.is_fallback or selection.fallback_reason != FALLBACK_UNMAPPED_CHANGE:
-        return selection
-    root = Path(repo)
     try:
-        changed, early_fallback = _resolve_changed_paths(diff, changed_paths)
-        if early_fallback is not None or changed is None:
-            return Selection([], early_fallback or FALLBACK_PARSE_ERROR)
-        if any(is_shared_infrastructure(path) for path in changed):
-            return Selection([], FALLBACK_SHARED_INFRASTRUCTURE)
+        changed, early = _changed_set(diff, changed_paths)
+        if changed is None:
+            return Selection([], early or FALLBACK_PARSE_ERROR)
+        # select_tests sees the same, already materialized paths (an iterator
+        # must not be consumed twice).
+        selection = select_tests(None, repo, changed_paths=sorted(changed))
+        if not selection.is_fallback:
+            return selection
+        if selection.fallback_reason not in (
+            FALLBACK_UNMAPPED_CHANGE, FALLBACK_SHARED_INFRASTRUCTURE,
+        ):
+            return selection
+        # Only real shared infrastructure or an executable test helper keeps
+        # the full suite; select_tests also flags plain data/docs in tests/.
         if any(
-            PurePosixPath(path).parts[0] == TEST_ROOT and not is_discoverable_test(path)
+            is_shared_infrastructure(path) or is_executable_test_helper(path)
             for path in changed
         ):
             return Selection([], FALLBACK_SHARED_INFRASTRUCTURE)
+        root = Path(repo)
         try:
             tree = scan_test_tree(root)
         except UnsafeTree:
             return Selection([], FALLBACK_UNSAFE_TREE)
-        own: list[str] = []
+        own: set[str] = set()
+        covering: set[str] = set()
         for path in sorted(changed):
-            if not is_discoverable_test(path):
+            if is_discoverable_test(path):
+                if path in tree:
+                    own.add(path)
+                elif os.path.lexists(root / path):
+                    # Present but not scanned: never guess.
+                    return Selection([], FALLBACK_UNSAFE_TREE)
+                # Otherwise deleted: the full suite does not run it either.
                 continue
-            if path in tree:
-                own.append(path)
-            elif os.path.lexists(root / path):
-                # Present but not scanned: never guess.
-                return Selection([], FALLBACK_UNSAFE_TREE)
-            # Otherwise deleted: the full suite does not run it either.
+            covering.update(_importers(path, tree))
         if not own:
-            # No test file changed at all: the smoke set alone cannot verify it.
+            # No (existing) test file changed: the smoke set alone - and the
+            # importers of the mapped part - cannot verify an unmapped change.
             return Selection([], FALLBACK_UNMAPPED_CHANGE)
-        selected = set(own)
+        selected = own | covering
         selected.update(smoke for smoke in SMOKE_TESTS if smoke in tree)
     except Exception:  # noqa: BLE001 - a failed selection falls back, never crashes verification
         return Selection([], FALLBACK_PARSE_ERROR)
-    return Selection(sorted(selected), None)
+    return Selection(sorted(selected), None, BASIS_REVERIFICATION_OWN_TESTS)

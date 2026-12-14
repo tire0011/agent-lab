@@ -1,14 +1,16 @@
 """Re-verification subset on an unmapped change (#1061).
 
 In a re-verification (``verification_kind="reverification"``) whose changed
-files are unmapped (``select_tests`` would fall back with
-``unmapped_change``), the VM run executes the experiment's own changed/added
-test files plus the fixed smoke set instead of the full suite. The full
-suite is kept when the change touches shared infrastructure (conftest,
-verification_env, run_store schema, a non-test file inside ``tests/``) or
-when no test file changed at all. A plain verification is unchanged: an
-unmapped change still runs the full suite. The choice is visible in the one
-``verification_subset`` event of the run.
+files are partly unmapped, the VM run executes the experiment's own
+changed/added test files (plus the importers of its changed modules) and the
+fixed smoke set instead of the full suite. Unrelated data or docs inside
+``tests/`` (``tests/data.json``, ``tests/README.md``) no longer count as
+shared infrastructure there (review of experiment 6de366e6). The full suite
+is kept when the change touches shared infrastructure (conftest,
+verification_env, run_store schema), an executable Python helper inside
+``tests/``, or when no test file changed at all. A plain verification is
+unchanged. The choice is visible in the one ``verification_subset`` event of
+the run (``fallback_reason`` and ``selection_basis``).
 """
 
 from __future__ import annotations
@@ -23,6 +25,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from modules import targeted_verification as tv
+from modules.experiment_service.service_parts import verification as verification_parts
 from modules.experiment_service import ExperimentService, STATUS_VERIFYING
 from modules.experiment_service.service_parts.verification import (
     _TARGETED_UNITTEST_SOURCE,
@@ -132,7 +135,75 @@ class SelectReverificationTests(_RepoCase):
         )
         self.assertEqual(selection.fallback_reason, tv.FALLBACK_SHARED_INFRASTRUCTURE)
 
-    def test_non_test_file_inside_tests_keeps_the_full_suite(self) -> None:
+    def test_unrelated_data_and_docs_inside_tests_do_not_force_the_full_suite(self) -> None:
+        # Review of 6de366e6: a discoverable test plus unrelated tests/ data
+        # or docs is not shared infrastructure in a re-verification.
+        _write(self.repo / "tests" / "test_worker.py", "from modules.worker import VALUE\n# own\n")
+        _write(self.repo / "tests" / "data.json", "{}\n")
+        _write(self.repo / "tests" / "README.md", "# tests\n")
+        _write(self.repo / "tests" / "fixtures" / "sample.json", "[]\n")
+        _write(self.repo / "tests" / "test_suite_environment.py", "import os\n")
+        changed = [
+            "tests/test_worker.py", "tests/data.json", "tests/README.md",
+            "tests/fixtures/sample.json",
+        ]
+
+        plain = tv.select_tests(None, self.repo, changed_paths=changed)
+        self.assertEqual(plain.fallback_reason, tv.FALLBACK_SHARED_INFRASTRUCTURE)
+
+        selection = tv.select_reverification_tests(None, self.repo, changed_paths=changed)
+        self.assertFalse(selection.is_fallback, selection)
+        self.assertEqual(
+            selection.tests, ["tests/test_suite_environment.py", "tests/test_worker.py"],
+        )
+        self.assertEqual(selection.basis, tv.BASIS_REVERIFICATION_OWN_TESTS)
+
+    def test_unrelated_tests_data_with_an_unmapped_doc_still_selects_own_tests(self) -> None:
+        _write(self.repo / "tests" / "test_other.py", "import unittest\n# own\n")
+        _write(self.repo / "tests" / "data.json", "{}\n")
+        _write(self.repo / "docs" / "notes.md", "# changed doc\n")
+
+        selection = tv.select_reverification_tests(
+            None, self.repo,
+            changed_paths=["tests/test_other.py", "tests/data.json", "docs/notes.md"],
+        )
+        self.assertEqual(selection.tests, ["tests/test_other.py"])
+        self.assertIsNone(selection.fallback_reason)
+
+    def test_only_tests_data_without_a_test_file_runs_the_full_suite(self) -> None:
+        _write(self.repo / "tests" / "data.json", "{}\n")
+        _write(self.repo / "tests" / "README.md", "# tests\n")
+
+        selection = tv.select_reverification_tests(
+            None, self.repo, changed_paths=["tests/data.json", "tests/README.md"],
+        )
+        self.assertEqual(selection.fallback_reason, tv.FALLBACK_UNMAPPED_CHANGE)
+        self.assertEqual(selection.tests, [])
+
+    def test_mapped_modules_keep_their_importers_next_to_own_tests(self) -> None:
+        _write(self.repo / "modules" / "worker.py", "VALUE = 2\n")
+        _write(self.repo / "tests" / "test_other.py", "import unittest\n# own\n")
+        _write(self.repo / "docs" / "notes.md", "# changed doc\n")
+
+        selection = tv.select_reverification_tests(
+            None, self.repo,
+            changed_paths=["modules/worker.py", "tests/test_other.py", "docs/notes.md"],
+        )
+        self.assertEqual(selection.tests, ["tests/test_other.py", "tests/test_worker.py"])
+
+    def test_core_shared_infrastructure_keeps_the_full_suite_despite_own_tests(self) -> None:
+        for shared in (
+            "conftest.py", "tests/conftest.py", "modules/verification_env.py",
+            "modules/run_store/schema.py",
+        ):
+            with self.subTest(shared=shared):
+                selection = tv.select_reverification_tests(
+                    None, self.repo,
+                    changed_paths=[shared, "tests/test_worker.py", "tests/data.json"],
+                )
+                self.assertEqual(selection.fallback_reason, tv.FALLBACK_SHARED_INFRASTRUCTURE)
+
+    def test_executable_python_helper_inside_tests_keeps_the_full_suite(self) -> None:
         _write(self.repo / "tests" / "fake_server.py", "# helper\n")
         _write(self.repo / "tests" / "test_worker.py", "from modules.worker import VALUE\n# own\n")
 
@@ -148,6 +219,31 @@ class SelectReverificationTests(_RepoCase):
         reverify = tv.select_reverification_tests(None, self.repo, changed_paths=["modules/worker.py"])
         self.assertFalse(plain.is_fallback)
         self.assertEqual(reverify, plain)
+        self.assertEqual(reverify.basis, tv.BASIS_MAPPED)
+
+    def test_diff_input_is_read_like_select_tests(self) -> None:
+        diff = (
+            "diff --git a/tests/test_other.py b/tests/test_other.py\n"
+            "--- a/tests/test_other.py\n+++ b/tests/test_other.py\n"
+            "diff --git a/tests/data.json b/tests/data.json\n"
+            "--- a/tests/data.json\n+++ b/tests/data.json\n"
+        )
+        selection = tv.select_reverification_tests(diff, self.repo)
+        self.assertEqual(selection.tests, ["tests/test_other.py"])
+        quoted = 'diff --git "a/tests/x y.py" "b/tests/x y.py"\n'
+        self.assertEqual(
+            tv.select_reverification_tests(quoted, self.repo).fallback_reason,
+            tv.FALLBACK_PARSE_ERROR,
+        )
+        self.assertEqual(
+            tv.select_reverification_tests(None, self.repo).fallback_reason,
+            tv.FALLBACK_PARSE_ERROR,
+        )
+
+    def test_a_one_shot_iterator_of_paths_is_read_once(self) -> None:
+        changed = iter(["tests/test_other.py", "tests/data.json"])
+        selection = tv.select_reverification_tests(None, self.repo, changed_paths=changed)
+        self.assertEqual(selection.tests, ["tests/test_other.py"])
 
     def test_other_fallbacks_are_kept_unchanged(self) -> None:
         for changed, reason in (
@@ -156,6 +252,72 @@ class SelectReverificationTests(_RepoCase):
         ):
             selection = tv.select_reverification_tests(None, self.repo, changed_paths=changed)
             self.assertEqual(selection.fallback_reason, reason, changed)
+
+    # -- crashes, halfway failures and repeated calls -------------------------
+
+    def test_repeated_calls_give_the_same_answer_and_leave_the_tree_untouched(self) -> None:
+        _write(self.repo / "tests" / "test_worker.py", "from modules.worker import VALUE\n# own\n")
+        _write(self.repo / "tests" / "data.json", "{}\n")
+        before = sorted(str(p.relative_to(self.repo)) for p in self.repo.rglob("*") if ".git" not in p.parts)
+        changed = ["tests/test_worker.py", "tests/data.json"]
+
+        first = tv.select_reverification_tests(None, self.repo, changed_paths=changed)
+        second = tv.select_reverification_tests(None, self.repo, changed_paths=changed)
+
+        self.assertEqual(first, second)
+        self.assertEqual(first.basis, second.basis)
+        after = sorted(str(p.relative_to(self.repo)) for p in self.repo.rglob("*") if ".git" not in p.parts)
+        self.assertEqual(before, after)
+        self.assertEqual(_git(self.repo, "status", "--porcelain").splitlines(),
+                         [" M tests/test_worker.py", "?? tests/data.json"])
+
+    def test_a_crash_inside_the_plain_selector_falls_back(self) -> None:
+        with patch.object(tv, "select_tests", side_effect=RuntimeError("boom")):
+            selection = tv.select_reverification_tests(
+                None, self.repo, changed_paths=["tests/test_worker.py", "tests/data.json"],
+            )
+        self.assertEqual(selection.fallback_reason, tv.FALLBACK_PARSE_ERROR)
+        self.assertEqual(selection.tests, [])
+
+    def test_a_tree_that_becomes_unsafe_halfway_falls_back(self) -> None:
+        real_scan = tv.scan_test_tree
+        calls = {"n": 0}
+
+        def flaky_scan(root):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return real_scan(root)
+            raise tv.UnsafeTree("tests/ changed between scans")
+
+        with patch.object(tv, "scan_test_tree", side_effect=flaky_scan):
+            # The unmapped doc lets select_tests scan first; the second scan breaks.
+            selection = tv.select_reverification_tests(
+                None, self.repo, changed_paths=["tests/test_worker.py", "docs/notes.md"],
+            )
+        self.assertEqual(calls["n"], 2)
+        self.assertEqual(selection.fallback_reason, tv.FALLBACK_UNSAFE_TREE)
+
+    def test_a_present_but_unscanned_own_test_is_never_guessed(self) -> None:
+        real_scan = tv.scan_test_tree
+
+        def scan_missing_own(root):
+            tree = dict(real_scan(root))
+            tree.pop("tests/test_worker.py", None)
+            return tree
+
+        with patch.object(tv, "scan_test_tree", side_effect=scan_missing_own):
+            selection = tv.select_reverification_tests(
+                None, self.repo, changed_paths=["tests/test_worker.py", "tests/data.json"],
+            )
+        self.assertEqual(selection.fallback_reason, tv.FALLBACK_UNSAFE_TREE)
+
+    def test_a_crash_while_mapping_importers_falls_back(self) -> None:
+        with patch.object(tv, "_importers", side_effect=RuntimeError("boom")):
+            selection = tv.select_reverification_tests(
+                None, self.repo,
+                changed_paths=["tests/test_worker.py", "tests/data.json", "docs/notes.md"],
+            )
+        self.assertEqual(selection.fallback_reason, tv.FALLBACK_PARSE_ERROR)
 
     def test_plain_select_tests_still_falls_back_on_unmapped_change(self) -> None:
         _write(self.repo / "tests" / "test_worker.py", "from modules.worker import VALUE\n# own\n")
@@ -178,15 +340,18 @@ class ReverificationWiringTests(_RepoCase):
         )
         self.addCleanup(self.service.close)
 
-    def _run(self, **verify_kwargs) -> tuple[list[dict], str]:
+    def _run(self, runner_effect=None, **verify_kwargs) -> tuple[list[dict], str]:
         """One ``_verify`` with a fake runner; ``(runner calls, experiment id)``."""
         calls: list[dict] = []
 
         def fake_runner(command, **kwargs):
             calls.append({"command": list(command), **kwargs})
+            if runner_effect is not None:
+                return runner_effect(command, **kwargs)
             return _passed()
 
         experiment = self.service.create_experiment("Re-verify a change")
+        self._last_id = experiment.id
         self.service._force_status(
             experiment.id, STATUS_VERIFYING, base_commit_sha=self.base,
         )
@@ -219,8 +384,105 @@ class ReverificationWiringTests(_RepoCase):
         )
         event = self._one_event(experiment_id, 2, "")
         self.assertEqual(event["verification_kind"], "reverification")
+        self.assertEqual(event["selection_basis"], tv.BASIS_REVERIFICATION_OWN_TESTS)
         self.assertEqual(
             event["tests"], "tests/test_suite_environment.py, tests/test_worker.py",
+        )
+
+    def test_reverification_with_unrelated_tests_data_runs_own_tests_plus_smoke(self) -> None:
+        _write(self.repo / "tests" / "test_worker.py", "from modules.worker import VALUE\n# own\n")
+        _write(self.repo / "tests" / "data.json", "{}\n")
+        _write(self.repo / "tests" / "README.md", "# tests\n")
+        _write(self.repo / "tests" / "test_suite_environment.py", "import os\n")
+
+        calls, experiment_id = self._run(verification_kind="reverification")
+
+        self.assertEqual(
+            calls[0]["command"],
+            _targeted("tests/test_suite_environment.py", "tests/test_worker.py"),
+        )
+        event = self._one_event(experiment_id, 2, "")
+        self.assertEqual(event["selection_basis"], tv.BASIS_REVERIFICATION_OWN_TESTS)
+
+    def test_plain_verification_with_tests_data_still_runs_the_full_suite(self) -> None:
+        _write(self.repo / "tests" / "test_worker.py", "from modules.worker import VALUE\n# own\n")
+        _write(self.repo / "tests" / "data.json", "{}\n")
+
+        calls, experiment_id = self._run()
+
+        self.assertEqual(calls[0]["command"], FULL_COMMAND)
+        event = self._one_event(experiment_id, 0, tv.FALLBACK_SHARED_INFRASTRUCTURE)
+        self.assertEqual(event["selection_basis"], "")
+
+    def test_mapped_reverification_logs_the_mapped_basis(self) -> None:
+        _write(self.repo / "modules" / "worker.py", "VALUE = 2\n")
+
+        calls, experiment_id = self._run(verification_kind="reverification")
+
+        self.assertEqual(calls[0]["command"], _targeted("tests/test_worker.py"))
+        event = self._one_event(experiment_id, 1, "")
+        self.assertEqual(event["selection_basis"], tv.BASIS_MAPPED)
+
+    def test_reverification_run_store_schema_change_runs_the_full_suite(self) -> None:
+        _write(self.repo / "modules" / "run_store" / "schema.py", "SCHEMA = 1\n")
+        _write(self.repo / "tests" / "test_worker.py", "from modules.worker import VALUE\n# own\n")
+
+        calls, experiment_id = self._run(verification_kind="reverification")
+
+        self.assertEqual(calls[0]["command"], FULL_COMMAND)
+        self._one_event(experiment_id, 0, tv.FALLBACK_SHARED_INFRASTRUCTURE)
+
+    # -- interrupted, crashed and repeated runs -------------------------------
+
+    def test_crashing_reverification_selector_runs_the_full_suite(self) -> None:
+        _write(self.repo / "tests" / "test_worker.py", "from modules.worker import VALUE\n# own\n")
+        _write(self.repo / "docs" / "notes.md", "# changed doc\n")
+        with patch.object(
+            verification_parts, "select_reverification_tests", side_effect=RuntimeError("boom"),
+        ):
+            calls, experiment_id = self._run(verification_kind="reverification")
+
+        self.assertEqual(calls[0]["command"], FULL_COMMAND)
+        event = self._one_event(experiment_id, 0, "selection_error")
+        self.assertEqual(event["selection_basis"], "")
+
+    def test_runner_crash_still_logs_exactly_one_event_with_the_choice(self) -> None:
+        _write(self.repo / "tests" / "test_worker.py", "from modules.worker import VALUE\n# own\n")
+        _write(self.repo / "tests" / "data.json", "{}\n")
+
+        def crash(_command, **_kwargs):
+            raise RuntimeError("runner crashed")
+
+        with self.assertRaises(RuntimeError):
+            self._run(runner_effect=crash, verification_kind="reverification")
+
+        event = self._one_event(self._last_id, 1, "")
+        self.assertFalse(event["completed"])
+        self.assertEqual(event["selection_basis"], tv.BASIS_REVERIFICATION_OWN_TESTS)
+
+    def test_interrupted_runner_still_logs_exactly_one_event(self) -> None:
+        _write(self.repo / "tests" / "test_worker.py", "from modules.worker import VALUE\n# own\n")
+        _write(self.repo / "docs" / "notes.md", "# changed doc\n")
+
+        def interrupt(_command, **_kwargs):
+            raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            self._run(runner_effect=interrupt, verification_kind="reverification")
+
+        event = self._one_event(self._last_id, 1, "")
+        self.assertFalse(event["completed"])
+
+    def test_repeated_reverifications_log_one_consistent_event_each(self) -> None:
+        _write(self.repo / "tests" / "test_worker.py", "from modules.worker import VALUE\n# own\n")
+        _write(self.repo / "tests" / "data.json", "{}\n")
+
+        first_calls, first = self._run(verification_kind="reverification")
+        second_calls, second = self._run(verification_kind="reverification")
+
+        self.assertEqual(first_calls[0]["command"], second_calls[0]["command"])
+        self.assertEqual(
+            self._one_event(first, 1, "")["tests"], self._one_event(second, 1, "")["tests"],
         )
 
     def test_reverification_shared_infrastructure_runs_the_full_suite(self) -> None:
