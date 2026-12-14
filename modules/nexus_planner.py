@@ -29,6 +29,14 @@ from modules.measurement_health import health_summary, read_health
 logger = logging.getLogger(__name__)
 
 PROPOSAL_LABEL = "proposal"
+# Owner 2026-12-14: when no listed issue is workable, the planner's one new
+# issue is the next work itself, so Nexus does not sit idle for hours.
+IDLE_RULE = (
+    'No open issue is workable right now, so "issue" is null. Your "proposal" '
+    "becomes your next work directly: make it one small, concrete step toward "
+    "the mission above that one experiment can finish, with its own test or "
+    "measurement.\n\n"
+)
 
 _BODY_CHARS = 600
 _REASON_CHARS = 300
@@ -166,6 +174,7 @@ def planning_prompt(
     budget_left: int | None = None,
     reflections: list[dict[str, str]] | None = None,
     stuck_measurements: list[str] | None = None,
+    idle: bool = False,
 ) -> str:
     lines = []
     for issue in issues:
@@ -196,7 +205,8 @@ def planning_prompt(
         '"proposal": {"title": "...", "body": "what to change, where, how to test"}, '
         '"split": {"issue": <number>, "parts": [{"title": "...", "body": "what to '
         'change, where, how to test"}, ...]}}\n'
-        '"split" is optional. "issue" may be null only when you split.\n\n'
+        + (IDLE_RULE if idle else '"split" is optional. "issue" may be null only when you split.\n\n') +
+        ''
         "YOUR RECENT EXPERIMENTS:\n\n" + ("\n".join(history) or "(none yet)") + "\n\n"
         "OPEN ISSUES:\n\n" + "\n\n".join(lines) + _exhausted_section(exhausted)
         + _proposals_section(proposals) + _decisions_section(decisions)
@@ -457,7 +467,8 @@ def _parse_split(data: dict[str, Any], splittable: set[int]) -> tuple[int, list[
     return number, cleaned
 
 
-def parse_choice(raw: str, allowed: set[int], splittable: set[int] | None = None) -> PlanChoice | None:
+def parse_choice(raw: str, allowed: set[int], splittable: set[int] | None = None,
+                 *, proposal_only: bool = False) -> PlanChoice | None:
     """The model's answer, or ``None`` when it neither names an allowed issue
     nor splits one in *splittable*."""
     data = _json_object(raw or "")
@@ -471,7 +482,8 @@ def parse_choice(raw: str, allowed: set[int], splittable: set[int] | None = None
         issue = 0
     if issue not in allowed:
         issue = 0
-    if not reason or (issue == 0 and split is None):
+    has_proposal = isinstance(data.get("proposal"), dict)
+    if not reason or (issue == 0 and split is None and not (proposal_only and has_proposal)):
         return None
     choice = PlanChoice(issue=issue, reason=reason)
     if split is not None:
@@ -482,6 +494,8 @@ def parse_choice(raw: str, allowed: set[int], splittable: set[int] | None = None
         body = str(proposal.get("body") or "").strip()[:_PROPOSAL_BODY_CHARS]
         if title and body:
             choice.proposal_title, choice.proposal_body = title, body
+    if proposal_only and not choice.issue and choice.split_issue is None and not choice.proposal_title:
+        return None
     return choice
 
 
@@ -523,10 +537,11 @@ class IssuePlanner:
         budget_left: int | None = None,
         reflections: list[dict[str, str]] | None = None,
         tick_id: str | None = None,
+        idle: bool = False,
     ) -> PlanChoice | None:
         allowed = {int(issue["number"]) for issue in issues}
         splittable = allowed | {int(i["number"]) for i in exhausted or []}
-        if not splittable:
+        if not splittable and not idle:
             return None
         pipelines = read_health(self._db_path, datetime.now(timezone.utc)) if self._db_path else {}
         stuck_measurements = [
@@ -537,13 +552,15 @@ class IssuePlanner:
             stuck_measurements=stuck_measurements,
             exhausted=exhausted, proposals=proposals, decisions=decisions,
             mission=mission, budget_left=budget_left, reflections=reflections,
+            idle=idle,
         )
         choice = None
         if self._explore is not None:
             choice = self._ask(self._explore, planning_prompt(issues, recent, explore=True, **context),
-                               allowed, splittable)
+                               allowed, splittable, proposal_only=idle)
         if choice is None:
-            choice = self._ask(self._complete, planning_prompt(issues, recent, **context), allowed, splittable)
+            choice = self._ask(self._complete, planning_prompt(issues, recent, **context), allowed,
+                               splittable, proposal_only=idle)
         if choice is not None and choice.issue:
             self._start_shadow(
                 choice.issue, allowed, issues, recent, context,
@@ -648,13 +665,13 @@ class IssuePlanner:
 
     @staticmethod
     def _ask(model: Callable[[str], str], prompt: str, allowed: set[int],
-             splittable: set[int] | None = None) -> PlanChoice | None:
+             splittable: set[int] | None = None, *, proposal_only: bool = False) -> PlanChoice | None:
         try:
             raw = model(prompt)
         except Exception as exc:  # noqa: BLE001 - no plan is a valid outcome
             logger.warning("planner: model call failed: %s", exc)
             return None
-        choice = parse_choice(raw, allowed, splittable)
+        choice = parse_choice(raw, allowed, splittable, proposal_only=proposal_only)
         if choice is None:
             logger.warning("planner: no usable choice in answer %r", (raw or "")[:300])
         return choice

@@ -178,7 +178,7 @@ def _claim_and_rerun(
     title = message.splitlines()[0][:120]
     if not _revert(runner, repo_root, sha, title):
         return f"main is red after Nexus merge {sha[:8]} ({title}); the automatic revert failed"
-    _reopen_issue(runner, repo_root, message, sha)
+    _reopen_issue(runner, repo_root, message, sha, conn)
     return (f"Reverted Nexus merge {sha[:8]} ({title}): CI on main failed after it "
             "and its rerun could not be requested")
 
@@ -201,11 +201,14 @@ def _mark_post_failed(conn: sqlite3.Connection, sha: str) -> None:
         )
 
 
-def _reopen_issue(runner: Runner, repo_root: str, message: str, sha: str) -> None:
+def _reopen_issue(runner: Runner, repo_root: str, message: str, sha: str,
+                  conn: sqlite3.Connection | None = None) -> None:
     """Reopen the issue the merge closed and leave a comment, as the tick does.
 
     Best effort: a failed reopen or comment is logged, never raised - the
     caller has already recorded the revert and must not lose its message.
+    With *conn*, the issue's adopted experiment is marked failed as well
+    (:func:`_mark_adoption_reverted`), so the reopened issue can be picked again.
     """
     try:
         issue = re.search(r"\bCloses #(\d+)", message)
@@ -215,8 +218,36 @@ def _reopen_issue(runner: Runner, repo_root: str, message: str, sha: str) -> Non
             _run(runner, ["gh", "issue", "comment", number, "--body",
                           f"Reopened: merging this ({sha[:8]}) turned CI on main red, so it was reverted automatically."],
                  repo_root)
+            if conn is not None:
+                _mark_adoption_reverted(conn, int(number), sha)
     except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
         logger.warning("main guard: reopening the issue for %s failed: %s", sha[:8], exc)
+
+
+def _mark_adoption_reverted(conn: sqlite3.Connection, issue_number: int, sha: str) -> None:
+    """Mark the issue's newest adopted experiment as failed after its revert.
+
+    2026-12-14: reopened issues (#698, #794, #926, #974, #1004, #1008) were
+    never picked again - their experiment still counted as a success, which
+    blocks an issue for good. A failed adoption is a normal attempt instead.
+    Best effort: a database error is logged, never raised.
+    """
+    try:
+        with conn:
+            conn.execute(
+                """
+                UPDATE experiment_adoptions SET status = 'failed', reason = ?
+                WHERE rowid = (
+                    SELECT a.rowid FROM experiment_adoptions a
+                    JOIN github_experiment_links l ON l.experiment_id = a.experiment_id
+                    WHERE l.issue_number = ? AND a.status = 'adopted'
+                    ORDER BY a.rowid DESC LIMIT 1
+                )
+                """,
+                (f"Reverted after merge: CI on main was red at {sha[:8]}", issue_number),
+            )
+    except sqlite3.Error as exc:
+        logger.warning("main guard: marking the reverted adoption of #%s failed: %s", issue_number, exc)
 
 
 def process_pending(
@@ -300,7 +331,7 @@ def _process_row(
     # neither costs the issue its reopen nor swallows the report, and the
     # row staying pending lets the next tick's advanced-tip branch converge.
     messages.append(f"Reverted Nexus merge {sha[:8]} ({title}): CI on main failed after it")
-    _reopen_issue(runner, repo_root, head_message, sha)
+    _reopen_issue(runner, repo_root, head_message, sha, conn)
     rerun.record_decision(conn, sha, "reverted")
 
 
