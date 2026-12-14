@@ -26,7 +26,11 @@ from modules.implementation_dispatch import run_dispatch
 from modules.review_size_stats import DiffSize, parse_numstat
 from modules.redaction import redact_outbound
 from modules.run_store import get_setting, replace_failure_triage, set_setting
-from modules.targeted_verification import is_discoverable_test, select_tests
+from modules.targeted_verification import (
+    is_discoverable_test,
+    select_reverification_tests,
+    select_tests,
+)
 from modules.test_run_log import global_heartbeat_bridge
 from modules import gate_self_repair as gate_self_repair_module
 from modules import timing_check as timing_check_module
@@ -1522,12 +1526,15 @@ class VerificationMixin:
 
     def _plan_test_subset(
         self, experiment_id: str, worktree_path: str, elog: ExperimentLogger,
+        *, verification_kind: str = "verification",
     ) -> tuple[list[str], str | None]:
         """``(test_paths, fallback_reason)`` for a local test run (#989 part 2).
 
         Non-empty paths: run exactly those via :func:`targeted_test_command`.
         Empty paths: run the configured full suite unchanged; the reason says
-        why (``disabled`` for the kill switch). Never raises.
+        why (``disabled`` for the kill switch). Never raises. A re-verification
+        (#1061) selects via :func:`select_reverification_tests`, so an unmapped
+        change still runs the experiment's own test files plus the smoke set.
         """
         if not targeted_verification_enabled():
             return [], SUBSET_FALLBACK_DISABLED
@@ -1548,8 +1555,15 @@ class VerificationMixin:
                 "running the full suite", exc=exc,
             )
             return [], SUBSET_FALLBACK_DIFF_UNAVAILABLE
+        # #1061: a parked re-verification with an unmapped change runs the
+        # experiment's own test files plus the smoke set, not the full suite.
+        selector = (
+            select_reverification_tests
+            if verification_kind == "reverification"
+            else select_tests
+        )
         try:
-            selection = select_tests(None, worktree_path, changed_paths=changed)
+            selection = selector(None, worktree_path, changed_paths=changed)
         except Exception:  # noqa: BLE001 - the selector already falls back; belt and braces
             return [], SUBSET_FALLBACK_SELECTION_ERROR
         if selection.is_fallback:
@@ -1754,7 +1768,7 @@ class VerificationMixin:
             # unless the kill switch is set or the selection falls back to
             # the full suite, which then runs exactly as configured.
             subset_paths, subset_fallback = self._plan_test_subset(
-                experiment_id, worktree_path, elog,
+                experiment_id, worktree_path, elog, verification_kind=verification_kind,
             )
             targeted_run = bool(subset_paths)
             if targeted_run:
