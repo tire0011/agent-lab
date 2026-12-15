@@ -326,6 +326,46 @@ def test_run_prompt_rejects_bad_kind_and_payload(mailbox):
         lane.run_prompt("code_draft", ["not", "a", "dict"], mailbox_dir=mailbox)
 
 
+@pytest.mark.asyncio
+async def test_run_prompt_inside_event_loop_raises_clear_error(enabled, mailbox, no_git):
+    """run_prompt from a running loop raises LaneError pointing at async_run_prompt."""
+    runner_calls = []
+
+    def runner(*_args, **_kwargs):  # pragma: no cover - must not run
+        runner_calls.append(1)
+        raise AssertionError("VM fallback must not run")
+
+    with pytest.raises(lane.LaneError, match="async_run_prompt"):
+        lane.run_prompt(
+            "code_draft", PAYLOAD, mailbox_dir=mailbox, job_id=JOB_ID,
+            wait_s=0, runner=runner,
+        )
+    assert runner_calls == []
+    assert not list((mailbox / "inbox").iterdir())
+
+
+@pytest.mark.parametrize("hard_error", [SystemExit, KeyboardInterrupt])
+def test_base_exception_bypasses_vm_fallback(hard_error, enabled, mailbox, no_git, monkeypatch):
+    """A hard BaseException propagates and never falls back to the VM local model."""
+
+    def crash(*_args, **_kwargs):
+        raise hard_error
+
+    monkeypatch.setattr(mailbox_core, "git_add_and_commit", crash)
+    runner_calls = []
+
+    def runner(*_args, **_kwargs):  # pragma: no cover - must not run
+        runner_calls.append(1)
+        raise AssertionError("VM fallback must not run after a BaseException")
+
+    with pytest.raises(hard_error):
+        lane.run_prompt(
+            "code_draft", PAYLOAD, mailbox_dir=mailbox, job_id=JOB_ID,
+            wait_s=0, runner=runner,
+        )
+    assert runner_calls == []
+
+
 def test_run_local_wraps_failures(monkeypatch):
     monkeypatch.delenv("NEXUS_HOME_GPU", raising=False)
 
