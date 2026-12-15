@@ -467,6 +467,144 @@ def test_retry_partial_publish(failure, enabled, mailbox, no_git, monkeypatch):
     assert path.read_bytes() == original
 
 
+@pytest.mark.parametrize("hard_error", [SystemExit, KeyboardInterrupt])
+def test_crash_then_retry_same_job_id_finishes_partial_publish(
+    hard_error, enabled, mailbox, no_git, monkeypatch
+):
+    """docs/home-gpu.md (#1070) crash contract: a hard BaseException during
+    git_add_and_commit propagates without a VM answer, and rerunning with the
+    same job_id finishes the partial publish and picks up the outbox reply."""
+    from types import SimpleNamespace
+
+    commits = []
+    pushes = []
+
+    def crash_on_first_commit(*args, **kwargs):
+        commits.append(args)
+        if len(commits) == 1:
+            raise hard_error
+        return True
+
+    monkeypatch.setattr(mailbox_core, "git_add_and_commit", crash_on_first_commit)
+    monkeypatch.setattr(mailbox_core, "git_push", lambda repo: pushes.append(repo) or True)
+    runner_calls = []
+
+    def runner(*_args, **_kwargs):  # pragma: no cover - must not run
+        runner_calls.append(1)
+        raise AssertionError("VM fallback must not run after a BaseException")
+
+    opts = dict(mailbox_dir=mailbox, job_id=JOB_ID, wait_s=0, runner=runner)
+    with pytest.raises(hard_error):
+        lane.run_prompt("code_draft", PAYLOAD, **opts)
+    assert runner_calls == []
+    # The partial publish left the job file behind, uncommitted and unpushed.
+    job_file = mailbox / "inbox" / f"{JOB_ID}.md"
+    assert job_file.is_file()
+    original = job_file.read_bytes()
+    assert len(commits) == 1 and pushes == []
+
+    # Rerun with the same job_id: the leftover file is committed and pushed,
+    # and the outbox reply is picked up - still no VM fallback.
+    monkeypatch.setattr(
+        mailbox_core, "_git", lambda *a, **k: SimpleNamespace(stdout="?? inbox/job.md")
+    )
+    (mailbox / "outbox" / "r.md").write_text(_reply(), encoding="utf-8")
+    retry = lane.run_prompt("code_draft", PAYLOAD, **opts)
+    assert retry.host == lane.HOST_HOME_GPU
+    assert retry.answer == "def hello(): return 'hi'"
+    assert retry.job_id == JOB_ID and retry.timed_out is False
+    assert len(commits) == 2 and len(pushes) == 1
+    assert runner_calls == []
+    assert list((mailbox / "inbox").iterdir()) == [job_file]
+    assert job_file.read_bytes() == original
+    # A different prompt under the same job_id is still rejected.
+    with pytest.raises(lane.LaneError):
+        lane.run_prompt("code_draft", {"prompt": "different"}, **opts)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hard_error", [SystemExit, KeyboardInterrupt])
+async def test_async_crash_then_retry_same_job_id_finishes_partial_publish(
+    hard_error, enabled, mailbox, no_git, monkeypatch
+):
+    """The same crash-then-retry contract through async_run_prompt, the entry
+    point the docs paragraph names."""
+    from types import SimpleNamespace
+
+    commits = []
+    pushes = []
+
+    def crash_on_first_commit(*args, **kwargs):
+        commits.append(args)
+        if len(commits) == 1:
+            raise hard_error
+        return True
+
+    monkeypatch.setattr(mailbox_core, "git_add_and_commit", crash_on_first_commit)
+    monkeypatch.setattr(mailbox_core, "git_push", lambda repo: pushes.append(repo) or True)
+    runner_calls = []
+
+    def runner(*_args, **_kwargs):  # pragma: no cover - must not run
+        runner_calls.append(1)
+        raise AssertionError("VM fallback must not run after a BaseException")
+
+    opts = dict(mailbox_dir=mailbox, job_id=JOB_ID, wait_s=0, runner=runner)
+    with pytest.raises(hard_error):
+        await lane.async_run_prompt("code_draft", PAYLOAD, **opts)
+    assert runner_calls == []
+    job_file = mailbox / "inbox" / f"{JOB_ID}.md"
+    assert job_file.is_file()
+    assert len(commits) == 1 and pushes == []
+
+    monkeypatch.setattr(
+        mailbox_core, "_git", lambda *a, **k: SimpleNamespace(stdout="?? inbox/job.md")
+    )
+    (mailbox / "outbox" / "r.md").write_text(_reply(), encoding="utf-8")
+    retry = await lane.async_run_prompt("code_draft", PAYLOAD, **opts)
+    assert retry.host == lane.HOST_HOME_GPU
+    assert retry.answer == "def hello(): return 'hi'"
+    assert retry.job_id == JOB_ID and retry.timed_out is False
+    assert len(commits) == 2 and len(pushes) == 1
+    assert runner_calls == []
+    assert list((mailbox / "inbox").iterdir()) == [job_file]
+
+
+@pytest.mark.asyncio
+async def test_async_cancel_mid_wait_bypasses_vm_fallback(
+    enabled, mailbox, no_git, monkeypatch
+):
+    """docs/home-gpu.md (#1070): cancelling async_run_prompt mid-wait raises
+    asyncio.CancelledError, which - like any BaseException - bypasses the VM
+    fallback, so the local runner must never run."""
+    loop = asyncio.get_running_loop()
+    scanned = asyncio.Event()
+    real_find = lane.find_answer
+
+    def scan(*args):
+        answer = real_find(*args)
+        loop.call_soon_threadsafe(scanned.set)
+        return answer
+
+    monkeypatch.setattr(lane, "find_answer", scan)
+    runner_calls = []
+
+    def runner(*_args, **_kwargs):  # pragma: no cover - must not run
+        runner_calls.append(1)
+        raise AssertionError("VM fallback must not run after CancelledError")
+
+    task = asyncio.create_task(lane.async_run_prompt(
+        "review_draft", PAYLOAD, mailbox_dir=mailbox, job_id=JOB_ID, commit=False,
+        wait_s=30, poll_interval_s=0.01, runner=runner,
+    ))
+    await asyncio.wait_for(scanned.wait(), 1)  # the wait loop is now polling
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert runner_calls == []
+    # The published job file stays, so a rerun with the same job_id resumes it.
+    assert (mailbox / "inbox" / f"{JOB_ID}.md").is_file()
+
+
 @pytest.mark.asyncio
 async def test_async_review_cancel_and_resume(enabled, mailbox, no_git, monkeypatch):
     loop = asyncio.get_running_loop()
