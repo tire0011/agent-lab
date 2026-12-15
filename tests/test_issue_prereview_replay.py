@@ -1,0 +1,374 @@
+"""#1076: local pre-review replay - parser, matcher, prompt cap and the CLI.
+
+``modules/prereview_replay.py`` is the pure half of the measurement: it
+parses the paid review-block reasons, matches a local answer against them
+and renders the byte-capped review prompt. ``scripts/local_prereview_replay.py``
+reads the run store read-only, rebuilds the diffs of the last review-blocked
+and merged-without-block experiments and asks the local model through
+``home_gpu_batch_lane.run_prompt(kind='review_draft')``.
+
+The parser fixtures are the real stored review-block reasons of PR #1020
+(experiment 2584e63f, issue #1017: the retry path bypasses MAX_UNIT_ATTEMPTS)
+and PR #861 (experiment 1fab9e6e, issue #857: mailbox reply text run as
+Python on the VM). The script tests use a fake ``run_prompt`` and a temporary
+git repo, so no model call happens.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+import unittest.mock
+from pathlib import Path
+from types import SimpleNamespace
+
+os.environ.setdefault("AGENT_API_KEY", "test-key")
+
+from modules import prereview_replay as prereview  # noqa: E402
+from modules.run_store import init_db  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "scripts/local_prereview_replay.py"
+SPEC = importlib.util.spec_from_file_location("local_prereview_replay_1076", SCRIPT)
+assert SPEC and SPEC.loader
+replay_cli = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = replay_cli
+SPEC.loader.exec_module(replay_cli)
+
+# Real stored review-block reason of PR #1020 (experiment 2584e63fa726464b989ee99f59822152).
+REASON_1020 = (
+    "Review by codex blocked the merge: The three original findings are fixed: resume retries "
+    "unfinished units, seeds isolate stored rows and reach the model client, and the runner "
+    "targets one unit and reports its own status. The new retry path bypasses the existing "
+    "per-unit attempt limit. Blocking problems: (1) In modules/local_shadow_replay_hunks.py, "
+    "_claim_unit applies MAX_UNIT_ATTEMPTS only when retry_unscored is false. Every targeted "
+    "replay enables retry_unscored, so repeated --resume runs can keep retrying an interrupted "
+    "unit past the existing attempt cap."
+)
+
+# Real stored review-block reason of PR #861 (experiment 1fab9e6e8f16405abb729ed1f223775f).
+REASON_861 = (
+    "Review by codex blocked the merge: The reduced-unit scoring blocker is fixed. Both hosts "
+    "compare the answer against the exact starting text supplied to the worker, but collection "
+    "introduces a new path for mailbox replies to execute Python on the VM. Blocking problems: "
+    "(1) In scripts/local_model_bakeoff.py, --collect passes mailbox reply text to "
+    "score_home_gpu_answer, which splices it into a worktree and runs pytest with the VM "
+    "account's permissions. modules/home_gpu/collect.py matches replies by job ID without "
+    "authenticating the sender. The recorded SHA-256 verifies the stored bytes, so it provides "
+    "no sender authentication, and the worktree and timeout provide no filesystem or network "
+    "isolation. (2) The existing local_model_bakeoffs_list operation in "
+    "modules/operations_registry.py now displays both hosts' rows in the same output and omits "
+    "the host field, making VM and PC results indistinguishable in that view. (3) In "
+    "scripts/local_model_bakeoff.py, submission checks for an in-flight case and inserts its "
+    "reservation in separate transactions. Concurrent --via home-gpu runs can both reserve and "
+    "dispatch the same case under different job IDs."
+)
+
+
+class PaidFindingsTest(unittest.TestCase):
+    def test_pr_1020_reason(self):
+        findings = prereview.paid_findings(REASON_1020)
+        self.assertEqual(1, len(findings))
+        self.assertEqual("modules/local_shadow_replay_hunks.py", findings[0].path)
+        self.assertIn("_claim_unit", findings[0].text)
+        self.assertIn("MAX_UNIT_ATTEMPTS", findings[0].text)
+
+    def test_pr_861_reason(self):
+        findings = prereview.paid_findings(REASON_861)
+        self.assertEqual(3, len(findings))
+        self.assertEqual("scripts/local_model_bakeoff.py", findings[0].path)
+        self.assertIn("score_home_gpu_answer", findings[0].text)
+        self.assertEqual("modules/operations_registry.py", findings[1].path)
+        self.assertEqual("scripts/local_model_bakeoff.py", findings[2].path)
+
+    def test_empty_reason(self):
+        self.assertEqual([], prereview.paid_findings(""))
+        self.assertEqual([], prereview.paid_findings("Review by codex blocked the merge: no list"))
+
+
+class MatchTest(unittest.TestCase):
+    def test_hit_on_1020_answer(self):
+        answer = (
+            "(1) modules/local_shadow_replay_hunks.py: _claim_unit applies MAX_UNIT_ATTEMPTS "
+            "only when retry_unscored is false, so --resume retries past the cap."
+        )
+        result = prereview.match(answer, prereview.paid_findings(REASON_1020))
+        self.assertEqual(1.0, result.recall)
+        self.assertEqual(frozenset({"modules/local_shadow_replay_hunks.py"}), result.hit_paths)
+        self.assertEqual(1, len(result.hit_findings))
+
+    def test_partial_hit_on_861_answer(self):
+        answer = (
+            "(1) scripts/local_model_bakeoff.py: --collect passes mailbox reply text to "
+            "score_home_gpu_answer, which runs pytest on reply-derived code."
+        )
+        result = prereview.match(answer, prereview.paid_findings(REASON_861))
+        self.assertAlmostEqual(1 / 3, result.recall)
+        self.assertEqual(["scripts/local_model_bakeoff.py"], sorted(result.hit_paths))
+
+    def test_miss_when_file_not_named(self):
+        answer = "(1) modules/other.py: _claim_unit ignores MAX_UNIT_ATTEMPTS when retrying."
+        result = prereview.match(answer, prereview.paid_findings(REASON_1020))
+        self.assertEqual(0.0, result.recall)
+        self.assertEqual(0, len(result.hit_findings))
+
+    def test_miss_when_fewer_than_two_identifiers_shared(self):
+        answer = "(1) modules/local_shadow_replay_hunks.py: this change looks wrong."
+        result = prereview.match(answer, prereview.paid_findings(REASON_1020))
+        self.assertEqual(0.0, result.recall)
+
+    def test_empty_findings(self):
+        result = prereview.match("(1) x.py: anything", [])
+        self.assertEqual(0.0, result.recall)
+
+
+class PromptTest(unittest.TestCase):
+    def test_600_line_diff_under_byte_cap(self):
+        lines = ["diff --git a/pkg/mod.py b/pkg/mod.py\n", "--- a/pkg/mod.py\n", "+++ b/pkg/mod.py\n"]
+        for i in range(600):
+            lines.append(f"+    value_{i} = compute(a, b)  # line {i}\n")
+        diff = "".join(lines)
+        text = prereview.prompt(diff, "GitHub Issue #1076: some title")
+        self.assertLessEqual(len(text.encode("utf-8")), prereview.PROMPT_BYTE_CAP)
+        self.assertIn("at most 3 blocking problems", text)
+        self.assertIn("(N) <file path>: <problem>", text)
+        self.assertIn("GitHub Issue #1076: some title", text)
+        self.assertIn("+    value_599 = compute(a, b)", text)
+
+    def test_huge_diff_truncated_under_cap(self):
+        diff = "+" + "x = some_long_line_of_code()\n" * 20000
+        text = prereview.prompt(diff, "t")
+        self.assertLessEqual(len(text.encode("utf-8")), prereview.PROMPT_BYTE_CAP)
+        self.assertIn("truncated", text)
+
+    def test_env_cap_override(self):
+        diff = "+" + "x = some_long_line_of_code()\n" * 500
+        with unittest.mock.patch.dict(os.environ, {"NEXUS_PREREVIEW_PROMPT_BYTES": "2000"}):
+            self.assertEqual(2000, prereview.prompt_byte_cap())
+            text = prereview.prompt(diff, "t")
+        self.assertLessEqual(len(text.encode("utf-8")), 2000)
+        self.assertIn("truncated", text)
+        with unittest.mock.patch.dict(os.environ, {"NEXUS_PREREVIEW_PROMPT_BYTES": "bogus"}):
+            self.assertEqual(prereview.PROMPT_BYTE_CAP, prereview.prompt_byte_cap())
+
+
+def _git(repo, *args):
+    return subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+        cwd=repo, check=True, capture_output=True, text=True,
+    ).stdout.strip()
+
+
+def _write(root, rel, text):
+    path = Path(root) / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def make_repo(root):
+    """A temp repo: base on main plus one commit per experiment branch."""
+    repo = str(Path(root) / "repo")
+    os.makedirs(repo)
+    _git(repo, "init", "-q", "-b", "main")
+    _write(repo, "pkg/mod.py", "BASE = 1\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "base")
+    base = _git(repo, "rev-parse", "HEAD")
+    for branch, line in (
+        ("experiment/b1", "BLOCKED_B1 = 1\n"),
+        ("experiment/c1", "CLEAN_C1 = 1\n"),
+        ("experiment/c2", "CLEAN_C2 = 1\n"),
+    ):
+        _git(repo, "checkout", "-q", "-b", branch)
+        _write(repo, "pkg/mod.py", f"BASE = 1\n{line}")
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-q", "-m", branch)
+    _git(repo, "checkout", "-q", "main")
+    return repo, base
+
+
+def _insert(conn, exp_id, *, goal, issue, branch, base, status, reason, ended):
+    conn.execute(
+        """INSERT INTO experiments
+               (id, goal, status, created_at, ended_at, source_type, source_id,
+                branch_name, base_commit_sha)
+           VALUES (?, ?, 'succeeded', ?, ?, 'issue', ?, ?, ?)""",
+        (exp_id, goal, ended, ended, str(issue), branch, base),
+    )
+    conn.execute(
+        """INSERT INTO experiment_adoptions
+               (id, experiment_id, status, reason, ended_at, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        (f"adopt-{exp_id}", exp_id, status, reason, ended, ended, ended),
+    )
+
+
+def make_db(path, base):
+    conn = init_db(str(path))
+    _insert(conn, "exp-b1", goal="GitHub Issue #861: mailbox reply pre-review",
+            issue=861, branch="experiment/b1", base=base,
+            status="failed", reason=REASON_861, ended="2026-08-10T10:00:00+00:00")
+    _insert(conn, "exp-gone", goal="GitHub Issue #1020: retry attempt cap",
+            issue=1020, branch="experiment/gone", base=base,
+            status="failed", reason=REASON_1020, ended="2026-08-11T10:00:00+00:00")
+    _insert(conn, "exp-c1", goal="GitHub Issue #900: clean one",
+            issue=900, branch="experiment/c1", base=base,
+            status="adopted", reason="merged", ended="2026-08-12T10:00:00+00:00")
+    _insert(conn, "exp-c2", goal="GitHub Issue #901: clean two",
+            issue=901, branch="experiment/c2", base=base,
+            status="adopted", reason="merged", ended="2026-08-13T10:00:00+00:00")
+    conn.commit()
+    conn.close()
+
+
+HIT_ANSWER_861 = (
+    "(1) scripts/local_model_bakeoff.py: --collect passes mailbox reply text to "
+    "score_home_gpu_answer, which runs pytest on reply-derived code."
+)
+
+
+class ReplayScriptTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="prereview-1076-")
+        self.repo, self.base = make_repo(self.tmp.name)
+        self.db = str(Path(self.tmp.name) / "run.db")
+        make_db(self.db, self.base)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _fake_run_prompt(self, calls):
+        def fake(kind, payload, **kwargs):
+            calls.append((kind, payload))
+            prompt = payload["prompt"]
+            self.assertEqual("review_draft", kind)
+            if "#861" in prompt:
+                answer = HIT_ANSWER_861
+            elif "#900" in prompt:
+                answer = "NONE"
+            elif "#901" in prompt:
+                answer = "(1) pkg/mod.py: the change breaks the build."
+            else:
+                answer = "NONE"
+            return SimpleNamespace(host="home-gpu", answer=answer,
+                                   seconds=2.0, completion_tokens=100)
+        return fake
+
+    def test_replay_numbers_with_fake_run_prompt(self):
+        blocked, clean = replay_cli.load_cases(self.db, 2)
+        self.assertEqual({"exp-b1", "exp-gone"}, {c.experiment_id for c in blocked})
+        self.assertEqual({"exp-c1", "exp-c2"}, {c.experiment_id for c in clean})
+        self.assertTrue(all(c.blocked for c in blocked))
+        self.assertTrue(not any(c.blocked for c in clean))
+
+        calls = []
+        report = replay_cli.replay(blocked, clean, repo_root=self.repo,
+                                   run_prompt=self._fake_run_prompt(calls))
+        # exp-gone has no ref: skipped, not a miss, and never sent to the model.
+        self.assertEqual(1, report["skipped"])
+        self.assertEqual(3, report["calls"])
+        self.assertEqual(["exp-b1", "exp-c2", "exp-c1"],
+                         [c["experiment_id"] for c in report["cases"] if not c.get("skipped")])
+        # Recall on blocked diffs: 1 of the 3 findings of PR #861 caught.
+        self.assertEqual(3, report["blocked"]["findings"])
+        self.assertEqual(1, report["blocked"]["hits"])
+        self.assertAlmostEqual(1 / 3, report["blocked"]["recall"])
+        # False-alarm share on clean diffs: 1 of 2 clean answers claims a block.
+        self.assertEqual(2, report["clean"]["cases"] - report["clean"]["skipped"])
+        self.assertEqual(1, report["clean"]["false_alarms"])
+        self.assertAlmostEqual(0.5, report["clean"]["false_alarm_share"])
+        self.assertEqual("home-gpu", report["host"])
+        self.assertAlmostEqual(50.0, report["tok_per_s"])
+
+    def test_main_end_to_end_with_fake_run_prompt(self):
+        calls = []
+        original = replay_cli.run_prompt
+        replay_cli.run_prompt = self._fake_run_prompt(calls)
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                code = replay_cli.main([
+                    "--limit", "2", "--db", self.db, "--repo-root", self.repo,
+                    "--via", "home-gpu", "--mailbox-dir", self.tmp.name,
+                ])
+        finally:
+            replay_cli.run_prompt = original
+        self.assertEqual(0, code)
+        report = json.loads(out.getvalue())
+        self.assertEqual(2, report["limit"])
+        self.assertFalse(report["dry_run"])
+        self.assertAlmostEqual(1 / 3, report["blocked"]["recall"])
+        self.assertAlmostEqual(0.5, report["clean"]["false_alarm_share"])
+        self.assertEqual(1, report["skipped"])
+        self.assertEqual(3, len(calls))
+
+    def test_missing_ref_skipped_not_a_miss(self):
+        blocked, clean = replay_cli.load_cases(self.db, 2)
+        calls = []
+        report = replay_cli.replay(blocked, clean, repo_root=self.repo,
+                                   run_prompt=self._fake_run_prompt(calls))
+        gone = next(c for c in report["cases"] if c["experiment_id"] == "exp-gone")
+        self.assertTrue(gone.get("skipped"))
+        # The gone branch was never diffed and never sent to the model.
+        self.assertNotIn("exp-gone", [c["experiment_id"] for c in report["cases"]
+                                       if not c.get("skipped")])
+        self.assertEqual(1, report["blocked"]["skipped"])
+
+    def test_dry_run_lists_cases_and_makes_no_model_call(self):
+        def boom(*args, **kwargs):
+            raise AssertionError("dry-run must not call a model")
+
+        original_prompt, original_local = replay_cli.run_prompt, replay_cli.run_local
+        replay_cli.run_prompt = boom
+        replay_cli.run_local = boom
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                code = replay_cli.main([
+                    "--limit", "2", "--db", self.db, "--repo-root", self.repo,
+                    "--dry-run", "--via", "home-gpu", "--mailbox-dir", self.tmp.name,
+                ])
+        finally:
+            replay_cli.run_prompt = original_prompt
+            replay_cli.run_local = original_local
+        self.assertEqual(0, code)
+        report = json.loads(out.getvalue())
+        self.assertTrue(report["dry_run"])
+        self.assertEqual(0, report["calls"])
+        self.assertIsNone(report["blocked"]["recall"])
+        self.assertIsNone(report["clean"]["false_alarm_share"])
+        self.assertEqual(4, len(report["cases"]))
+        self.assertEqual({"exp-b1", "exp-gone", "exp-c1", "exp-c2"},
+                         {c["experiment_id"] for c in report["cases"]})
+
+    def test_model_error_is_not_a_miss(self):
+        blocked, clean = replay_cli.load_cases(self.db, 2)
+
+        def failing(kind, payload, **kwargs):
+            raise RuntimeError("model unavailable")
+
+        report = replay_cli.replay(blocked, clean, repo_root=self.repo, run_prompt=failing)
+        self.assertEqual(1, report["skipped"])  # exp-gone still skipped via missing ref
+        self.assertEqual(3, report["errors"])
+        self.assertEqual(0, report["calls"])
+        # No blocked case was answered, so recall stays undefined, not 0.
+        self.assertIsNone(report["blocked"]["recall"])
+        self.assertIsNone(report["clean"]["false_alarm_share"])
+
+    def test_db_stays_read_only(self):
+        before = Path(self.db).read_bytes()
+        mtime = os.stat(self.db).st_mtime_ns
+        replay_cli.load_cases(self.db, 2)
+        self.assertEqual(before, Path(self.db).read_bytes())
+        self.assertEqual(mtime, os.stat(self.db).st_mtime_ns)
+
+
+if __name__ == "__main__":
+    unittest.main()
