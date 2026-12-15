@@ -529,3 +529,29 @@ async def test_concurrent_duplicate_writes_once(enabled, mailbox, no_git, monkey
     ))
     assert all(result.host == lane.HOST_HOME_GPU for result in results)
     assert writes == [mailbox / "inbox" / f"{JOB_ID}.md"]
+
+
+def test_run_twice_same_job_id_is_idempotent(enabled, mailbox, no_git, monkeypatch):
+    """Running twice with the same job_id reuses the published job file and
+    the same outbox answer: one inbox file, unchanged bytes, no VM fallback."""
+    from types import SimpleNamespace
+
+    # Clean git status so the retry path skips re-committing the existing file.
+    monkeypatch.setattr(
+        mailbox_core, "_git", lambda *a, **k: SimpleNamespace(stdout="")
+    )
+    (mailbox / "outbox" / "r.md").write_text(_reply())
+    opts = dict(
+        mailbox_dir=mailbox, job_id=JOB_ID, wait_s=0,
+        runner=lambda *a, **k: pytest.fail("unexpected VM"),
+    )
+    first = lane.run_prompt("code_draft", PAYLOAD, **opts)
+    job_file = mailbox / "inbox" / f"{JOB_ID}.md"
+    original = job_file.read_bytes()
+    second = lane.run_prompt("code_draft", PAYLOAD, **opts)
+    assert first.host == second.host == lane.HOST_HOME_GPU
+    assert second.job_id == JOB_ID
+    assert second.answer == first.answer == "def hello(): return 'hi'"
+    assert second.timed_out is False
+    assert list((mailbox / "inbox").iterdir()) == [job_file]
+    assert job_file.read_bytes() == original

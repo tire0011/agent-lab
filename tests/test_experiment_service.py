@@ -1651,11 +1651,7 @@ class ExperimentLoggingIntegrationTests(unittest.TestCase):
         )
         service = self._make_watchdog_service(str(Path(self.tmp.name) / "stall.db"))
         experiment = service.create_experiment(goal="g")
-        # The deadline must leave the baseline subprocess time to start the
-        # hanging test on a loaded runner; if it aborts while still between
-        # tests, the fail-safe verdict is "regression" and the outcome
-        # flips to timed_out instead of needs_review.
-        with patch.dict(os.environ, {"NEXUS_BASELINE_RECHECK_SECONDS": "5"}):
+        with patch.dict(os.environ, {"NEXUS_BASELINE_RECHECK_SECONDS": "0.2"}):
             result = service.run_experiment(experiment.id)
 
         self.assertEqual(result.status, STATUS_NEEDS_REVIEW)
