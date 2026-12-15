@@ -1,0 +1,384 @@
+"""Local pre-review replay CLI (#1076): would the free local model find the blocker?
+
+Usage::
+
+    python scripts/local_prereview_replay.py --limit N [--via home-gpu|vm] [--dry-run] \
+        [--db PATH] [--repo-root PATH] [--mailbox-dir PATH]
+
+The script opens the run store read-only (``mode=ro``, never created, never
+written), takes the last ``--limit`` review-blocked experiments (adoption
+``failed`` with a ``Review by ...`` reason) plus the last ``--limit``
+merged-without-block experiments (adoption ``adopted``/``succeeded``),
+rebuilds each diff with ``git diff <base>..<branch>`` in the repo (experiments
+whose refs are gone are skipped and counted), and asks the local model for a
+pre-review through :func:`modules.home_gpu_batch_lane.run_prompt` with
+``kind='review_draft'`` - which falls back to the VM llama-server when the PC
+is off. ``--via vm`` skips the mailbox and runs the VM local model directly.
+
+It prints one JSON report: recall on the blocked diffs (share of paid findings
+the local answer caught), the false-alarm share on the clean diffs (any
+blocking claim at all), how many cases were skipped, and tok/s plus the host
+used. ``--dry-run`` only lists the cases and makes no model call.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Sequence
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from modules import prereview_replay as prereview  # noqa: E402
+from modules.home_gpu_batch_lane import (  # noqa: E402
+    HOST_HOME_GPU,
+    HOST_VM,
+    DEFAULT_MAX_TOKENS,
+    LaneResult,
+    run_local,
+    run_prompt,
+)
+from modules.review_size_stats import resolve_branch_ref  # noqa: E402
+from modules.run_store.schema import DEFAULT_DB_PATH  # noqa: E402
+
+EXIT_OK = 0
+EXIT_ERROR = 1
+
+#: Adoption statuses that count as merged without a review block
+#: (modules/review_size_stats._MERGED_ADOPTION_STATUSES).
+MERGED_ADOPTION_STATUSES = ("adopted", "succeeded")
+
+#: The adoption reason prefix that marks a paid review block
+#: (modules/review_size_stats.REVIEW_BLOCK_PREFIX).
+REVIEW_BLOCK_PREFIX = "Review by "
+
+_SYSTEM = (
+    "You are a strict code reviewer. Answer only in the requested format: "
+    "one '(N) <file path>: <problem>' line per blocking problem, or NONE."
+)
+
+_CASE_COLUMNS = """
+    e.id AS id, e.source_type AS source_type, e.source_id AS source_id,
+    e.goal AS goal, e.branch_name AS branch_name, e.base_commit_sha AS base_commit_sha,
+    a.reason AS reason, a.ended_at AS adoption_ended_at
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class ReplayCase:
+    """One experiment selected for the replay."""
+
+    experiment_id: str
+    issue: str
+    title: str
+    branch: str
+    base: str
+    reason: str
+    blocked: bool
+
+
+def connect_read_only(db_path: str) -> sqlite3.Connection:
+    """Open the run store with ``mode=ro``: never created, never written."""
+    path = Path(db_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"database not found: {db_path}")
+    uri = f"{path.resolve().as_uri()}?mode=ro"
+    return sqlite3.connect(uri, uri=True)
+
+
+def issue_title(goal: str) -> str:
+    """The first non-empty line of the experiment goal (as the hunk replay does)."""
+    for line in str(goal or "").splitlines():
+        if line.strip():
+            return line.strip()[:200]
+    return ""
+
+
+def _case(row: sqlite3.Row, *, blocked: bool) -> ReplayCase:
+    source_id = str(row["source_id"] or "")
+    return ReplayCase(
+        experiment_id=str(row["id"]),
+        issue=source_id,
+        title=issue_title(str(row["goal"] or "")),
+        branch=str(row["branch_name"] or ""),
+        base=str(row["base_commit_sha"] or ""),
+        reason=str(row["reason"] or ""),
+        blocked=blocked,
+    )
+
+
+def load_cases(db_path: str, limit: int) -> tuple[list[ReplayCase], list[ReplayCase]]:
+    """The last *limit* review-blocked and *limit* merged-without-block experiments.
+
+    Read-only. Returns ``(blocked, clean)``; both need a stored branch and base
+    to rebuild their diff.
+    """
+    limit = max(1, int(limit))
+    conn = connect_read_only(db_path)
+    try:
+        conn.row_factory = sqlite3.Row
+        merged_marks = ", ".join("?" for _ in MERGED_ADOPTION_STATUSES)
+        blocked = [
+            _case(row, blocked=True)
+            for row in conn.execute(
+                f"""SELECT {_CASE_COLUMNS}
+                    FROM experiments e
+                    JOIN experiment_adoptions a ON a.experiment_id = e.id
+                    WHERE a.status = 'failed'
+                      AND a.reason LIKE ?
+                      AND e.branch_name IS NOT NULL AND e.branch_name != ''
+                      AND e.base_commit_sha IS NOT NULL AND e.base_commit_sha != ''
+                    ORDER BY a.ended_at DESC, e.id DESC
+                    LIMIT ?""",
+                (REVIEW_BLOCK_PREFIX + "%", limit),
+            ).fetchall()
+        ]
+        clean = [
+            _case(row, blocked=False)
+            for row in conn.execute(
+                f"""SELECT {_CASE_COLUMNS}
+                    FROM experiments e
+                    JOIN experiment_adoptions a ON a.experiment_id = e.id
+                    WHERE a.status IN ({merged_marks})
+                      AND e.branch_name IS NOT NULL AND e.branch_name != ''
+                      AND e.base_commit_sha IS NOT NULL AND e.base_commit_sha != ''
+                    ORDER BY a.ended_at DESC, e.id DESC
+                    LIMIT ?""",
+                (*MERGED_ADOPTION_STATUSES, limit),
+            ).fetchall()
+        ]
+        return blocked, clean
+    finally:
+        conn.close()
+
+
+def rebuild_diff(repo_root: str, base: str, branch: str) -> str | None:
+    """``git diff <base>..<branch>``, or ``None`` when a ref is gone.
+
+    Local only: no fetch, no network. A missing branch, a missing base or a
+    failed diff all mean the case is skipped, never counted as a miss.
+    """
+    ref = resolve_branch_ref(repo_root, branch)
+    if ref is None or not base:
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", "diff", "--no-color", "--no-ext-diff", base, ref, "--"],
+            cwd=repo_root, capture_output=True, text=True, timeout=120,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return proc.stdout
+
+
+def _payload(prompt_text: str) -> dict[str, Any]:
+    return {"prompt": prompt_text, "system": _SYSTEM, "max_tokens": DEFAULT_MAX_TOKENS}
+
+
+def _tok_per_s(answer: str, elapsed_s: float, result: Any) -> float | None:
+    """Completion tok/s of one answer: measured when the lane reports it."""
+    completion = getattr(result, "completion_tokens", None)
+    seconds = getattr(result, "seconds", None)
+    if isinstance(completion, (int, float)) and isinstance(seconds, (int, float)) and seconds > 0:
+        return float(completion) / float(seconds)
+    if elapsed_s > 0:
+        return max(1, len(answer) // 4) / elapsed_s
+    return None
+
+
+def replay(
+    blocked: Sequence[ReplayCase],
+    clean: Sequence[ReplayCase],
+    *,
+    repo_root: str,
+    run_prompt: Callable[[str, dict[str, Any]], Any],
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Run the replay and return the JSON report dict.
+
+    *run_prompt* is called as ``run_prompt('review_draft', payload)`` and must
+    return an object with ``host`` and ``answer`` (optionally ``seconds`` and
+    ``completion_tokens``). With *dry_run* no case is diffed or sent: the report
+    only lists them.
+    """
+    report: dict[str, Any] = {
+        "dry_run": bool(dry_run),
+        "blocked": {"cases": len(blocked), "skipped": 0, "answered": 0,
+                    "findings": 0, "hits": 0, "recall": None},
+        "clean": {"cases": len(clean), "skipped": 0, "answered": 0,
+                  "false_alarms": 0, "false_alarm_share": None},
+        "skipped": 0,
+        "calls": 0,
+        "errors": 0,
+        "host": None,
+        "tok_per_s": None,
+        "cases": [],
+    }
+    if dry_run:
+        for case in (*blocked, *clean):
+            report["cases"].append({
+                "experiment_id": case.experiment_id, "issue": case.issue,
+                "blocked": case.blocked, "branch": case.branch, "base": case.base,
+            })
+        return report
+
+    tok_rates: list[float] = []
+    hosts: set[str] = set()
+
+    def run_case(case: ReplayCase) -> None:
+        diff = rebuild_diff(repo_root, case.base, case.branch)
+        entry: dict[str, Any] = {
+            "experiment_id": case.experiment_id, "issue": case.issue,
+            "blocked": case.blocked, "branch": case.branch, "base": case.base,
+        }
+        report["cases"].append(entry)
+        if diff is None:
+            entry["skipped"] = True
+            report["skipped"] += 1
+            if case.blocked:
+                report["blocked"]["skipped"] += 1
+            else:
+                report["clean"]["skipped"] += 1
+            return
+        entry["diff_bytes"] = len(diff.encode("utf-8"))
+        started = time.monotonic()
+        try:
+            result = run_prompt("review_draft", _payload(prereview.prompt(diff, case.title)))
+        except Exception as exc:  # noqa: BLE001 - one failed call is an error, not a miss
+            report["errors"] += 1
+            entry["error"] = f"{type(exc).__name__}: {exc}"[:500]
+            return
+        elapsed = time.monotonic() - started
+        answer = str(getattr(result, "answer", "") or "")
+        host = str(getattr(result, "host", "") or "")
+        tok_s = _tok_per_s(answer, elapsed, result)
+        report["calls"] += 1
+        if case.blocked:
+            report["blocked"]["answered"] += 1
+        else:
+            report["clean"]["answered"] += 1
+        if host:
+            hosts.add(host)
+        if tok_s is not None:
+            tok_rates.append(tok_s)
+        entry["host"] = host
+        entry["tok_per_s"] = tok_s
+        entry["answer"] = answer[:2000]
+        if case.blocked:
+            findings = prereview.paid_findings(case.reason)
+            outcome = prereview.match(answer, findings)
+            report["blocked"]["findings"] += len(findings)
+            report["blocked"]["hits"] += len(outcome.hit_findings)
+            entry["findings"] = len(findings)
+            entry["hits"] = len(outcome.hit_findings)
+            entry["hit_paths"] = sorted(outcome.hit_paths)
+        else:
+            claims = prereview.local_claims(answer)
+            false_alarm = bool(claims)
+            if false_alarm:
+                report["clean"]["false_alarms"] += 1
+            entry["false_alarm"] = false_alarm
+            entry["claims"] = [f"{f.path}: {f.text[:200]}" for f in claims]
+
+    for case in blocked:
+        run_case(case)
+    for case in clean:
+        run_case(case)
+
+    blocked_block = report["blocked"]
+    findings = blocked_block["findings"]
+    blocked_block["recall"] = (blocked_block["hits"] / findings) if findings else None
+    clean_block = report["clean"]
+    clean_block["false_alarm_share"] = (
+        clean_block["false_alarms"] / clean_block["answered"] if clean_block["answered"] else None
+    )
+    if hosts:
+        report["host"] = sorted(hosts)[0] if len(hosts) == 1 else ",".join(sorted(hosts))
+    if tok_rates:
+        report["tok_per_s"] = sum(tok_rates) / len(tok_rates)
+    return report
+
+
+def _default_mailbox_dir() -> str | None:
+    return os.environ.get("AGENT_MAILBOX_REPO_PATH") or None
+
+
+def make_run_prompt(via: str, mailbox_dir: str | None) -> Callable[[str, dict[str, Any]], Any]:
+    """The real model call for *via*: the home-GPU lane or the VM local model."""
+    if via == HOST_HOME_GPU:
+        if not mailbox_dir:
+            raise ValueError("--via home-gpu needs --mailbox-dir (or AGENT_MAILBOX_REPO_PATH)")
+
+        def ask(kind: str, payload: dict[str, Any]) -> Any:
+            return run_prompt(kind, payload, mailbox_dir=mailbox_dir, commit=False)
+
+        return ask
+
+    def ask(kind: str, payload: dict[str, Any]) -> Any:
+        text = run_local(
+            payload["prompt"], system=payload.get("system", ""),
+            max_tokens=payload.get("max_tokens", DEFAULT_MAX_TOKENS),
+        )
+        return LaneResult(kind, HOST_VM, text, payload["prompt"], None, None, False)
+
+    return ask
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="local_prereview_replay.py",
+        description="Replay review-blocked and merged experiments through the free local "
+        "pre-review (#1076, read-only).",
+    )
+    parser.add_argument("--limit", type=int, default=10, metavar="N",
+                        help="last N review-blocked plus N merged-without-block experiments "
+                        "(default: 10)")
+    parser.add_argument("--via", choices=(HOST_HOME_GPU, HOST_VM), default=HOST_HOME_GPU,
+                        help="home-gpu: the batch lane with VM fallback (default); "
+                        "vm: the VM local model directly")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="only list the cases; make no model call")
+    parser.add_argument("--db", default=DEFAULT_DB_PATH,
+                        help=f"run_store SQLite path (default: AGENT_DB_PATH or {DEFAULT_DB_PATH})")
+    parser.add_argument("--repo-root", default=str(ROOT),
+                        help="git checkout used to rebuild the diffs (default: this repo)")
+    parser.add_argument("--mailbox-dir", default=_default_mailbox_dir(),
+                        help="mailbox working copy for --via home-gpu "
+                        "(default: AGENT_MAILBOX_REPO_PATH)")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.limit < 1:
+        print("error: --limit must be a positive integer", file=sys.stderr)
+        return EXIT_ERROR
+    try:
+        blocked, clean = load_cases(args.db, args.limit)
+        # --dry-run only lists the cases, so it needs no model call (and no
+        # mailbox) at all.
+        ask = None if args.dry_run else make_run_prompt(args.via, args.mailbox_dir)
+    except (FileNotFoundError, sqlite3.Error, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    report = replay(blocked, clean, repo_root=args.repo_root,
+                    run_prompt=ask or (lambda kind, payload: None),
+                    dry_run=args.dry_run)
+    report["limit"] = args.limit
+    report["via"] = args.via
+    print(json.dumps(report, indent=2, default=str))
+    return EXIT_OK
+
+
+if __name__ == "__main__":
+    sys.exit(main())
