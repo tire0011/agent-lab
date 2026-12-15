@@ -306,8 +306,21 @@ def run_local(
     ``runner(prompt, system=..., max_tokens=..., timeout_s=...)``; the default
     runner uses :class:`modules.llama_cpp_client.LlamaCppClient` against
     ``LOCAL_MODEL_URL``. Any failure is wrapped in :class:`LocalFallbackError`.
+    Inside a running event loop this raises :class:`LaneError`; await the
+    async API instead.
     """
+    _require_no_running_loop("run_local")
     return asyncio.run(_async_local(prompt, system, max_tokens, runner, timeout_s))
+
+
+def _require_no_running_loop(name: str) -> None:
+    """Refuse a sync entry point inside a running loop, before any coroutine
+    is created (``asyncio.run`` would raise and leak an unawaited coroutine)."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    raise LaneError(f"{name} called inside a running event loop; await async_run_prompt")
 
 
 async def _async_local(prompt, system, max_tokens, runner, timeout_s=None) -> str:
@@ -402,7 +415,9 @@ def run_prompt(
     now: datetime | None = None,
     job_id: str | None = None,
 ) -> LaneResult:
-    """Synchronous entry point. In an event loop await async_run_prompt instead."""
+    """Synchronous entry point. In an event loop await async_run_prompt instead
+    (calling this from a running loop raises :class:`LaneError`)."""
+    _require_no_running_loop("run_prompt")
     return asyncio.run(async_run_prompt(
         kind, payload, mailbox_dir=mailbox_dir, wait_s=wait_s,
         poll_interval_s=poll_interval_s, deadline_s=deadline_s, db=db, commit=commit,

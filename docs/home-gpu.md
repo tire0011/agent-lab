@@ -258,6 +258,23 @@ default 600 s) whenever home-gpu is off - flag unset, mailbox missing, the PC
 counting as off, or the wait timing out. The result records the host
 (`home-gpu` or `vm`) and whether it timed out.
 
+- **Async entry point** - `async_run_prompt` is the review runner for async
+  callers: it polls with `asyncio.sleep`, does file and Git work in threads and
+  awaits the VM fallback, so it never blocks the event loop. `run_prompt` is
+  its sync wrapper; called inside a running event loop it raises `LaneError`.
+- **Usable replies only** - a reply counts only with `status: done`, a model,
+  valid metrics and a non-blank body; a failed or partially written reply is
+  ignored and the VM fallback runs.
+- **Failures** - operational errors (PC-off check, write, commit/push, outbox
+  scan) fall back to the VM; argument and payload errors (`LaneError`,
+  `PayloadRejected`) raise and run nothing. A failing VM model raises
+  `LocalFallbackError`.
+- **Retries** - pass a stable `job_id` to resume after a crash, timeout or
+  cancellation: an existing inbox file is reused byte-identically (its original
+  deadline kept), a missing commit or push is completed, a conflicting prompt
+  under the same id is rejected, and a late answer in `outbox/` is returned.
+  A damaged inbox file under that id is never overwritten (VM fallback).
+
 ## Environment variables read by `modules/home_gpu`
 
 | Variable | Default | Meaning |
