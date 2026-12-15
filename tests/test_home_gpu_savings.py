@@ -287,3 +287,108 @@ def test_default_savings_log_path(monkeypatch, tmp_path):
     explicit = tmp_path / "elsewhere.jsonl"
     monkeypatch.setenv(savings.ENV_SAVINGS_LOG, str(explicit))
     assert savings.default_savings_log_path() == explicit
+
+
+def test_collect_precedence_and_replay(stocked_mailbox):
+    usage = stocked_mailbox / "usage.jsonl"
+    row = {"prompt_tokens": 10, "completion_tokens": 5, "seconds": 1}
+    rows = [
+        dict(row, job_id=f" {JOB_A} ", host=HOST_VM),
+        dict(row, job_id=JOB_A, prompt_tokens=999),
+        row, dict(row, job_id=None), dict(row, job_id=""), dict(row, job_id=" "), dict(row, job_id=" "),
+    ]
+    usage.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    db = sqlite3.connect(":memory:")
+    db.execute("""CREATE TABLE home_gpu_jobs
+        (job_id, kind, status, model, prompt_tokens, completion_tokens, seconds, host)""")
+    db.executemany(
+        "INSERT INTO home_gpu_jobs VALUES (?, 'review_draft', 'answered', 'm', 10, 5, 1, ?)",
+        [(job, HOST_VM) for job in (JOB_A, JOB_B, "db-only")],
+    )
+    sources = dict(log_path=usage, mailbox_dir=stocked_mailbox, db=db)
+    records = savings.collect_usage(**sources)
+    assert len(records) == 8
+    assert records[0].host == HOST_VM and records[0].total_tokens == 15
+    assert records[-2].job_id == JOB_B and records[-2].host == HOST_HOME_GPU
+    assert records[-1].source == "db" and records[-1].host == HOST_VM
+    path = stocked_mailbox / "snapshots.jsonl"
+    reports = [savings.build_report(**sources, now=NOW, savings_log=path) for _ in range(2)]
+    db.close()
+    assert reports[0] == reports[1]
+    assert reports[0]["saved_tokens"] == 2_250_000 + 7 * 15
+    assert reports[0]["saved_cost"] == pytest.approx(7.5 + 7 * 0.000075)
+    assert [json.loads(line) for line in path.read_text().splitlines()] == reports
+
+
+def test_legacy_read_only_db_skips_incomplete_answers():
+    db = sqlite3.connect(":memory:")
+    assert savings.load_usage_from_db(db) == []
+    db.execute("""CREATE TABLE home_gpu_jobs
+        (job_id, kind, status, submitted_at, model, prompt_tokens, completion_tokens, seconds)""")
+    db.executemany(
+        "INSERT INTO home_gpu_jobs VALUES (?, 'code_draft', 'answered', 1, 'm', 20, ?, 1)",
+        [(JOB_A, None), (JOB_B, 5)],
+    )
+    db.execute("PRAGMA query_only = ON")
+    assert savings.load_usage_from_db(db) == [
+        savings.LaneUsage("code_draft", HOST_HOME_GPU, "m", 20, 5, 1, JOB_B, "db")
+    ]
+    db.close()
+
+
+def test_default_append_only_without_sources(tmp_path, monkeypatch):
+    path = tmp_path / "default.jsonl"
+    monkeypatch.setenv(savings.ENV_SAVINGS_LOG, str(path))
+    report = savings.build_report(now=NOW)
+    savings.build_report(mailbox_dir=tmp_path, now=NOW)
+    savings.build_report(savings_log=tmp_path / "override.jsonl", now=NOW)
+    assert json.loads(path.read_text()) == report
+    assert report["jobs"] == 0
+
+
+def test_interrupted_inputs_preserve_valid_jobs(mailbox):
+    path = mailbox / "usage.jsonl"
+    good = dict(prompt_tokens=5, completion_tokens=1, seconds=2, job_id=JOB_A)
+    path.write_bytes(json.dumps(good).encode() + b'\n{"job_id":"\xe2\x82')
+    reply = mailbox / "outbox" / "partial.md"
+    complete = _reply(JOB_B, prompt=3, completion=2)
+    reply.write_text(complete.split("draft text")[0])
+    sources = dict(log_path=path, mailbox_dir=mailbox)
+    assert savings.build_report(**sources)["saved_tokens"] == 6
+    reply.write_text(complete)
+    assert savings.build_report(**sources)["saved_tokens"] == 11
+
+
+@pytest.mark.parametrize("tail", [b'{"jobs":', b'{"jobs":1}'])
+def test_retry_after_interrupted_append(tmp_path, tail):
+    path = tmp_path / "snapshots.jsonl"
+    path.write_bytes(b'{"jobs":2}\n' + tail)
+    report = savings.build_report(savings_log=path, now=NOW)
+    previous = [{"jobs": 2}]
+    if tail.endswith(b"}"):
+        previous.append({"jobs": 1})
+    assert [json.loads(line) for line in path.read_bytes().splitlines()] == previous + [report]
+
+
+def test_database_failure_does_not_publish_partial_snapshot(stocked_mailbox):
+    path = stocked_mailbox / "snapshots.jsonl"
+    db = sqlite3.connect(":memory:")
+    db.close()
+    with pytest.raises(sqlite3.ProgrammingError):
+        savings.build_report(mailbox_dir=stocked_mailbox, db=db, savings_log=path)
+    assert not path.exists()
+
+
+def test_failed_append_is_reported_and_retry_succeeds(stocked_mailbox, caplog):
+    directory = stocked_mailbox / "logs"
+    directory.write_text("blocked")
+    path = directory / "savings.jsonl"
+    with caplog.at_level(logging.INFO, logger=savings.logger.name):
+        with pytest.raises(OSError):
+            savings.build_report(mailbox_dir=stocked_mailbox, savings_log=path)
+        assert not caplog.records
+        directory.unlink()
+        report = savings.build_report(mailbox_dir=stocked_mailbox, savings_log=path)
+    assert json.loads(path.read_text()) == report
+    assert report["jobs"] == 2
+    assert len(caplog.records) == 1

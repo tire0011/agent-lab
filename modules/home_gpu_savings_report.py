@@ -36,6 +36,7 @@ import json
 import logging
 import math
 import os
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -55,7 +56,7 @@ DEFAULT_INPUT_PRICE_PER_MILLION = 2.50
 DEFAULT_OUTPUT_PRICE_PER_MILLION = 10.00
 DEFAULT_CURRENCY = "USD"
 
-#: Where :func:`append_report_log` writes when no path is given.
+#: Where :func:`build_report` writes when no path is given.
 ENV_SAVINGS_LOG = "NEXUS_HOME_GPU_SAVINGS_LOG"
 SAVINGS_LOG_NAME = "home-gpu-savings.jsonl"
 _DEFAULT_DB_PATH = "/var/lib/nexus/agent.db"
@@ -103,7 +104,9 @@ class LaneUsage:
         kind = data.get("kind", UNKNOWN_KIND)
         host = data.get("host", HOST_HOME_GPU)
         model = data.get("model", "")
-        job_id = data.get("job_id", "")
+        job_id = data.get("job_id")
+        if job_id is None:
+            job_id = ""
         source = data.get("source", "")
         for name, value in (("kind", kind), ("host", host), ("model", model),
                             ("job_id", job_id), ("source", source)):
@@ -115,7 +118,7 @@ class LaneUsage:
             prompt_tokens = int(data["prompt_tokens"])
             completion_tokens = int(data["completion_tokens"])
             seconds = float(data["seconds"])
-        except (KeyError, TypeError, ValueError) as exc:
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
             raise ValueError(f"usage record needs numeric prompt_tokens/completion_tokens/seconds: {exc}") from None
         if prompt_tokens < 0 or completion_tokens < 0:
             raise ValueError("usage record tokens must be non-negative")
@@ -176,14 +179,14 @@ def load_usage_from_log(path: Path | str) -> list[LaneUsage]:
     """
     records: list[LaneUsage] = []
     try:
-        lines = Path(path).read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeDecodeError):
+        lines = Path(path).read_bytes().splitlines()
+    except OSError:
         return []
     for number, line in enumerate(lines, start=1):
         if not line.strip():
             continue
         try:
-            records.append(LaneUsage.from_dict(json.loads(line)))
+            records.append(LaneUsage.from_dict(json.loads(line.decode("utf-8"))))
         except (ValueError, TypeError) as exc:
             logger.warning("Skipping malformed usage log line %s:%d (%s)", path, number, exc)
     return records
@@ -246,19 +249,19 @@ def load_usage_from_db(db: Any) -> list[LaneUsage]:
     Rows written before the ``host`` column existed read as ``home-gpu``.
     A missing table reads as an empty list (safe on a read-only connection).
     """
-    import sqlite3
-
-    try:
-        rows = db.execute(
-            """
-            SELECT job_id, kind, model, prompt_tokens, completion_tokens, seconds, host
-            FROM home_gpu_jobs
-            WHERE status = 'answered'
-            ORDER BY submitted_at, job_id
-            """
-        ).fetchall()
-    except sqlite3.Error:
+    columns = {row[1] for row in db.execute("PRAGMA table_info(home_gpu_jobs)")}
+    if not columns:
         return []
+    host_column = "host" if "host" in columns else "NULL"
+    order = "submitted_at, job_id" if "submitted_at" in columns else "job_id"
+    rows = db.execute(
+        f"""
+        SELECT job_id, kind, model, prompt_tokens, completion_tokens, seconds, {host_column}
+        FROM home_gpu_jobs
+        WHERE status = 'answered'
+        ORDER BY {order}
+        """
+    )
     records: list[LaneUsage] = []
     for job_id, kind, model, prompt, completion, seconds, host in rows:
         try:
@@ -283,7 +286,10 @@ def collect_usage(
     log_path: Path | str | None = None,
     db: Any = None,
 ) -> list[LaneUsage]:
-    """Concatenate the usage records of the given sources, in that order."""
+    """First valid record per trimmed job ID wins, in JSONL, mailbox, DB order.
+
+    Keep every anonymous record because identical metrics do not imply a retry.
+    """
     records: list[LaneUsage] = []
     if log_path is not None:
         records.extend(load_usage_from_log(log_path))
@@ -291,7 +297,16 @@ def collect_usage(
         records.extend(load_usage_from_outbox(mailbox_dir))
     if db is not None:
         records.extend(load_usage_from_db(db))
-    return records
+    unique = []
+    seen: set[str] = set()
+    for record in records:
+        job_id = record.job_id.strip()
+        if job_id:
+            if job_id in seen:
+                continue
+            seen.add(job_id)
+        unique.append(record)
+    return unique
 
 
 # --- report --------------------------------------------------------------------
@@ -421,10 +436,30 @@ def log_report(report: dict[str, Any], *, log: logging.Logger | None = None) -> 
 
 def append_report_log(path: Path | str, report: dict[str, Any]) -> Path:
     """Append *report* as one JSON line to the savings log; returns the path."""
+    import fcntl
+
+    payload = (json.dumps(report, sort_keys=True, allow_nan=False) + "\n").encode()
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    with target.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(report, sort_keys=True) + "\n")
+    with target.open("a+b") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        end = handle.seek(0, os.SEEK_END)
+        if end:
+            handle.seek(end - 1)
+            if handle.read(1) != b"\n":
+                # Only scan on recovery. Preserve a complete last snapshot
+                # whose newline was lost, discard a torn JSON fragment.
+                handle.seek(0)
+                line = deque(handle, maxlen=1)[0]
+                try:
+                    json.loads(line)
+                except ValueError:
+                    handle.truncate(end - len(line))
+                else:
+                    handle.write(b"\n")
+        handle.write(payload)
+        handle.flush()
+        os.fsync(handle.fileno())
     return target
 
 
@@ -441,8 +476,10 @@ def build_report(
 ) -> dict[str, Any]:
     """Collect usage from the given sources, generate, log and optionally append.
 
-    With *savings_log* (default: :func:`default_savings_log_path` only when no
-    source is given at all) the report is appended to the durable savings log.
+    An explicit savings_log always receives one snapshot per call. With no
+    sources and no path, append an empty snapshot to default_savings_log_path().
+    With explicit sources and no path, only emit the structured application log.
+    Snapshots are independent and should never be summed across runs.
     """
     records = collect_usage(mailbox_dir=mailbox_dir, log_path=log_path, db=db)
     report = generate_report(
@@ -451,9 +488,11 @@ def build_report(
         output_price_per_million=output_price_per_million,
         currency=currency,
     )
-    log_report(report)
+    if savings_log is None and mailbox_dir is None and log_path is None and db is None:
+        savings_log = default_savings_log_path()
     if savings_log is not None:
         append_report_log(savings_log, report)
+    log_report(report)
     return report
 
 
