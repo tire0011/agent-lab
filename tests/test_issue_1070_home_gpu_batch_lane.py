@@ -3,6 +3,7 @@ parsing, timeout handling and the VM local model fallback."""
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import sqlite3
@@ -333,3 +334,158 @@ def test_run_local_wraps_failures(monkeypatch):
 
     with pytest.raises(lane.LocalFallbackError, match="server down"):
         lane.run_local("p", runner=boom)
+
+
+@pytest.mark.parametrize("reply", [
+    _reply().replace("status: done", "status: failed"),
+    _reply().replace("status: done", "status: running"),
+    _reply(answer=""), _reply(answer=" \t "),
+])
+def test_unusable_reply_falls_back(reply, mailbox, enabled, no_git):
+    assert lane.parse_reply(reply) is None
+    (mailbox / "outbox/r.md").write_text(reply)
+    result = lane.run_prompt("review_draft", PAYLOAD, mailbox_dir=mailbox,
+                             job_id=JOB_ID, wait_s=0, runner=lambda *a, **k: "local")
+    assert result.host == lane.HOST_VM and result.timed_out
+
+
+@pytest.mark.parametrize("target, name, error", [
+    (lane.home_gpu_fallback, "pc_is_off", sqlite3.OperationalError("locked")),
+    (home_gpu_jobs, "submit_job", home_gpu_jobs.HomeGpuJobError("offline")),
+    (mailbox_core, "_atomic_write", OSError("disk full")),
+    (lane, "find_answer", PermissionError("outbox")),
+])
+def test_operational_failure(target, name, error, mailbox, enabled, no_git, monkeypatch):
+    def fail(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(target, name, fail)
+    calls = []
+    result = lane.run_prompt(
+        "review_draft", PAYLOAD, mailbox_dir=mailbox, job_id=JOB_ID,
+        db=object() if name == "pc_is_off" else None,
+        runner=lambda prompt, **kw: calls.append(prompt) or "local",
+    )
+    assert calls == [PAYLOAD["prompt"]]
+    assert result.host == lane.HOST_VM and not result.timed_out
+    assert result.job_id == (None if name == "pc_is_off" else JOB_ID)
+
+
+@pytest.mark.parametrize("options", [
+    {"deadline_s": 0}, {"job_id": "../bad"}, {"wait_s": float("nan")},
+    {"poll_interval_s": 0}, {"commit": "false"},
+])
+def test_validation_never_falls_back(options, enabled, mailbox, no_git):
+    with pytest.raises(lane.LaneError):
+        lane.run_prompt("review_draft", PAYLOAD, mailbox_dir=mailbox,
+                        runner=lambda *a, **k: pytest.fail("unexpected VM"), **options)
+    assert not list((mailbox / "inbox").iterdir())
+
+
+def test_unsafe_prompt_never_published_or_run(enabled, mailbox, no_git):
+    with pytest.raises(home_gpu_jobs.PayloadRejected):
+        lane.run_prompt("code_draft", {"prompt": "../private"}, mailbox_dir=mailbox,
+                        runner=lambda *a, **k: pytest.fail("unexpected VM"))
+    assert not list((mailbox / "inbox").iterdir())
+
+
+@pytest.mark.parametrize("failure", ["commit", "push", "crash"])
+def test_retry_partial_publish(failure, enabled, mailbox, no_git, monkeypatch):
+    from types import SimpleNamespace
+
+    commits = []
+
+    def commit(*args):
+        commits.append(args)
+        if len(commits) == 1 and failure == "crash":
+            raise SystemExit
+        return len(commits) > 1 or failure != "commit"
+
+    monkeypatch.setattr(mailbox_core, "git_add_and_commit", commit)
+    monkeypatch.setattr(mailbox_core, "git_push", lambda repo: failure != "push")
+    opts = dict(mailbox_dir=mailbox, runner=lambda *a, **k: "vm", wait_s=0)
+    if failure == "crash":
+        with pytest.raises(SystemExit):
+            lane.run_prompt("code_draft", PAYLOAD, job_id=JOB_ID, **opts)
+        job_id = JOB_ID
+    else:
+        first = lane.run_prompt("code_draft", PAYLOAD, **opts)
+        assert first.host == lane.HOST_VM and not first.timed_out
+        job_id = first.job_id
+    path = mailbox / "inbox" / f"{job_id}.md"
+    original = path.read_bytes()
+    monkeypatch.setattr(mailbox_core, "_git", lambda *a: SimpleNamespace(
+        stdout="" if failure == "push" else "?? inbox/job.md"))
+    monkeypatch.setattr(mailbox_core, "git_push", lambda repo: True)
+    (mailbox / "outbox/r.md").write_text(_reply(job_id))
+    retry = lane.run_prompt("code_draft", PAYLOAD, job_id=job_id, deadline_s=20, **opts)
+    assert retry.host == lane.HOST_HOME_GPU
+    assert len(commits) == (1 if failure == "push" else 2)
+    with pytest.raises(lane.LaneError):
+        lane.run_prompt("code_draft", {"prompt": "different"}, job_id=job_id, **opts)
+    assert list(path.parent.iterdir()) == [path]
+    assert path.read_bytes() == original
+
+
+@pytest.mark.asyncio
+async def test_async_review_cancel_and_resume(enabled, mailbox, no_git, monkeypatch):
+    loop = asyncio.get_running_loop()
+    scanned = asyncio.Event()
+    real_find = lane.find_answer
+
+    def scan(*args):
+        answer = real_find(*args)
+        loop.call_soon_threadsafe(scanned.set)
+        return answer
+
+    monkeypatch.setattr(lane, "find_answer", scan)
+    opts = dict(mailbox_dir=mailbox, job_id=JOB_ID, commit=False, wait_s=2,
+                runner=lambda *a, **k: pytest.fail("unexpected VM"))
+    task = asyncio.create_task(lane.async_run_prompt("review_draft", PAYLOAD, **opts))
+    await asyncio.wait_for(scanned.wait(), 1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    scanned.clear()
+    task = asyncio.create_task(lane.async_run_prompt(
+        "review_draft", PAYLOAD, poll_interval_s=0.01, **opts))
+    await asyncio.wait_for(scanned.wait(), 1)
+    (mailbox / "outbox/r.md").write_text(_reply())
+    result = await task
+    assert result.host == lane.HOST_HOME_GPU and result.job_id == JOB_ID
+    assert len(list((mailbox / "inbox").iterdir())) == 1
+
+
+@pytest.mark.asyncio
+async def test_async_default_vm_fallback(mailbox, monkeypatch):
+    from modules.llama_cpp_client import LlamaCppClient
+
+    async def complete(self, prompt, **kwargs):
+        await asyncio.sleep(0)
+        return "reviewed " + prompt
+
+    monkeypatch.delenv("NEXUS_HOME_GPU", raising=False)
+    monkeypatch.setattr(LlamaCppClient, "complete", complete)
+    result = await lane.async_run_prompt("review_draft", PAYLOAD, mailbox_dir=mailbox)
+    assert result.host == lane.HOST_VM
+    assert result.answer == "reviewed " + PAYLOAD["prompt"]
+
+
+@pytest.mark.asyncio
+async def test_concurrent_duplicate_writes_once(enabled, mailbox, no_git, monkeypatch):
+    writes = []
+    write = mailbox_core._atomic_write
+
+    def record(path, content):
+        writes.append(path)
+        write(path, content)
+
+    monkeypatch.setattr(mailbox_core, "_atomic_write", record)
+    (mailbox / "outbox/r.md").write_text(_reply())
+    results = await asyncio.gather(*(
+        lane.async_run_prompt("code_draft", PAYLOAD, mailbox_dir=mailbox,
+                              job_id=JOB_ID, commit=False, wait_s=0)
+        for _ in range(2)
+    ))
+    assert all(result.host == lane.HOST_HOME_GPU for result in results)
+    assert writes == [mailbox / "inbox" / f"{JOB_ID}.md"]

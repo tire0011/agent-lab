@@ -29,13 +29,15 @@ Environment variables:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import math
 import os
 import re
+import threading
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -120,7 +122,7 @@ def lane_wait_s() -> float:
 
 def lane_poll_s() -> float:
     """Outbox poll interval while waiting for an answer."""
-    return _env_float(ENV_POLL_S, DEFAULT_POLL_S, minimum=0.0)
+    return _env_float(ENV_POLL_S, DEFAULT_POLL_S, minimum=0.001)
 
 
 def lane_local_timeout_s() -> float:
@@ -164,7 +166,7 @@ def parse_reply(text: str, *, job_id: str | None = None) -> LaneAnswer | None:
 
     Returns ``None`` for anything that is not a usable home-GPU reply: no
     front matter, no ``reply_to`` (``in_reply_to`` is not used), a malformed
-    job id, a different job than *job_id*, missing ``status``/``model``,
+    job id, a different job than *job_id*, unfinished status, missing model or empty body,
     non-numeric metrics, or an answer over ``MAX_ANSWER_BYTES``.
     """
     try:
@@ -176,7 +178,7 @@ def parse_reply(text: str, *, job_id: str | None = None) -> LaneAnswer | None:
         return None
     if job_id is not None and reply_to != job_id:
         return None
-    if not meta.get("status") or not meta.get("model"):
+    if meta.get("status") != "done" or not meta.get("model") or not body.strip():
         return None
     try:
         prompt_tokens = int(meta["prompt_tokens"])
@@ -242,32 +244,52 @@ def wait_for_answer(
     """Poll the outbox for an answer to *job_id* until *timeout_s* elapses.
 
     Returns the answer, or ``None`` on timeout. The outbox is checked once
-    before any sleeping, so ``timeout_s <= 0`` is a single non-blocking
+    before any sleeping, so ``timeout_s == 0`` is a single non-blocking
     check. *sleep* and *clock* are injectable for tests.
     """
-    if not _JOB_ID.fullmatch(job_id):
-        raise LaneError(f"job_id must be plain [A-Za-z0-9-], got {job_id!r}")
-    start = clock()
+    _validate_wait(job_id, timeout_s, poll_interval_s)
+    end = clock() + timeout_s
     while True:
         answer = find_answer(mailbox_dir, job_id)
-        if answer is not None:
+        remaining = end - clock()
+        if answer is not None or remaining <= 0:
             return answer
-        remaining = timeout_s - (clock() - start)
-        if remaining <= 0:
-            return None
         sleep(min(poll_interval_s, remaining))
 
 
-def _default_local_runner(
+def _validate_wait(job_id: str, timeout: float, interval: float) -> None:
+    if not isinstance(job_id, str) or not _JOB_ID.fullmatch(job_id):
+        raise LaneError("invalid job_id")
+    for value in (timeout, interval):
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            raise LaneError("wait and poll interval must be finite numbers")
+    if timeout < 0 or interval <= 0:
+        raise LaneError("wait must be non-negative and poll interval positive")
+
+
+async def _wait(repo, job_id, timeout, interval, sleep, clock) -> LaneAnswer | None:
+    _validate_wait(job_id, timeout, interval)
+    end = clock() + timeout
+    while True:
+        answer = await asyncio.to_thread(find_answer, repo, job_id)
+        remaining = end - clock()
+        if answer is not None or remaining <= 0:
+            return answer
+        delay = min(interval, remaining)
+        if sleep is None:
+            await asyncio.sleep(delay)
+        else:
+            await asyncio.to_thread(sleep, delay)
+
+
+async def _default_local_runner(
     prompt: str, *, system: str, max_tokens: int, timeout_s: float
 ) -> str:
     """Run *prompt* on the VM's local model via ``LlamaCppClient``."""
     from modules.llama_cpp_client import LlamaCppClient
 
     client = LlamaCppClient(timeout=timeout_s)
-    return asyncio.run(
-        client.complete(prompt, system=system, temperature=0.0, max_tokens=max_tokens)
-    )
+    return await client.complete(prompt, system=system, temperature=0.0, max_tokens=max_tokens)
 
 
 def run_local(
@@ -285,11 +307,20 @@ def run_local(
     runner uses :class:`modules.llama_cpp_client.LlamaCppClient` against
     ``LOCAL_MODEL_URL``. Any failure is wrapped in :class:`LocalFallbackError`.
     """
+    return asyncio.run(_async_local(prompt, system, max_tokens, runner, timeout_s))
+
+
+async def _async_local(prompt, system, max_tokens, runner, timeout_s=None) -> str:
     if timeout_s is None:
         timeout_s = lane_local_timeout_s()
-    call = runner or _default_local_runner
     try:
-        return str(call(prompt, system=system, max_tokens=max_tokens, timeout_s=timeout_s))
+        if runner is None:
+            return await _default_local_runner(
+                prompt, system=system, max_tokens=max_tokens, timeout_s=timeout_s
+            )
+        return str(await asyncio.to_thread(
+            runner, prompt, system=system, max_tokens=max_tokens, timeout_s=timeout_s
+        ))
     except LocalFallbackError:
         raise
     except Exception as exc:
@@ -314,6 +345,47 @@ def _unpack_payload(payload: Any) -> tuple[str, str, int]:
     return prompt, system, max_tokens
 
 
+# The mailbox Git index is shared by concurrent reviews. Keep the existence
+# check, atomic write and publication together, without locking during polling.
+_publish_lock = threading.Lock()
+
+
+def _publish(repo, kind, payload, deadline_s, commit, job_id, now) -> bool:
+    with _publish_lock:
+        return _publish_locked(repo, kind, payload, deadline_s, commit, job_id, now)
+
+
+def _publish_locked(repo, kind, payload, deadline_s, commit, job_id, now) -> bool:
+    """Retry the exact original file after a crash, including its deadline."""
+    path = repo / "inbox" / f"{job_id}.md"
+    if path.is_symlink():
+        raise LaneError("unsafe inbox path")
+    if path.exists():
+        original = path.read_text(encoding="utf-8")
+        meta, _ = mailbox_core.parse_front_matter(original)
+        digest = hashlib.sha256(home_gpu_jobs.payload_body(payload).encode()).hexdigest()
+        expected = serialize_message(
+            kind, payload, job_id=job_id, deadline=meta["deadline"], input_sha256=digest
+        )
+        if original != expected:
+            raise LaneError("job_id already belongs to a different request")
+        if not commit:
+            return True
+        # A previous commit may have succeeded before push failed. Avoid
+        # treating an empty commit as a failed retry.
+        status = mailbox_core._git(["status", "--porcelain", "--", str(path.relative_to(repo))], repo)
+        if status.stdout.strip():
+            message = f"home-gpu: submit {kind} job [{job_id}]"
+            if not mailbox_core.git_add_and_commit(repo, [path], message):
+                return False
+        return mailbox_core.git_push(repo)
+
+    submitted = home_gpu_jobs.submit_job(
+        kind, payload, deadline_s, mailbox_dir=repo, commit=commit, job_id=job_id, now=now,
+    )
+    return not commit or submitted.pushed
+
+
 def run_prompt(
     kind: str,
     payload: Any,
@@ -330,6 +402,30 @@ def run_prompt(
     now: datetime | None = None,
     job_id: str | None = None,
 ) -> LaneResult:
+    """Synchronous entry point. In an event loop await async_run_prompt instead."""
+    return asyncio.run(async_run_prompt(
+        kind, payload, mailbox_dir=mailbox_dir, wait_s=wait_s,
+        poll_interval_s=poll_interval_s, deadline_s=deadline_s, db=db, commit=commit,
+        runner=runner, sleep=sleep, clock=clock, now=now, job_id=job_id,
+    ))
+
+
+async def async_run_prompt(
+    kind: str,
+    payload: Any,
+    *,
+    mailbox_dir: Path | str,
+    wait_s: float | None = None,
+    poll_interval_s: float | None = None,
+    deadline_s: int = home_gpu_jobs.DEFAULT_DEADLINE_S,
+    db: Any = None,
+    commit: bool = True,
+    runner: Callable[..., str] | None = None,
+    sleep: Callable[[float], None] | None = None,
+    clock: Callable[[], float] = time.monotonic,
+    now: datetime | None = None,
+    job_id: str | None = None,
+) -> LaneResult:
     """Run one draft/review prompt through the home-GPU lane, with VM fallback.
 
     When home-gpu is on (``NEXUS_HOME_GPU=1``, the mailbox working copy exists
@@ -338,11 +434,15 @@ def run_prompt(
     polled for the answer for up to *wait_s* seconds. Any other case - home-gpu
     off, the PC off, or a timeout - falls back to the VM local model at once.
 
+    Supply a persistent, unique job_id to resume after cancellation or a crash.
+    Publication already in progress may finish after cancellation. Reusing the
+    ID preserves the existing inbox file and rejects conflicting prompts.
+
     Returns a :class:`LaneResult` with ``host`` ``home-gpu`` or ``vm``;
     ``timed_out`` is true when a job was submitted but no answer arrived in
     time. A failing local fallback raises :class:`LocalFallbackError`.
     """
-    if kind not in LANE_KINDS:
+    if not isinstance(kind, str) or kind not in LANE_KINDS:
         raise LaneError(
             f"lane kind must be one of {', '.join(sorted(LANE_KINDS))}, got {kind!r}"
         )
@@ -354,65 +454,44 @@ def run_prompt(
     if now is None:
         now = datetime.now(timezone.utc)
 
-    submitted: home_gpu_jobs.SubmittedJob | None = None
-    if home_gpu_jobs.home_gpu_enabled():
-        repo = Path(mailbox_dir)
-        pc_off = db is not None and home_gpu_fallback.pc_is_off(db, now)
-        if repo.is_dir() and not pc_off:
-            submitted = home_gpu_jobs.submit_job(
-                kind,
-                payload,
-                deadline_s,
-                mailbox_dir=repo,
-                commit=commit,
-                job_id=job_id,
-                now=now,
-            )
-            logger.info("home-gpu lane submitted job_id=%s kind=%s", submitted.job_id, kind)
-        else:
-            logger.info(
-                "home-gpu lane not submitting (mailbox missing=%s pc_off=%s); using VM local",
-                not repo.is_dir(),
-                pc_off,
-            )
+    # Supply a stable job_id before starting for crash recovery. Even if
+    # publication fails halfway, the VM result carries the attempted ID.
+    repo = Path(mailbox_dir)
+    if isinstance(deadline_s, bool) or not isinstance(deadline_s, int) or deadline_s <= 0:
+        raise LaneError("deadline_s must be a positive integer")
+    if not isinstance(now, datetime):
+        raise LaneError("now must be a datetime")
+    try:
+        now + timedelta(seconds=deadline_s)
+    except OverflowError as exc:
+        raise LaneError("deadline out of range") from exc
+    if not isinstance(commit, bool):
+        raise LaneError("commit must be a boolean")
+    if job_id is None:
+        job_id = home_gpu_jobs._new_job_id(now)
+    _validate_wait(job_id, wait_s, poll_interval_s)
+    home_gpu_jobs.check_payload(payload)
 
+    attempted = None
     timed_out = False
-    if submitted is not None:
-        answer = wait_for_answer(
-            mailbox_dir,
-            submitted.job_id,
-            timeout_s=wait_s,
-            poll_interval_s=poll_interval_s,
-            sleep=sleep,
-            clock=clock,
-        )
-        if answer is not None:
-            logger.info(
-                "home-gpu lane answered job_id=%s model=%s file=%s",
-                answer.job_id, answer.model, answer.file_name,
+    try:
+        # Keep caller-owned SQLite connections on their creating thread.
+        if (home_gpu_jobs.home_gpu_enabled() and await asyncio.to_thread(repo.is_dir)
+                and (db is None or not home_gpu_fallback.pc_is_off(db, now))):
+            attempted = job_id
+            published = await asyncio.to_thread(
+                _publish, repo, kind, payload, deadline_s, commit, job_id, now
             )
-            return LaneResult(
-                kind=kind,
-                host=HOST_HOME_GPU,
-                answer=answer.answer,
-                prompt=prompt,
-                job_id=answer.job_id,
-                model=answer.model,
-                timed_out=False,
-            )
-        timed_out = True
-        logger.info(
-            "home-gpu lane timed out after %gs waiting for job_id=%s; using VM local",
-            wait_s, submitted.job_id,
-        )
+            if published:
+                answer = await _wait(repo, job_id, wait_s, poll_interval_s, sleep, clock)
+                if answer is not None:
+                    return LaneResult(kind, HOST_HOME_GPU, answer.answer, prompt,
+                                      job_id, answer.model, False)
+                timed_out = True
+    except (LaneError, home_gpu_jobs.PayloadRejected):
+        raise
+    except Exception as exc:
+        logger.warning("home-gpu unavailable job_id=%s (%s)", attempted, type(exc).__name__)
 
-    text = run_local(prompt, system=system, max_tokens=max_tokens, runner=runner)
-    return LaneResult(
-        kind=kind,
-        host=HOST_VM,
-        answer=text,
-        prompt=prompt,
-        job_id=submitted.job_id if submitted is not None else None,
-        model=None,
-        timed_out=timed_out,
-    )
+    text = await _async_local(prompt, system, max_tokens, runner)
+    return LaneResult(kind, HOST_VM, text, prompt, attempted, None, timed_out)
