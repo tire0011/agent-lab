@@ -244,6 +244,20 @@ default ~2.6 tok/s), i.e. the VM seconds those tokens would have taken. The
 block also reports `answered_jobs`, `completion_tokens`, `pc_seconds`,
 `total_jobs`, `expired_or_fallback_jobs` and `expired_or_fallback_share`.
 
+## 4. Local batch-queue client (#1070)
+
+`modules/home_gpu_batch_lane.py` is the local client side of the lane for
+pending draft-generation (`code_draft`) and review (`review_draft`) prompts.
+`run_prompt` serializes the prompt into the same `batch_job` message addressed
+`to: home-gpu` (via `modules.home_gpu.jobs.submit_job`), polls the mailbox
+`outbox/` for the reply (`reply_to` match, same reply contract as section 2)
+for up to `NEXUS_HOME_GPU_LANE_WAIT_S` (default 300 s, poll interval
+`NEXUS_HOME_GPU_LANE_POLL_S`, default 5 s), and falls back to the VM local
+model (`LlamaCppClient`, timeout `NEXUS_HOME_GPU_LANE_LOCAL_TIMEOUT_S`,
+default 600 s) whenever home-gpu is off - flag unset, mailbox missing, the PC
+counting as off, or the wait timing out. The result records the host
+(`home-gpu` or `vm`) and whether it timed out.
+
 ## Environment variables read by `modules/home_gpu`
 
 | Variable | Default | Meaning |
