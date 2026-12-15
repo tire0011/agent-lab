@@ -326,6 +326,46 @@ def test_run_prompt_rejects_bad_kind_and_payload(mailbox):
         lane.run_prompt("code_draft", ["not", "a", "dict"], mailbox_dir=mailbox)
 
 
+@pytest.mark.asyncio
+async def test_run_prompt_inside_event_loop_raises_clear_error(enabled, mailbox, no_git):
+    """run_prompt from a running loop raises LaneError pointing at async_run_prompt."""
+    runner_calls = []
+
+    def runner(*_args, **_kwargs):  # pragma: no cover - must not run
+        runner_calls.append(1)
+        raise AssertionError("VM fallback must not run")
+
+    with pytest.raises(lane.LaneError, match="async_run_prompt"):
+        lane.run_prompt(
+            "code_draft", PAYLOAD, mailbox_dir=mailbox, job_id=JOB_ID,
+            wait_s=0, runner=runner,
+        )
+    assert runner_calls == []
+    assert not list((mailbox / "inbox").iterdir())
+
+
+@pytest.mark.parametrize("hard_error", [SystemExit, KeyboardInterrupt])
+def test_base_exception_bypasses_vm_fallback(hard_error, enabled, mailbox, no_git, monkeypatch):
+    """A hard BaseException propagates and never falls back to the VM local model."""
+
+    def crash(*_args, **_kwargs):
+        raise hard_error
+
+    monkeypatch.setattr(mailbox_core, "git_add_and_commit", crash)
+    runner_calls = []
+
+    def runner(*_args, **_kwargs):  # pragma: no cover - must not run
+        runner_calls.append(1)
+        raise AssertionError("VM fallback must not run after a BaseException")
+
+    with pytest.raises(hard_error):
+        lane.run_prompt(
+            "code_draft", PAYLOAD, mailbox_dir=mailbox, job_id=JOB_ID,
+            wait_s=0, runner=runner,
+        )
+    assert runner_calls == []
+
+
 def test_run_local_wraps_failures(monkeypatch):
     monkeypatch.delenv("NEXUS_HOME_GPU", raising=False)
 
@@ -489,3 +529,29 @@ async def test_concurrent_duplicate_writes_once(enabled, mailbox, no_git, monkey
     ))
     assert all(result.host == lane.HOST_HOME_GPU for result in results)
     assert writes == [mailbox / "inbox" / f"{JOB_ID}.md"]
+
+
+def test_run_twice_same_job_id_is_idempotent(enabled, mailbox, no_git, monkeypatch):
+    """Running twice with the same job_id reuses the published job file and
+    the same outbox answer: one inbox file, unchanged bytes, no VM fallback."""
+    from types import SimpleNamespace
+
+    # Clean git status so the retry path skips re-committing the existing file.
+    monkeypatch.setattr(
+        mailbox_core, "_git", lambda *a, **k: SimpleNamespace(stdout="")
+    )
+    (mailbox / "outbox" / "r.md").write_text(_reply())
+    opts = dict(
+        mailbox_dir=mailbox, job_id=JOB_ID, wait_s=0,
+        runner=lambda *a, **k: pytest.fail("unexpected VM"),
+    )
+    first = lane.run_prompt("code_draft", PAYLOAD, **opts)
+    job_file = mailbox / "inbox" / f"{JOB_ID}.md"
+    original = job_file.read_bytes()
+    second = lane.run_prompt("code_draft", PAYLOAD, **opts)
+    assert first.host == second.host == lane.HOST_HOME_GPU
+    assert second.job_id == JOB_ID
+    assert second.answer == first.answer == "def hello(): return 'hi'"
+    assert second.timed_out is False
+    assert list((mailbox / "inbox").iterdir()) == [job_file]
+    assert job_file.read_bytes() == original

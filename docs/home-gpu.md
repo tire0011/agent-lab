@@ -258,6 +258,20 @@ default 600 s) whenever home-gpu is off - flag unset, mailbox missing, the PC
 counting as off, or the wait timing out. The result records the host
 (`home-gpu` or `vm`) and whether it timed out.
 
+**Sync vs async** - `run_prompt` is the synchronous entry point and wraps
+`asyncio.run`, so calling it from inside a running event loop raises
+`LaneError` with a message pointing at `await async_run_prompt(...)` instead of
+failing deep inside `asyncio.run`.
+
+**Crash and cancellation contract** - `async_run_prompt` catches only
+`Exception` around the home-gpu path. A hard `BaseException` (`SystemExit`,
+`KeyboardInterrupt`, and `asyncio.CancelledError` on cancellation) intentionally
+bypasses the VM fallback and propagates to the caller, so a crashed or
+interrupted run never silently produces a VM answer. Recovery is by `job_id`:
+re-running with the same `job_id` republishes the identical inbox file (finishing
+a partial commit/push) and picks up the next outbox reply, while a different
+prompt under the same `job_id` is rejected with `LaneError`.
+
 ## Environment variables read by `modules/home_gpu`
 
 | Variable | Default | Meaning |

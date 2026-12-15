@@ -402,7 +402,20 @@ def run_prompt(
     now: datetime | None = None,
     job_id: str | None = None,
 ) -> LaneResult:
-    """Synchronous entry point. In an event loop await async_run_prompt instead."""
+    """Synchronous entry point.
+
+    Raises :class:`LaneError` when called from a running event loop - await
+    :func:`async_run_prompt` there instead of letting ``asyncio.run`` fail.
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        pass
+    else:
+        raise LaneError(
+            "run_prompt cannot be called from a running event loop; "
+            "await async_run_prompt instead"
+        )
     return asyncio.run(async_run_prompt(
         kind, payload, mailbox_dir=mailbox_dir, wait_s=wait_s,
         poll_interval_s=poll_interval_s, deadline_s=deadline_s, db=db, commit=commit,
