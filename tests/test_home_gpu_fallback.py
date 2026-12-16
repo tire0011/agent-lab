@@ -1513,3 +1513,162 @@ def test_failover_makes_zero_paid_api_calls(mailbox, monkeypatch):
     # The fallback module holds no reference to the paid client machinery.
     assert not hasattr(hg_fallback, "build_openai_client")
     assert not any("agent_clients" in name for name in vars(hg_fallback))
+
+
+@pytest.fixture(autouse=True)
+def isolated_receipts(tmp_path, monkeypatch):
+    monkeypatch.setattr(hg_fallback, "_RECEIPTS", tmp_path / "vm.db")
+
+
+@pytest.mark.parametrize("state", ["disabled", "missing", "inactive", "simulation"])
+@pytest.mark.parametrize("extra", [
+    {"system": "API_KEY=" + "synthetic"},
+    {"prompt": "x" * jobs_module.MAX_PAYLOAD_BYTES},
+    {"metadata": ["../private"]},
+    {"prompt": "https://example.invalid/private"},
+])
+def test_rejected_local_payload(state, extra, enabled, mailbox, db, monkeypatch):
+    if state == "disabled":
+        monkeypatch.delenv("NEXUS_HOME_GPU")
+    elif state == "inactive":
+        _pc_off_setup(db)
+    elif state == "missing":
+        mailbox = mailbox / "gone"
+    payload = {**HG_PAYLOAD, **extra}
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("rejected payload reached inference")
+
+    with pytest.raises(jobs_module.PayloadRejected):
+        if state == "simulation":
+            asyncio.run(hg_fallback.simulate_local("code_draft", payload, runner=forbidden))
+        else:
+            hg_fallback.route_job("code_draft", payload, mailbox_dir=mailbox,
+                                  db=db, now=NOW, runner=forbidden, job_id=HG_JOB_ID)
+    assert not hg_fallback._RECEIPTS.exists()
+    assert not list(mailbox.glob("inbox/*.md"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["commit", "push", "timeout", "poll"])
+async def test_late_failover_once(failure, enabled, mailbox, monkeypatch, caplog):
+    from unittest.mock import AsyncMock, Mock
+    from modules.llama_cpp_client import LlamaCppClient
+
+    complete = AsyncMock(return_value="local")
+    monkeypatch.setattr(LlamaCppClient, "complete", complete)
+    commit = Mock(return_value=failure != "commit")
+    push = Mock(return_value=failure != "push")
+    monkeypatch.setattr(mailbox_core, "git_add_and_commit", commit)
+    monkeypatch.setattr(mailbox_core, "git_push", push)
+    monkeypatch.setattr(mailbox_core, "_git", Mock(return_value=Mock(stdout="")))
+    if failure == "poll":
+        monkeypatch.setattr(lane, "find_answer", Mock(side_effect=OSError("offline")))
+    result = await hg_fallback.async_route_job(
+        "review_draft", HG_PAYLOAD, mailbox_dir=mailbox, wait_s=0,
+    )
+    reason = {"timeout": "timeout", "poll": "poll_failed"}.get(failure, "publication_failed")
+    assert result.host == lane.HOST_VM and result.answer == "local"
+    assert result.timed_out == (failure == "timeout")
+    assert result.job_id
+    warnings = [r.message for r in caplog.records if r.name == hg_fallback.__name__
+                and r.levelno == logging.WARNING]
+    assert len(warnings) == 1 and reason in warnings[0] and result.job_id in warnings[0]
+    complete.assert_awaited_once()
+    path = mailbox / "inbox" / f"{result.job_id}.md"
+    original = path.read_bytes()
+    if failure in ("commit", "push"):
+        if failure == "commit":
+            monkeypatch.setattr(mailbox_core, "_git", Mock(return_value=Mock(stdout="?? job")))
+        commit.return_value = push.return_value = True
+        (mailbox / "outbox").mkdir()
+        (mailbox / "outbox/r.md").write_text(_hg_reply(result.job_id))
+    retry = await hg_fallback.async_route_job(
+        "review_draft", HG_PAYLOAD, mailbox_dir=mailbox, wait_s=0,
+        job_id=result.job_id, deadline_s=20,
+    )
+    if failure in ("commit", "push"):
+        assert retry.host == lane.HOST_HOME_GPU
+        assert commit.call_count == (2 if failure == "commit" else 1)
+    else:
+        assert retry == result
+    assert path.read_bytes() == original
+    complete.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_duplicate_timeout_and_conflict(enabled, mailbox, monkeypatch):
+    from unittest.mock import Mock
+
+    runner = Mock(return_value="answer")
+    opts = dict(mailbox_dir=mailbox, job_id=HG_JOB_ID, commit=False, wait_s=0, runner=runner)
+    results = await asyncio.gather(*(
+        hg_fallback.async_route_job("code_draft", HG_PAYLOAD, **opts) for _ in range(3)
+    ))
+    assert all(r.timed_out and r.answer == "answer" for r in results)
+    assert len(list((mailbox / "inbox").iterdir())) == 1
+    monkeypatch.delenv("NEXUS_HOME_GPU")
+    with pytest.raises(lane.LaneError, match="different request"):
+        await hg_fallback.async_route_job("code_draft", {"prompt": "changed"}, **opts)
+    runner.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["cancel", "runner", "save"])
+async def test_uncertain_vm_outcome_never_replayed(failure, mailbox, monkeypatch, caplog):
+    monkeypatch.delenv("NEXUS_HOME_GPU", raising=False)
+    calls = []
+    started = asyncio.Event()
+
+    async def local(*args, **kwargs):
+        calls.append(args)
+        started.set()
+        if failure == "cancel":
+            await asyncio.Future()
+        if failure == "runner":
+            raise RuntimeError("model stopped")
+        return "answer"
+
+    receipt = hg_fallback._receipt
+
+    def crash_before_save(key, digest, answer=None):
+        if answer is not None:
+            raise OSError("disk full")
+        return receipt(key, digest)
+
+    monkeypatch.setattr(lane, "_default_local_runner", local)
+    monkeypatch.setattr(hg_fallback, "_receipt", crash_before_save)
+
+    async def route():
+        return await hg_fallback.async_route_job(
+            "code_draft", HG_PAYLOAD, mailbox_dir=mailbox, job_id=HG_JOB_ID,
+        )
+
+    task = asyncio.create_task(route())
+    await asyncio.wait_for(started.wait(), 2)
+    if failure == "cancel":
+        task.cancel()
+    error = {"cancel": asyncio.CancelledError, "runner": lane.LocalFallbackError,
+             "save": OSError}[failure]
+    with pytest.raises(error):
+        await task
+    assert "disabled" in caplog.text and HG_JOB_ID in caplog.text
+    with pytest.raises(lane.LocalFallbackError, match="interrupted"):
+        await route()
+    assert len(calls) == 1
+
+
+def test_offline_id_survives_recovery(mailbox, monkeypatch):
+    from unittest.mock import Mock
+
+    runner = Mock(return_value="local")
+    opts = dict(mailbox_dir=mailbox, job_id=HG_JOB_ID, runner=runner, commit=False, wait_s=0)
+    monkeypatch.delenv("NEXUS_HOME_GPU", raising=False)
+    first = hg_fallback.route_job("review_draft", HG_PAYLOAD, **opts)
+    assert hg_fallback.route_job("review_draft", HG_PAYLOAD, **opts) == first
+    monkeypatch.setenv("NEXUS_HOME_GPU", "1")
+    with pytest.raises(lane.LaneError, match="different request"):
+        hg_fallback.route_job("code_draft", HG_PAYLOAD, **opts)
+    assert not list(mailbox.glob("inbox/*.md"))
+    assert hg_fallback.route_job("review_draft", HG_PAYLOAD, **opts).answer == "local"
+    runner.assert_called_once()

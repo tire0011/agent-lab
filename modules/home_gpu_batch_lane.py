@@ -39,7 +39,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 
 from modules.home_gpu import fallback as home_gpu_fallback
 from modules.home_gpu import jobs as home_gpu_jobs
@@ -257,9 +257,13 @@ def wait_for_answer(
         sleep(min(poll_interval_s, remaining))
 
 
-def _validate_wait(job_id: str, timeout: float, interval: float) -> None:
+def _validate_job_id(job_id: str) -> None:
     if not isinstance(job_id, str) or not _JOB_ID.fullmatch(job_id):
         raise LaneError("invalid job_id")
+
+
+def _validate_wait(job_id: str, timeout: float, interval: float) -> None:
+    _validate_job_id(job_id)
     for value in (timeout, interval):
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
             raise LaneError("wait and poll interval must be finite numbers")
@@ -438,6 +442,7 @@ async def async_run_prompt(
     clock: Callable[[], float] = time.monotonic,
     now: datetime | None = None,
     job_id: str | None = None,
+    on_fallback: Callable[[str, str | None], Awaitable[str]] | None = None,
 ) -> LaneResult:
     """Run one draft/review prompt through the home-GPU lane, with VM fallback.
 
@@ -448,6 +453,9 @@ async def async_run_prompt(
     off, the PC off, or a timeout - falls back to the VM local model at once.
 
     Supply a persistent, unique job_id to resume after cancellation or a crash.
+    The optional on_fallback(reason, attempted_job_id) supplies the VM answer
+    once outside the mailbox exception handler, so local errors propagate.
+
     Publication already in progress may finish after cancellation. Reusing the
     ID preserves the existing inbox file and rejects conflicting prompts.
 
@@ -485,26 +493,34 @@ async def async_run_prompt(
     _validate_wait(job_id, wait_s, poll_interval_s)
     home_gpu_jobs.check_payload(payload)
 
+    reason = "unavailable"
     attempted = None
     timed_out = False
     try:
         # Keep caller-owned SQLite connections on their creating thread.
         if (home_gpu_jobs.home_gpu_enabled() and await asyncio.to_thread(repo.is_dir)
                 and (db is None or not home_gpu_fallback.pc_is_off(db, now))):
+            reason = "publication_failed"
             attempted = job_id
             published = await asyncio.to_thread(
                 _publish, repo, kind, payload, deadline_s, commit, job_id, now
             )
             if published:
+                reason = "poll_failed"
                 answer = await _wait(repo, job_id, wait_s, poll_interval_s, sleep, clock)
                 if answer is not None:
                     return LaneResult(kind, HOST_HOME_GPU, answer.answer, prompt,
                                       job_id, answer.model, False)
+                reason = "timeout"
                 timed_out = True
     except (LaneError, home_gpu_jobs.PayloadRejected):
         raise
     except Exception as exc:
-        logger.warning("home-gpu unavailable job_id=%s (%s)", attempted, type(exc).__name__)
+        reason = f"{reason} ({type(exc).__name__})"
 
-    text = await _async_local(prompt, system, max_tokens, runner)
+    if on_fallback is not None:
+        text = await on_fallback(reason, attempted)
+    else:
+        logger.warning("home-gpu %s job_id=%s; routing to VM", reason, attempted)
+        text = await _async_local(prompt, system, max_tokens, runner)
     return LaneResult(kind, HOST_VM, text, prompt, attempted, None, timed_out)

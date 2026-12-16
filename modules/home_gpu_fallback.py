@@ -40,8 +40,14 @@ Environment variables (inherited from the lane client):
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
+import sqlite3
+import threading
 import time
+import weakref
+from contextlib import closing
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -146,9 +152,73 @@ async def simulate_local(
         raise lane.LaneError(
             f"lane kind must be one of {', '.join(sorted(lane.LANE_KINDS))}, got {kind!r}"
         )
+    home_gpu_jobs.check_payload(payload)
     logger.info("local simulation runner: %s job on the VM local model", kind)
     text = await lane._async_local(prompt, system, max_tokens, runner, timeout_s)
     return lane.LaneResult(kind, lane.HOST_VM, text, prompt, None, None, False)
+
+
+# Keep receipts outside the mailbox. Commit the claim before inference so a
+# crash between inference and saving the answer cannot trigger a second call.
+_RECEIPTS = Path(__file__).resolve().parents[1] / "state" / "home_gpu_vm.db"
+_locks = weakref.WeakValueDictionary()
+_guard = threading.Lock()
+
+
+def _receipt(key, digest, answer=None, *, check_only=False):
+    """Check identity, atomically claim a VM attempt, or save its answer."""
+    if check_only and not _RECEIPTS.exists():
+        return
+    _RECEIPTS.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(_RECEIPTS)) as db, db:
+        db.execute("""CREATE TABLE IF NOT EXISTS vm_runs (
+            mailbox TEXT, job_id TEXT, digest TEXT, answer TEXT,
+            PRIMARY KEY(mailbox, job_id))""")
+        if answer is not None:
+            db.execute("UPDATE vm_runs SET answer=? WHERE mailbox=? AND job_id=? AND digest=?",
+                       (answer, *key, digest))
+            return
+        if not check_only and db.execute("INSERT OR IGNORE INTO vm_runs VALUES (?, ?, ?, NULL)",
+                      (*key, digest)).rowcount:
+            return
+        row = db.execute(
+            "SELECT digest, answer FROM vm_runs WHERE mailbox=? AND job_id=?", key
+        ).fetchone()
+        if row is None:
+            return
+        previous, cached = row
+        if previous != digest:
+            raise lane.LaneError("job_id already belongs to a different request")
+        if cached is None and not check_only:
+            raise lane.LocalFallbackError(
+                "VM attempt in progress or interrupted; verify before using a new job_id"
+            )
+        return cached
+
+
+def _digest(kind, payload):
+    return hashlib.sha256(
+        (kind + "\n" + home_gpu_jobs.payload_body(payload)).encode()
+    ).hexdigest()
+
+
+async def _local_once(key, kind, payload, runner):
+    digest = _digest(kind, payload)
+    # Coalesce simultaneous callers across event loops without blocking a
+    # loop or holding a SQLite transaction during the model call.
+    with _guard:
+        lock = _locks.setdefault(key, threading.Lock())
+    while not lock.acquire(blocking=False):
+        await asyncio.sleep(0.05)
+    try:
+        cached = await asyncio.to_thread(_receipt, key, digest)
+        if cached is not None:
+            return cached
+        result = await simulate_local(kind, payload, runner=runner)
+        await asyncio.to_thread(_receipt, key, digest, result.answer)
+        return result.answer
+    finally:
+        lock.release()
 
 
 async def async_route_job(
@@ -177,24 +247,46 @@ async def async_route_job(
     model at once - nothing is written to the mailbox and no time is spent
     waiting. The result is a :class:`lane.LaneResult` either way, with
     ``host`` ``home-gpu`` or ``vm``.
+
+    Supply a stable job_id for retry protection. VM answers are retained in
+    state/home_gpu_vm.db by mailbox and ID. An interrupted or failed attempt
+    without a saved answer requires verification before retrying with a new ID.
+    A retry may still finish publication and return a home-GPU answer.
     """
     if not isinstance(kind, str) or kind not in lane.LANE_KINDS:
         raise lane.LaneError(
             f"lane kind must be one of {', '.join(sorted(lane.LANE_KINDS))}, got {kind!r}"
         )
+    prompt, _, _ = lane._unpack_payload(payload)
+    home_gpu_jobs.check_payload(payload)
+    payload = deepcopy(payload)
+    repo = str(Path(mailbox_dir).absolute())
+    if job_id is not None:
+        lane._validate_job_id(job_id)
+
+    async def fallback(reason, attempted):
+        identity = attempted or job_id
+        logger.warning(
+            "home-gpu mailbox %s job_id=%s; routing %s job to the local VM model runner",
+            reason, identity, kind,
+        )
+        if identity is None:
+            return (await simulate_local(kind, payload, runner=runner)).answer
+        key = (repo, identity)
+        return await _local_once(key, kind, payload, runner)
+
     health = check_mailbox_health(mailbox_dir, db=db, now=now)
     if not health.healthy:
-        logger.warning(
-            "home-gpu mailbox %s; routing %s job to the local VM model runner "
-            "(no mailbox write, no paid API call)",
-            health.reason, kind,
-        )
-        return await simulate_local(kind, payload, runner=runner)
+        text = await fallback(health.reason, None)
+        return lane.LaneResult(kind, lane.HOST_VM, text, prompt, None, None, False)
+    if job_id is not None:
+        # A previous offline run may have no inbox file to protect its ID.
+        await asyncio.to_thread(_receipt, (repo, job_id), _digest(kind, payload), check_only=True)
     return await lane.async_run_prompt(
         kind, payload, mailbox_dir=mailbox_dir, wait_s=wait_s,
         poll_interval_s=poll_interval_s, deadline_s=deadline_s, db=db,
         commit=commit, runner=runner, sleep=sleep, clock=clock, now=now,
-        job_id=job_id,
+        job_id=job_id, on_fallback=fallback,
     )
 
 
