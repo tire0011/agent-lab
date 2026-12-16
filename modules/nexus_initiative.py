@@ -157,6 +157,12 @@ DECISION_CLOSED_AS_DONE = "closed_as_done"
 # ticks on one morning). Then the planner opens the next step itself, at most
 # once per IDLE_REFILL_EVERY; a step touching a safeguard stays a proposal.
 DECISION_IDLE_REFILL = "idle_refill"
+EU_PROPOSAL_MARK = "EU direction (owner 2026-12-16)"
+EU_PROPOSAL_NOTE = (
+    EU_PROPOSAL_MARK + ": this step waits for the owner's approval "
+    "(remove the `proposal` label). Nothing is posted outside this repository; "
+    "the result is a draft that the owner reviews before it goes anywhere."
+)
 IDLE_REFILL_EVERY = timedelta(hours=6)
 IDLE_REFILL_MARK = "Opened by the Nexus planning step because no open issue was workable."
 _MAX_NO_WORK_PICKS = 2
@@ -325,6 +331,7 @@ class NexusInitiativeService:
         planner: Any | None = None,
         issue_commenter: Callable[[int, str], None] | None = None,
         proposal_creator: Callable[[str, str], None] | None = None,
+        eu_candidate_reader: Callable[[], str] | None = None,
         proposal_counter: Callable[[], int] | None = None,
         decision_lister: Callable[[], list[dict[str, str]]] | None = None,
         diagnostics_client: Callable[[], dict[str, Any]] | None = None,
@@ -352,6 +359,7 @@ class NexusInitiativeService:
         self._planner = planner
         self._issue_commenter = issue_commenter
         self._proposal_creator = proposal_creator
+        self._eu_candidate_reader = eu_candidate_reader
         # Splitting a stuck or large issue into parts (#626).
         self._issue_creator = issue_creator
         self._issue_closer = issue_closer
@@ -1903,6 +1911,8 @@ class NexusInitiativeService:
         title = str(issue.get("title") or "")
         if PLANNER_PROPOSAL_MARK not in body or title.lower().startswith("nexus needs"):
             return False
+        if EU_PROPOSAL_MARK in body:
+            return False  # owner 2026-12-16: only the owner approves an EU step
         text = f"{title}\n{body}".lower()
         hits = [word for word in SAFEGUARD_WORDS if word in text]
         if hits:
@@ -2640,6 +2650,7 @@ class NexusInitiativeService:
             self._record(InitiativeDecision(
                 DECISION_IDLE_REFILL, detail="asking the planner for the next step", tick_id=uuid.uuid4().hex,
             ))
+            eu_candidates = self._read_eu_candidates()
             choice = self._planner.choose(
                 [],
                 recent=self._recent_experiments(),
@@ -2651,6 +2662,7 @@ class NexusInitiativeService:
                 reflections=self._reflection_ideas(),
                 tick_id=tick_id,
                 idle=True,
+                eu_candidates=eu_candidates,
             )
             if choice is None:
                 return
@@ -2659,6 +2671,15 @@ class NexusInitiativeService:
             if not choice.proposal_title:
                 return
             title, body = choice.proposal_title, choice.proposal_body
+            if eu_candidates:
+                # Owner 2026-12-16: an EU step always waits for the owner's
+                # approval and ends as a draft the owner reviews.
+                if self._proposal_creator is not None:
+                    self._proposal_creator(title, f"{body}\n\n---\n{EU_PROPOSAL_NOTE}")
+                    self._record(InitiativeDecision(
+                        DECISION_IDLE_REFILL, detail=f"EU proposal: {title}"[:500], tick_id=uuid.uuid4().hex,
+                    ))
+                return
             text = f"{title}\n{body}".lower()
             if any(word in text for word in SAFEGUARD_WORDS):
                 if self._proposal_creator is not None:
@@ -2670,6 +2691,16 @@ class NexusInitiativeService:
             ))
         except Exception as exc:  # noqa: BLE001 - never fails the tick
             logger.warning("initiative: idle refill failed: %s", exc)
+
+    def _read_eu_candidates(self) -> str:
+        """The ai-research-graph candidates, or "" (best effort)."""
+        if self._eu_candidate_reader is None:
+            return ""
+        try:
+            return str(self._eu_candidate_reader() or "").strip()
+        except Exception as exc:  # noqa: BLE001 - falls back to the plain refill
+            logger.warning("initiative: EU candidates unavailable: %s", exc)
+            return ""
 
     def _after_issue_dispatch(self, candidate: Candidate, outcome: Any) -> None:
         """A question goes onto the issue; picks without work are counted and,
