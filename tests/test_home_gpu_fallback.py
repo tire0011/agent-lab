@@ -6,12 +6,16 @@ the night window and the savings window are deterministic.
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import sqlite3
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from modules import home_gpu_batch_lane as lane
+from modules import home_gpu_fallback as hg_fallback
 import modules.home_gpu.jobs as jobs_module
 import modules.local_llm_jobs as llj_module
 import chat
@@ -1179,3 +1183,492 @@ def test_run_fails_a_home_gpu_job_when_the_window_closes_mid_execution(monkeypat
         assert "window closed" in (job.error or "")
     finally:
         service.close()
+
+
+# ---------------------------------------------------------------------------
+# Issue #1082: automated fallback + local simulation runner for the home-gpu
+# batch lane (modules/home_gpu_fallback.py)
+# ---------------------------------------------------------------------------
+
+HG_JOB_ID = "hg-20260101T000000Z-0123456789ab"
+HG_PAYLOAD = {"prompt": "Draft a hello-world function.", "max_tokens": 256}
+
+
+def _hg_reply(job_id: str = HG_JOB_ID, answer: str = "def hello(): return 'hi'") -> str:
+    return (
+        "---\n"
+        f"reply_to: {job_id}\n"
+        "status: done\n"
+        "model: ornith-1.5-9b\n"
+        "prompt_tokens: 17\n"
+        "completion_tokens: 5\n"
+        "seconds: 1.25\n"
+        "---\n"
+        f"{answer}\n"
+    )
+
+
+def _fake_clock(start: float = 1000.0):
+    """A controllable (clock, sleep) pair; sleep advances the clock."""
+    state = {"t": start}
+
+    def clock() -> float:
+        return state["t"]
+
+    def sleep(seconds: float) -> None:
+        state["t"] += seconds
+
+    return clock, sleep, state
+
+
+# --- mailbox health detection --------------------------------------------------
+
+
+def test_health_healthy_when_enabled_and_mailbox_present(enabled, mailbox, db):
+    health = hg_fallback.check_mailbox_health(mailbox, db=db, now=NOW)
+    assert health.healthy
+    assert health.reason == ""
+    assert health.enabled and health.reachable and not health.pc_off
+
+
+def test_health_disabled_when_flag_unset(mailbox, monkeypatch):
+    monkeypatch.delenv("NEXUS_HOME_GPU", raising=False)
+    health = hg_fallback.check_mailbox_health(mailbox, now=NOW)
+    assert not health.healthy
+    assert health.reason == hg_fallback.REASON_DISABLED
+    assert not health.enabled
+
+
+def test_health_unreachable_when_mailbox_missing(tmp_path, enabled):
+    health = hg_fallback.check_mailbox_health(tmp_path / "no-such-dir", now=NOW)
+    assert not health.healthy
+    assert health.reason == hg_fallback.REASON_UNREACHABLE
+    assert not health.reachable
+
+
+def test_health_unreachable_when_mailbox_path_is_a_file(tmp_path, enabled):
+    not_a_dir = tmp_path / "mailbox-file"
+    not_a_dir.write_text("x", encoding="utf-8")
+    health = hg_fallback.check_mailbox_health(not_a_dir, now=NOW)
+    assert health.reason == hg_fallback.REASON_UNREACHABLE
+    assert not health.reachable
+
+
+def test_health_inactive_when_pc_off(enabled, mailbox, db):
+    _pc_off_setup(db)
+    health = hg_fallback.check_mailbox_health(mailbox, db=db, now=NOW)
+    assert not health.healthy
+    assert health.reason == hg_fallback.REASON_INACTIVE
+    assert health.pc_off
+
+
+def test_health_db_error_counts_as_inactive(enabled, mailbox):
+    class BrokenDb:
+        def execute(self, *args, **kwargs):
+            raise sqlite3.OperationalError("locked")
+
+    health = hg_fallback.check_mailbox_health(mailbox, db=BrokenDb(), now=NOW)
+    assert not health.healthy
+    assert health.reason == hg_fallback.REASON_INACTIVE
+    assert health.pc_off
+
+
+def test_health_without_db_skips_pc_check(enabled, mailbox):
+    health = hg_fallback.check_mailbox_health(mailbox, db=None, now=NOW)
+    assert health.healthy and not health.pc_off
+
+
+def test_health_check_is_logged(enabled, mailbox, caplog):
+    with caplog.at_level(logging.DEBUG, logger="modules.home_gpu_fallback"):
+        hg_fallback.check_mailbox_health(mailbox, now=NOW)
+    assert any("healthy" in r.getMessage() for r in caplog.records)
+
+
+# --- routing: seamless failover to the local VM model -------------------------
+
+
+def test_route_job_healthy_mailbox_uses_home_gpu(enabled, mailbox, git_calls):
+    (mailbox / "outbox").mkdir()
+    (mailbox / "outbox" / "r.md").write_text(_hg_reply(), encoding="utf-8")
+
+    def runner(*_args, **_kwargs):  # pragma: no cover - must not run
+        raise AssertionError("local runner must not run when home-gpu answers")
+
+    result = hg_fallback.route_job(
+        "code_draft", HG_PAYLOAD, mailbox_dir=mailbox, wait_s=0,
+        runner=runner, job_id=HG_JOB_ID,
+    )
+    assert result.host == lane.HOST_HOME_GPU
+    assert result.answer == "def hello(): return 'hi'"
+    assert result.model == "ornith-1.5-9b"
+    assert result.job_id == HG_JOB_ID
+    assert result.timed_out is False
+
+
+def test_route_job_flag_off_fails_over_seamlessly(mailbox, monkeypatch):
+    monkeypatch.delenv("NEXUS_HOME_GPU", raising=False)
+    calls = []
+
+    def runner(prompt, *, system, max_tokens, timeout_s):
+        calls.append((prompt, system, max_tokens, timeout_s))
+        return "vm draft"
+
+    result = hg_fallback.route_job(
+        "review_draft", {"prompt": "p", "system": "s", "max_tokens": 64},
+        mailbox_dir=mailbox, runner=runner,
+    )
+    # Same LaneResult shape as a home-gpu answer: the failover is seamless.
+    assert result.host == lane.HOST_VM
+    assert result.kind == "review_draft"
+    assert result.answer == "vm draft"
+    assert result.prompt == "p"
+    assert result.job_id is None and result.timed_out is False
+    assert calls == [("p", "s", 64, lane.lane_local_timeout_s())]
+    assert list((mailbox / "inbox").iterdir()) == []  # nothing published
+
+
+def test_route_job_missing_mailbox_fails_over(tmp_path):
+    result = hg_fallback.route_job(
+        "code_draft", {"prompt": "p"}, mailbox_dir=tmp_path / "gone",
+        runner=lambda prompt, **_kw: "local answer",
+    )
+    assert result.host == lane.HOST_VM
+    assert result.answer == "local answer"
+    assert result.job_id is None and result.timed_out is False
+
+
+def test_route_job_pc_off_fails_over_immediately(enabled, mailbox, db, git_calls):
+    """With the PC off the job never waits and never touches the mailbox."""
+    _pc_off_setup(db)
+    clock, sleep, state = _fake_clock()
+    result = hg_fallback.route_job(
+        "code_draft", {"prompt": "p"}, mailbox_dir=mailbox, db=db,
+        runner=lambda prompt, **_kw: "vm draft",
+        sleep=sleep, clock=clock, now=NOW,
+    )
+    assert result.host == lane.HOST_VM and result.answer == "vm draft"
+    assert result.timed_out is False
+    assert state["t"] == 1000.0  # no waiting happened
+    assert list((mailbox / "inbox").iterdir()) == []
+    assert git_calls == []  # no job file committed or pushed
+
+
+def test_route_job_healthy_but_no_answer_falls_back_via_lane(
+    enabled, mailbox, git_calls
+):
+    """Healthy mailbox but no outbox answer: the lane's own timeout fallback
+    still produces a local VM answer (timed_out=True)."""
+    (mailbox / "outbox").mkdir()
+    result = hg_fallback.route_job(
+        "review_draft", HG_PAYLOAD, mailbox_dir=mailbox, wait_s=0,
+        runner=lambda prompt, **_kw: "local review", job_id=HG_JOB_ID,
+    )
+    assert result.host == lane.HOST_VM
+    assert result.answer == "local review"
+    assert result.timed_out is True
+    assert result.job_id == HG_JOB_ID  # the submitted job that timed out
+
+
+def test_route_job_rejects_non_lane_kinds(mailbox, monkeypatch):
+    monkeypatch.delenv("NEXUS_HOME_GPU", raising=False)
+    with pytest.raises(lane.LaneError):
+        hg_fallback.route_job("hunk_replay", {"prompt": "p"}, mailbox_dir=mailbox)
+    with pytest.raises(lane.LaneError):
+        hg_fallback.route_job(
+            "code_draft", {"prompt": "   "}, mailbox_dir=mailbox,
+            runner=lambda *a, **k: pytest.fail("unexpected local run"),
+        )
+
+
+def test_route_job_local_failure_raises_local_fallback_error(mailbox, monkeypatch):
+    monkeypatch.delenv("NEXUS_HOME_GPU", raising=False)
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("llama-server down")
+
+    with pytest.raises(lane.LocalFallbackError, match="llama-server down"):
+        hg_fallback.route_job(
+            "code_draft", {"prompt": "p"}, mailbox_dir=mailbox, runner=boom,
+        )
+
+
+@pytest.mark.asyncio
+async def test_async_route_job_fails_over(monkeypatch, mailbox):
+    monkeypatch.delenv("NEXUS_HOME_GPU", raising=False)
+    result = await hg_fallback.async_route_job(
+        "code_draft", {"prompt": "p"}, mailbox_dir=mailbox,
+        runner=lambda prompt, **_kw: "async local",
+    )
+    assert result.host == lane.HOST_VM and result.answer == "async local"
+
+
+@pytest.mark.asyncio
+async def test_async_route_job_healthy_uses_home_gpu(enabled, mailbox, git_calls):
+    (mailbox / "outbox").mkdir()
+    (mailbox / "outbox" / "r.md").write_text(_hg_reply(), encoding="utf-8")
+    result = await hg_fallback.async_route_job(
+        "review_draft", HG_PAYLOAD, mailbox_dir=mailbox, wait_s=0,
+        job_id=HG_JOB_ID,
+        runner=lambda *a, **k: pytest.fail("unexpected local run"),
+    )
+    assert result.host == lane.HOST_HOME_GPU
+    assert result.answer == "def hello(): return 'hi'"
+
+
+@pytest.mark.asyncio
+async def test_route_job_inside_event_loop_raises_clear_error(mailbox):
+    with pytest.raises(lane.LaneError, match="async_route_job"):
+        hg_fallback.route_job("code_draft", {"prompt": "p"}, mailbox_dir=mailbox)
+
+
+# --- local simulation runner ---------------------------------------------------
+
+
+def test_simulate_local_never_touches_the_mailbox(tmp_path):
+    mailbox_dir = tmp_path / "mb"
+    mailbox_dir.mkdir()
+    result = asyncio.run(hg_fallback.simulate_local(
+        "review_draft", {"prompt": "p"},
+        runner=lambda prompt, **_kw: "sim:" + prompt,
+    ))
+    assert result.host == lane.HOST_VM
+    assert result.answer == "sim:p"
+    assert result.job_id is None and result.timed_out is False
+    assert list(mailbox_dir.iterdir()) == []
+
+
+def test_simulate_local_rejects_bad_kind_and_payload():
+    with pytest.raises(lane.LaneError):
+        asyncio.run(hg_fallback.simulate_local("bakeoff_prompt", {"prompt": "p"}))
+    with pytest.raises(lane.LaneError):
+        asyncio.run(hg_fallback.simulate_local("code_draft", {"prompt": ""}))
+
+
+# --- logging -------------------------------------------------------------------
+
+
+def test_failover_is_logged_with_the_reason(mailbox, monkeypatch, caplog):
+    monkeypatch.delenv("NEXUS_HOME_GPU", raising=False)
+    with caplog.at_level(logging.INFO, logger="modules.home_gpu_fallback"):
+        result = hg_fallback.route_job(
+            "code_draft", {"prompt": "p"}, mailbox_dir=mailbox,
+            runner=lambda prompt, **_kw: "vm",
+        )
+    assert result.host == lane.HOST_VM
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert any(
+        hg_fallback.REASON_DISABLED in r.getMessage()
+        and "local VM model" in r.getMessage()
+        for r in warnings
+    )
+    infos = [r for r in caplog.records if r.levelno == logging.INFO]
+    assert any("local simulation runner" in r.getMessage() for r in infos)
+
+
+def test_healthy_routing_logs_no_failover_warning(enabled, mailbox, git_calls, caplog):
+    (mailbox / "outbox").mkdir()
+    (mailbox / "outbox" / "r.md").write_text(_hg_reply(), encoding="utf-8")
+    with caplog.at_level(logging.INFO, logger="modules.home_gpu_fallback"):
+        result = hg_fallback.route_job(
+            "code_draft", HG_PAYLOAD, mailbox_dir=mailbox, wait_s=0,
+            job_id=HG_JOB_ID,
+            runner=lambda *a, **k: pytest.fail("unexpected local run"),
+        )
+    assert result.host == lane.HOST_HOME_GPU
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+# --- zero paid API calls -------------------------------------------------------
+
+
+def test_failover_makes_zero_paid_api_calls(mailbox, monkeypatch):
+    """The failover path must never construct or call the paid Azure/OpenAI
+    client: only the local VM model runner may answer."""
+    import sys
+    import types
+
+    def paid_boom(*_args, **_kwargs):  # pragma: no cover - must never run
+        raise AssertionError("paid API must never be called during failover")
+
+    # Any attempt to reach the paid client machinery fails loudly: the
+    # agent_clients module itself is replaced by a sentinel (importing the real
+    # one needs the MCP stack), and the openai package is replaced by a fake
+    # whose AsyncOpenAI constructor is fatal. The real openai package is not
+    # part of the test environment, so it must not be imported here (the same
+    # stub pattern is used in tests/test_agent_clients.py).
+    sentinel = types.ModuleType("modules.agent_clients")
+    sentinel.build_openai_client = paid_boom
+    monkeypatch.setitem(sys.modules, "modules.agent_clients", sentinel)
+    fake_openai = types.ModuleType("openai")
+    fake_openai.AsyncOpenAI = type("AsyncOpenAI", (), {"__init__": paid_boom})
+    monkeypatch.setitem(sys.modules, "openai", fake_openai)
+    monkeypatch.delenv("NEXUS_HOME_GPU", raising=False)
+
+    result = hg_fallback.route_job(
+        "review_draft", {"prompt": "review this"}, mailbox_dir=mailbox,
+        runner=lambda prompt, **_kw: "local review",
+    )
+    assert result.host == lane.HOST_VM
+    assert result.answer == "local review"
+    # The fallback module holds no reference to the paid client machinery.
+    assert not hasattr(hg_fallback, "build_openai_client")
+    assert not any("agent_clients" in name for name in vars(hg_fallback))
+
+
+@pytest.fixture(autouse=True)
+def isolated_receipts(tmp_path, monkeypatch):
+    monkeypatch.setattr(hg_fallback, "_RECEIPTS", tmp_path / "vm.db")
+
+
+@pytest.mark.parametrize("state", ["disabled", "missing", "inactive", "simulation"])
+@pytest.mark.parametrize("extra", [
+    {"system": "API_KEY=" + "synthetic"},
+    {"prompt": "x" * jobs_module.MAX_PAYLOAD_BYTES},
+    {"metadata": ["../private"]},
+    {"prompt": "https://example.invalid/private"},
+])
+def test_rejected_local_payload(state, extra, enabled, mailbox, db, monkeypatch):
+    if state == "disabled":
+        monkeypatch.delenv("NEXUS_HOME_GPU")
+    elif state == "inactive":
+        _pc_off_setup(db)
+    elif state == "missing":
+        mailbox = mailbox / "gone"
+    payload = {**HG_PAYLOAD, **extra}
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("rejected payload reached inference")
+
+    with pytest.raises(jobs_module.PayloadRejected):
+        if state == "simulation":
+            asyncio.run(hg_fallback.simulate_local("code_draft", payload, runner=forbidden))
+        else:
+            hg_fallback.route_job("code_draft", payload, mailbox_dir=mailbox,
+                                  db=db, now=NOW, runner=forbidden, job_id=HG_JOB_ID)
+    assert not hg_fallback._RECEIPTS.exists()
+    assert not list(mailbox.glob("inbox/*.md"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["commit", "push", "timeout", "poll"])
+async def test_late_failover_once(failure, enabled, mailbox, monkeypatch, caplog):
+    from unittest.mock import AsyncMock, Mock
+    from modules.llama_cpp_client import LlamaCppClient
+
+    complete = AsyncMock(return_value="local")
+    monkeypatch.setattr(LlamaCppClient, "complete", complete)
+    commit = Mock(return_value=failure != "commit")
+    push = Mock(return_value=failure != "push")
+    monkeypatch.setattr(mailbox_core, "git_add_and_commit", commit)
+    monkeypatch.setattr(mailbox_core, "git_push", push)
+    monkeypatch.setattr(mailbox_core, "_git", Mock(return_value=Mock(stdout="")))
+    if failure == "poll":
+        monkeypatch.setattr(lane, "find_answer", Mock(side_effect=OSError("offline")))
+    result = await hg_fallback.async_route_job(
+        "review_draft", HG_PAYLOAD, mailbox_dir=mailbox, wait_s=0,
+    )
+    reason = {"timeout": "timeout", "poll": "poll_failed"}.get(failure, "publication_failed")
+    assert result.host == lane.HOST_VM and result.answer == "local"
+    assert result.timed_out == (failure == "timeout")
+    assert result.job_id
+    warnings = [r.message for r in caplog.records if r.name == hg_fallback.__name__
+                and r.levelno == logging.WARNING]
+    assert len(warnings) == 1 and reason in warnings[0] and result.job_id in warnings[0]
+    complete.assert_awaited_once()
+    path = mailbox / "inbox" / f"{result.job_id}.md"
+    original = path.read_bytes()
+    if failure in ("commit", "push"):
+        if failure == "commit":
+            monkeypatch.setattr(mailbox_core, "_git", Mock(return_value=Mock(stdout="?? job")))
+        commit.return_value = push.return_value = True
+        (mailbox / "outbox").mkdir()
+        (mailbox / "outbox/r.md").write_text(_hg_reply(result.job_id))
+    retry = await hg_fallback.async_route_job(
+        "review_draft", HG_PAYLOAD, mailbox_dir=mailbox, wait_s=0,
+        job_id=result.job_id, deadline_s=20,
+    )
+    if failure in ("commit", "push"):
+        assert retry.host == lane.HOST_HOME_GPU
+        assert commit.call_count == (2 if failure == "commit" else 1)
+    else:
+        assert retry == result
+    assert path.read_bytes() == original
+    complete.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_duplicate_timeout_and_conflict(enabled, mailbox, monkeypatch):
+    from unittest.mock import Mock
+
+    runner = Mock(return_value="answer")
+    opts = dict(mailbox_dir=mailbox, job_id=HG_JOB_ID, commit=False, wait_s=0, runner=runner)
+    results = await asyncio.gather(*(
+        hg_fallback.async_route_job("code_draft", HG_PAYLOAD, **opts) for _ in range(3)
+    ))
+    assert all(r.timed_out and r.answer == "answer" for r in results)
+    assert len(list((mailbox / "inbox").iterdir())) == 1
+    monkeypatch.delenv("NEXUS_HOME_GPU")
+    with pytest.raises(lane.LaneError, match="different request"):
+        await hg_fallback.async_route_job("code_draft", {"prompt": "changed"}, **opts)
+    runner.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["cancel", "runner", "save"])
+async def test_uncertain_vm_outcome_never_replayed(failure, mailbox, monkeypatch, caplog):
+    monkeypatch.delenv("NEXUS_HOME_GPU", raising=False)
+    calls = []
+    started = asyncio.Event()
+
+    async def local(*args, **kwargs):
+        calls.append(args)
+        started.set()
+        if failure == "cancel":
+            await asyncio.Future()
+        if failure == "runner":
+            raise RuntimeError("model stopped")
+        return "answer"
+
+    receipt = hg_fallback._receipt
+
+    def crash_before_save(key, digest, answer=None):
+        if answer is not None:
+            raise OSError("disk full")
+        return receipt(key, digest)
+
+    monkeypatch.setattr(lane, "_default_local_runner", local)
+    monkeypatch.setattr(hg_fallback, "_receipt", crash_before_save)
+
+    async def route():
+        return await hg_fallback.async_route_job(
+            "code_draft", HG_PAYLOAD, mailbox_dir=mailbox, job_id=HG_JOB_ID,
+        )
+
+    task = asyncio.create_task(route())
+    await asyncio.wait_for(started.wait(), 2)
+    if failure == "cancel":
+        task.cancel()
+    error = {"cancel": asyncio.CancelledError, "runner": lane.LocalFallbackError,
+             "save": OSError}[failure]
+    with pytest.raises(error):
+        await task
+    assert "disabled" in caplog.text and HG_JOB_ID in caplog.text
+    with pytest.raises(lane.LocalFallbackError, match="interrupted"):
+        await route()
+    assert len(calls) == 1
+
+
+def test_offline_id_survives_recovery(mailbox, monkeypatch):
+    from unittest.mock import Mock
+
+    runner = Mock(return_value="local")
+    opts = dict(mailbox_dir=mailbox, job_id=HG_JOB_ID, runner=runner, commit=False, wait_s=0)
+    monkeypatch.delenv("NEXUS_HOME_GPU", raising=False)
+    first = hg_fallback.route_job("review_draft", HG_PAYLOAD, **opts)
+    assert hg_fallback.route_job("review_draft", HG_PAYLOAD, **opts) == first
+    monkeypatch.setenv("NEXUS_HOME_GPU", "1")
+    with pytest.raises(lane.LaneError, match="different request"):
+        hg_fallback.route_job("code_draft", HG_PAYLOAD, **opts)
+    assert not list(mailbox.glob("inbox/*.md"))
+    assert hg_fallback.route_job("review_draft", HG_PAYLOAD, **opts).answer == "local"
+    runner.assert_called_once()
