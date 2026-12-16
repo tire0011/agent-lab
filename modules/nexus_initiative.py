@@ -804,6 +804,12 @@ class NexusInitiativeService:
                 continue
             if number is None:
                 continue
+            # Ahead of the out-of-attempts path, so a held issue is not
+            # offered for a split either (owner hold 2026-12-16).
+            waiting, answer = _waiting_and_answer(issue)
+            if waiting:
+                logger.info("initiative: issue #%s waits for an answer on the issue", number)
+                continue
             if int(number) in resuming:
                 # #928: the tick resumed this issue's interrupted run before
                 # planning; no new paid start for the same issue while that
@@ -831,10 +837,6 @@ class NexusInitiativeService:
                 continue
             if int(number) in looping:
                 self._note_loop_guard(issue, looping[int(number)], record=record_skips)
-                continue
-            waiting, answer = _waiting_and_answer(issue)
-            if waiting:
-                logger.info("initiative: issue #%s waits for an answer on the issue", number)
                 continue
             raw_title = str(issue.get("title") or f"Issue #{number}")
             raw_body = str(issue.get("body") or "")

@@ -22,6 +22,7 @@ from modules.nexus_initiative import (
     KIND_INTEGRATION,
     KIND_ISSUE,
     NexusInitiativeService,
+    WAITING_MARKER,
     _parse_timestamp,
 )
 from modules.nexus_planner import IssuePlanner
@@ -883,6 +884,19 @@ class PipelineCrashAttemptsTests(unittest.TestCase):
         self.assertIn(self.CRASH, text)
         self.assertIn("returns on its own", text)
         self.assertNotIn("a human has to decide", text)
+
+    def test_a_waiting_issue_out_of_attempts_is_not_offered_for_a_split(self):
+        # Owner hold 2026-12-16 (#866, #857): the waiting marker beats the
+        # out-of-attempts path, or the planner keeps splitting a held issue.
+        self._crashes()
+        self.ISSUE = {**self.ISSUE, "comments": [{"body": WAITING_MARKER + " On hold."}]}
+        svc = self._service(lambda: self.BEFORE)
+
+        svc.tick()
+
+        self.controller.handle_issue.assert_not_called()
+        self.assertEqual(svc._exhausted_issues, [])
+        self.assertEqual(self.comments, [])
 
     def test_a_newer_commit_brings_the_issue_back_with_its_history(self):
         self._crashes()
