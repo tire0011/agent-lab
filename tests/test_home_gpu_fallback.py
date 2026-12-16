@@ -1487,18 +1487,21 @@ def test_failover_makes_zero_paid_api_calls(mailbox, monkeypatch):
     import sys
     import types
 
-    import openai
-
     def paid_boom(*_args, **_kwargs):  # pragma: no cover - must never run
         raise AssertionError("paid API must never be called during failover")
 
     # Any attempt to reach the paid client machinery fails loudly: the
     # agent_clients module itself is replaced by a sentinel (importing the real
-    # one needs the MCP stack), and constructing an AsyncOpenAI is fatal.
+    # one needs the MCP stack), and the openai package is replaced by a fake
+    # whose AsyncOpenAI constructor is fatal. The real openai package is not
+    # part of the test environment, so it must not be imported here (the same
+    # stub pattern is used in tests/test_agent_clients.py).
     sentinel = types.ModuleType("modules.agent_clients")
     sentinel.build_openai_client = paid_boom
     monkeypatch.setitem(sys.modules, "modules.agent_clients", sentinel)
-    monkeypatch.setattr(openai.AsyncOpenAI, "__init__", paid_boom)
+    fake_openai = types.ModuleType("openai")
+    fake_openai.AsyncOpenAI = type("AsyncOpenAI", (), {"__init__": paid_boom})
+    monkeypatch.setitem(sys.modules, "openai", fake_openai)
     monkeypatch.delenv("NEXUS_HOME_GPU", raising=False)
 
     result = hg_fallback.route_job(
