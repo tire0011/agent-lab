@@ -174,6 +174,21 @@ def _open_proposal(repo_root: str, title: str, body: str) -> None:
     _events.append(f"New proposal issue: {title}")
 
 
+_EU_RESULT_FILES = ("results/DISCOVERY.md", "results/OPPORTUNITIES.md")
+
+
+def _read_eu_candidates() -> str:
+    """The latest ai-research-graph results (owner 2026-12-16), public raw files."""
+    from modules.nexus_planner import EU_RESEARCH_REPO
+
+    parts = []
+    for path in _EU_RESULT_FILES:
+        url = f"https://raw.githubusercontent.com/{EU_RESEARCH_REPO}/main/{path}"
+        with urllib.request.urlopen(url, timeout=20) as response:  # noqa: S310 - fixed URL
+            parts.append(f"## {path}\n" + response.read(20000).decode("utf-8", "replace"))
+    return "\n\n".join(parts)
+
+
 def _open_part_issue(repo_root: str, title: str, body: str) -> int | None:
     """A part of a split issue (#626): no proposal label, it is ready to work on."""
     proc = subprocess.run(
@@ -385,6 +400,7 @@ def _build_service(args) -> NexusInitiativeService:
         planner=_planner(args.repo_root, args.db_path) if controller else None,
         issue_commenter=lambda number, text: _comment_on_issue(args.repo_root, number, text),
         proposal_creator=lambda title, body: _open_proposal(args.repo_root, title, body),
+        eu_candidate_reader=_read_eu_candidates,
         issue_creator=lambda title, body: _open_part_issue(args.repo_root, title, body),
         issue_closer=lambda number, text: _close_issue(args.repo_root, number, text),
         proposal_releaser=lambda number, text: _release_proposal(args.repo_root, number, text),

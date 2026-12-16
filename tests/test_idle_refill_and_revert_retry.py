@@ -16,8 +16,13 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from modules import main_guard
-from modules.nexus_initiative import DECISION_IDLE_REFILL, IDLE_REFILL_MARK
-from modules.nexus_planner import IssuePlanner, parse_choice
+from modules.nexus_initiative import (
+    DECISION_IDLE_REFILL,
+    EU_PROPOSAL_MARK,
+    IDLE_REFILL_MARK,
+    PLANNER_PROPOSAL_MARK,
+)
+from modules.nexus_planner import IssuePlanner, parse_choice, planning_prompt
 from tests.test_nexus_initiative import InitiativeFixture
 
 
@@ -92,6 +97,7 @@ class StubPlanner:
 
     def choose(self, issues, **kwargs):
         self.calls += 1
+        self.kwargs = kwargs
         return SimpleNamespace(issue=0, reason="nothing is workable", split_parts=[], split_issue=None,
                                proposal_title=self.title, proposal_body=self.body)
 
@@ -102,11 +108,12 @@ class IdleRefillTickTests(unittest.TestCase):
         self.created: list[tuple[str, str]] = []
         self.proposed: list[tuple[str, str]] = []
 
-    def _tick(self, planner):
+    def _tick(self, planner, **extra):
         svc = self.fx.service(
             issue_lister=lambda: [], planner=planner,
             issue_creator=lambda t, b: self.created.append((t, b)) or 901,
             proposal_creator=lambda t, b: self.proposed.append((t, b)),
+            **extra,
         )
         self.addCleanup(svc.close)
         return svc.tick()
@@ -128,6 +135,64 @@ class IdleRefillTickTests(unittest.TestCase):
         self._tick(StubPlanner(title="Raise the daily budget", body="change daily_budget"))
         self.assertEqual(self.created, [])
         self.assertEqual([t for t, _ in self.proposed], ["Raise the daily budget"])
+
+
+class EuDirectionTests(unittest.TestCase):
+    """Owner 2026-12-16: idle Nexus proposes steps for open European AI
+    research from ai-research-graph; the owner approves and reviews them."""
+
+    CANDIDATES = "- OpenEuroLLM/Taskboard#467: Prelude 9B post-training"
+
+    def setUp(self):
+        self.fx = InitiativeFixture()
+        self.created, self.proposed = [], []
+
+    def _tick(self, planner, reader):
+        svc = self.fx.service(
+            issue_lister=lambda: [], planner=planner,
+            issue_creator=lambda t, b: self.created.append((t, b)) or 901,
+            proposal_creator=lambda t, b: self.proposed.append((t, b)),
+            eu_candidate_reader=reader,
+        )
+        self.addCleanup(svc.close)
+        svc.tick()
+        return svc
+
+    def test_an_eu_step_is_always_a_proposal_for_the_owner(self):
+        planner = StubPlanner(title="Check #467 evidence", body="Compare the stored results.")
+        self._tick(planner, lambda: self.CANDIDATES)
+        self.assertEqual(planner.kwargs["eu_candidates"], self.CANDIDATES)
+        self.assertEqual(self.created, [])
+        [(title, body)] = self.proposed
+        self.assertEqual(title, "Check #467 evidence")
+        self.assertIn(EU_PROPOSAL_MARK, body)
+
+    def test_without_candidates_the_plain_refill_runs(self):
+        def broken():
+            raise OSError("offline")
+        planner = StubPlanner()
+        self._tick(planner, broken)
+        self.assertEqual(planner.kwargs["eu_candidates"], "")
+        self.assertEqual([t for t, _ in self.created], ["Measure X"])
+
+    def test_nexus_never_releases_an_eu_proposal_itself(self):
+        released = []
+        svc = self.fx.service(issue_lister=lambda: [],
+                              proposal_releaser=lambda n, t: released.append(n))
+        self.addCleanup(svc.close)
+        issue = {"number": 5, "title": "EU step", "createdAt": "2020-01-01T00:00:00+00:00",
+                 "body": f"x\n\n{EU_PROPOSAL_MARK}: ...\n{PLANNER_PROPOSAL_MARK}.", "comments": []}
+        self.assertFalse(svc._release_own_proposal(issue))
+        self.assertEqual(released, [])
+        issue["body"] = f"x\n{PLANNER_PROPOSAL_MARK}."
+        self.assertTrue(svc._release_own_proposal(issue))  # a plain one still is
+
+    def test_the_prompt_turns_to_eu_research_only_when_idle_with_candidates(self):
+        prompt = planning_prompt([], idle=True, eu_candidates=self.CANDIDATES)
+        self.assertIn("European AI research", prompt)
+        self.assertIn("Taskboard#467", prompt)
+        self.assertNotIn("European AI research", planning_prompt([], idle=True))
+        self.assertNotIn("Taskboard#467", planning_prompt([], eu_candidates=self.CANDIDATES))
 
 
 if __name__ == "__main__":
