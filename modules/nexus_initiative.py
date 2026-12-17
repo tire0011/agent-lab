@@ -160,8 +160,9 @@ DECISION_IDLE_REFILL = "idle_refill"
 EU_PROPOSAL_MARK = "EU direction (owner 2026-12-16)"
 EU_PROPOSAL_NOTE = (
     EU_PROPOSAL_MARK + ": this step waits for the owner's approval "
-    "(remove the `proposal` label). Nothing is posted outside this repository; "
-    "the result is a draft that the owner reviews before it goes anywhere."
+    "(remove the `proposal` label). It then runs in tire0011/ai-research-graph "
+    "and ends as a draft pull request there that the owner reviews and merges; "
+    "nothing is posted anywhere else."
 )
 IDLE_REFILL_EVERY = timedelta(hours=6)
 IDLE_REFILL_MARK = "Opened by the Nexus planning step because no open issue was workable."
@@ -332,6 +333,7 @@ class NexusInitiativeService:
         issue_commenter: Callable[[int, str], None] | None = None,
         proposal_creator: Callable[[str, str], None] | None = None,
         eu_candidate_reader: Callable[[], str] | None = None,
+        eu_repo_runner: Any | None = None,
         proposal_counter: Callable[[], int] | None = None,
         decision_lister: Callable[[], list[dict[str, str]]] | None = None,
         diagnostics_client: Callable[[], dict[str, Any]] | None = None,
@@ -360,6 +362,7 @@ class NexusInitiativeService:
         self._issue_commenter = issue_commenter
         self._proposal_creator = proposal_creator
         self._eu_candidate_reader = eu_candidate_reader
+        self._eu_repo_runner = eu_repo_runner
         # Splitting a stuck or large issue into parts (#626).
         self._issue_creator = issue_creator
         self._issue_closer = issue_closer
@@ -2612,6 +2615,10 @@ class NexusInitiativeService:
             raise RuntimeError("no controller configured")
         if candidate.kind == KIND_ISSUE:
             self._announce_plan(candidate)
+            body = str(candidate.payload.get("body") or "")
+            if self._eu_repo_runner is not None and EU_PROPOSAL_MARK in body:
+                self._run_eu_step(candidate, body)
+                return False
             handled, diagnostics = self._try_local_review_retry(candidate)
             if handled:
                 return True
@@ -2691,6 +2698,15 @@ class NexusInitiativeService:
             ))
         except Exception as exc:  # noqa: BLE001 - never fails the tick
             logger.warning("initiative: idle refill failed: %s", exc)
+
+    def _run_eu_step(self, candidate: Candidate, body: str) -> None:
+        """An approved EU step runs in ai-research-graph and ends as a draft PR
+        there (owner 2026-12-16). The issue then waits for the owner, so a
+        failed run is not retried without them either."""
+        number = int(candidate.ref)
+        text = self._eu_repo_runner.run(number, candidate.title, body)
+        if self._issue_commenter is not None:
+            self._issue_commenter(number, f"{WAITING_MARKER}\n{text}")
 
     def _read_eu_candidates(self) -> str:
         """The ai-research-graph candidates, or "" (best effort)."""

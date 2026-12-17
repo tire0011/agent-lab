@@ -49,9 +49,10 @@ EU_RULE = (
     "CANDIDATES below or on improving tire0011/ai-research-graph so it finds "
     "such candidates better. In the body answer briefly, with source links: "
     "what decision is pending, what already exists, the smallest useful next "
-    "action, and what would show the step is not worth it. Nothing is posted "
-    "outside this repository: the result is a draft (PR text, comment, "
-    "measurement) for the owner to review.\n\n"
+    "action, and what would show the step is not worth it. Once approved, the "
+    "step runs as a change in tire0011/ai-research-graph and ends as a draft "
+    "pull request there that the owner reviews and merges; nothing is posted "
+    "anywhere else.\n\n"
 )
 EU_RESEARCH_REPO = "tire0011/ai-research-graph"
 _EU_CANDIDATE_CHARS = 6000
