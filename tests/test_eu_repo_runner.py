@@ -1,0 +1,110 @@
+"""Owner 2026-12-17: Nexus may change tire0011/ai-research-graph. An approved
+EU step runs there and ends as a draft pull request the owner merges."""
+
+from __future__ import annotations
+
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+from modules.eu_repo_runner import EuRepoRunner
+from modules.nexus_initiative import EU_PROPOSAL_MARK, WAITING_MARKER
+from tests.test_nexus_initiative import InitiativeFixture
+
+PR_URL = "https://github.com/tire0011/ai-research-graph/pull/90"
+
+
+class FakeWorker:
+    def __init__(self, success=True):
+        self.success, self.calls = success, []
+
+    def run(self, task, working_dir, **kwargs):
+        self.calls.append((task, working_dir, kwargs))
+        return SimpleNamespace(success=self.success, error=None if self.success else "codex crashed", stderr="")
+
+
+class FakeGit:
+    def __init__(self, *, changed=True, tests_ok=True):
+        self.changed, self.tests_ok, self.calls = changed, tests_ok, []
+
+    def __call__(self, argv, **kwargs):
+        self.calls.append(argv)
+        out, rc = "", 0
+        if argv[:2] == ["git", "clone"]:
+            Path(argv[-1], ".git").mkdir(parents=True)
+        elif argv[:3] == ["git", "status", "--porcelain"]:
+            out = " M research_graph.py\n" if self.changed else ""
+        elif "unittest" in argv:
+            rc = 0 if self.tests_ok else 1
+        elif argv[:3] == ["gh", "pr", "create"]:
+            out = PR_URL + "\n"
+        return subprocess.CompletedProcess(argv, rc, out, "FAILED test_x" if rc else "")
+
+    def ran(self, prefix):
+        return [c for c in self.calls if c[:len(prefix)] == prefix]
+
+
+class EuRepoRunnerTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = tmp.name
+
+    def _run(self, git, worker=None):
+        worker = worker or FakeWorker()
+        text = EuRepoRunner(self.root, worker, runner=git).run(1088, "Group cards", "Do it.")
+        return text, worker
+
+    def test_a_green_change_ends_as_a_draft_pr_that_nexus_does_not_merge(self):
+        git = FakeGit()
+        text, worker = self._run(git)
+        self.assertIn(PR_URL, text)
+        self.assertEqual(len(git.ran(["git", "clone"])), 1)
+        self.assertEqual(worker.calls[0][1], str(Path(self.root, "ai-research-graph")))
+        self.assertIn("agent-lab #1088", worker.calls[0][0])
+        [push] = git.ran(["git", "push"])
+        self.assertIn("HEAD:refs/heads/nexus/agent-lab-1088", push)
+        [pr] = git.ran(["gh", "pr", "create"])
+        self.assertIn("--draft", pr)
+        self.assertIn("tire0011/ai-research-graph", pr)
+        self.assertEqual(git.ran(["gh", "pr", "merge"]), [])
+
+    def test_failing_tests_open_no_pr(self):
+        git = FakeGit(tests_ok=False)
+        text, _ = self._run(git)
+        self.assertIn("fails its tests", text)
+        self.assertIn("FAILED test_x", text)
+        self.assertEqual(git.ran(["git", "push"]), [])
+        self.assertEqual(git.ran(["gh", "pr", "create"]), [])
+
+    def test_no_change_and_a_failed_run_are_reported(self):
+        self.assertIn("made no change", self._run(FakeGit(changed=False))[0])
+        git = FakeGit()
+        text, _ = self._run(git, FakeWorker(success=False))
+        self.assertIn("codex crashed", text)
+        self.assertEqual(git.ran(["git", "push"]), [])
+
+
+class EuStepDispatchTests(unittest.TestCase):
+    def test_an_approved_eu_issue_runs_in_the_research_repo_and_then_waits(self):
+        fx = InitiativeFixture()
+        runs, comments = [], []
+        runner = SimpleNamespace(run=lambda n, t, b: runs.append(n) or f"Draft pull request: {PR_URL}")
+        fx.controller = SimpleNamespace(handle_issue=lambda *a, **k: self.fail("controller must not run"))
+        issue = {"number": 1088, "title": "Group cards", "author": {"login": "tire0011"},
+                 "body": f"Do it.\n\n---\n{EU_PROPOSAL_MARK}: approved.", "comments": []}
+        svc = fx.service(issue_lister=lambda: [dict(issue)], eu_repo_runner=runner,
+                         issue_commenter=lambda n, text: comments.append((n, text)))
+        self.addCleanup(svc.close)
+        svc.tick()
+        self.assertEqual(runs, [1088])
+        [(number, text)] = comments
+        self.assertEqual(number, 1088)
+        self.assertTrue(text.startswith(WAITING_MARKER))
+        self.assertIn(PR_URL, text)
+
+
+if __name__ == "__main__":
+    unittest.main()

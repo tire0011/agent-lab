@@ -189,6 +189,14 @@ def _read_eu_candidates() -> str:
     return "\n\n".join(parts)
 
 
+def _eu_repo_runner(db_path: str):
+    """Approved EU steps run in a checkout beside the database, outside /agent."""
+    from modules.codex_worker import CodexWorker
+    from modules.eu_repo_runner import EuRepoRunner
+
+    return EuRepoRunner(str(Path(db_path).resolve().parent / "repos"), CodexWorker(db_path=db_path))
+
+
 def _open_part_issue(repo_root: str, title: str, body: str) -> int | None:
     """A part of a split issue (#626): no proposal label, it is ready to work on."""
     proc = subprocess.run(
@@ -401,6 +409,7 @@ def _build_service(args) -> NexusInitiativeService:
         issue_commenter=lambda number, text: _comment_on_issue(args.repo_root, number, text),
         proposal_creator=lambda title, body: _open_proposal(args.repo_root, title, body),
         eu_candidate_reader=_read_eu_candidates,
+        eu_repo_runner=_eu_repo_runner(args.db_path) if controller else None,
         issue_creator=lambda title, body: _open_part_issue(args.repo_root, title, body),
         issue_closer=lambda number, text: _close_issue(args.repo_root, number, text),
         proposal_releaser=lambda number, text: _release_proposal(args.repo_root, number, text),
