@@ -26,8 +26,9 @@ class FakeWorker:
 
 
 class FakeGit:
-    def __init__(self, *, changed=True, tests_ok=True):
+    def __init__(self, *, changed=True, tests_ok=True, ahead=0, pr_exists=False):
         self.changed, self.tests_ok, self.calls = changed, tests_ok, []
+        self.ahead, self.pr_exists = ahead, pr_exists
 
     def __call__(self, argv, **kwargs):
         self.calls.append(argv)
@@ -36,9 +37,13 @@ class FakeGit:
             Path(argv[-1], ".git").mkdir(parents=True)
         elif argv[:3] == ["git", "status", "--porcelain"]:
             out = " M research_graph.py\n" if self.changed else ""
+        elif argv[:2] == ["git", "rev-list"]:
+            out = f"{self.ahead}\n"
         elif "unittest" in argv:
             rc = 0 if self.tests_ok else 1
         elif argv[:3] == ["gh", "pr", "create"]:
+            if self.pr_exists:
+                return subprocess.CompletedProcess(argv, 1, "", f"a pull request already exists: {PR_URL}")
             out = PR_URL + "\n"
         return subprocess.CompletedProcess(argv, rc, out, "FAILED test_x" if rc else "")
 
@@ -85,6 +90,18 @@ class EuRepoRunnerTests(unittest.TestCase):
         text, _ = self._run(git, FakeWorker(success=False))
         self.assertIn("codex crashed", text)
         self.assertEqual(git.ran(["git", "push"]), [])
+
+    def test_a_change_the_agent_committed_itself_still_counts(self):
+        # 2026-12-17 (#1088): Codex committed, pushed and opened PR #83 itself;
+        # Nexus reported "no change".
+        git = FakeGit(changed=False, ahead=1, pr_exists=True)
+        text, worker = self._run(git)
+        self.assertNotIn("made no change", text)
+        self.assertIn(PR_URL, text)
+        self.assertEqual(git.ran(["git", "commit"]), [])  # nothing left to commit
+        self.assertEqual(len(git.ran(["git", "push"])), 1)
+        self.assertEqual(len(git.ran(["uv"])) + len([c for c in git.calls if "unittest" in c]), 1)
+        self.assertIn("do not commit, push or open a pull request", worker.calls[0][0])
 
 
 class EuStepDispatchTests(unittest.TestCase):

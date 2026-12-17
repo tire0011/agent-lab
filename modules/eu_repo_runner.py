@@ -41,8 +41,9 @@ def task_prompt(number: int, title: str, body: str) -> str:
         f"You work in a checkout of {EU_RESEARCH_REPO}. Make the change this "
         "approved step asks for, with tests, and keep it small. Follow the "
         "repository's README, CONTRIBUTING.md and RESEARCH_DECISION_GATES.md. "
-        "Do not contact anyone, open issues or post comments: the change is "
-        "reviewed as a draft pull request by the owner.\n\n"
+        "Do not contact anyone, open issues or post comments. Leave the change "
+        "uncommitted: do not commit, push or open a pull request; Nexus runs the "
+        "tests and opens the draft pull request for the owner's review.\n\n"
         f"Step (agent-lab #{number}): {title}\n\n{body}"
     )
 
@@ -87,14 +88,19 @@ class EuRepoRunner:
             if not getattr(result, "success", False):
                 return (f"The coding run in {EU_RESEARCH_REPO} failed: "
                         f"{_tail(getattr(result, 'error', None) or getattr(result, 'stderr', '') or 'no detail')}")
-            if not self._git("status", "--porcelain").stdout.strip():
+            # 2026-12-17: Codex committed, pushed and opened the PR itself, so a
+            # clean tree alone is not "no change"; commits ahead of main count.
+            dirty = bool(self._git("status", "--porcelain").stdout.strip())
+            ahead = int(self._git("rev-list", "--count", "origin/main..HEAD").stdout.strip() or 0)
+            if not dirty and not ahead:
                 return f"The coding run made no change in {EU_RESEARCH_REPO}."
             tests = self._run(test_command(), timeout=TEST_TIMEOUT_SECONDS)
             if tests.returncode != 0:
                 return (f"The change in {EU_RESEARCH_REPO} fails its tests, so no pull request was "
                         f"opened:\n\n```\n{_tail(tests.stderr or tests.stdout)}\n```")
-            self._git("add", "-A")
-            self._git("commit", "-m", f"{title}\n\nNexus, approved step tire0011/agent-lab#{number}.")
+            if dirty:
+                self._git("add", "-A")
+                self._git("commit", "-m", f"{title}\n\nNexus, approved step tire0011/agent-lab#{number}.")
             self._git("push", "--force", "origin", f"HEAD:refs/heads/{branch}")
             pr = self._run([
                 "gh", "pr", "create", "--repo", EU_RESEARCH_REPO, "--base", "main", "--head", branch,
@@ -103,6 +109,9 @@ class EuRepoRunner:
                           "Nexus does not merge it.\n\nTests: `python -m unittest discover -s tests` (Python 3.12) passed.",
             ])
             if pr.returncode != 0:
+                if "already exists" in (pr.stderr or ""):
+                    return (f"Branch `{branch}` is pushed and its pull request already exists: "
+                            f"{_tail(pr.stderr)}\n\nNexus does not merge it. Merge or close it, then answer here.")
                 return f"Branch `{branch}` is pushed, but the pull request failed: {_tail(pr.stderr)}"
             return (f"Draft pull request for the owner's review: {pr.stdout.strip()}\n\n"
                     "Nexus does not merge it. Merge or close it, then answer here.")
