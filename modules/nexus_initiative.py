@@ -158,6 +158,7 @@ DECISION_CLOSED_AS_DONE = "closed_as_done"
 # once per IDLE_REFILL_EVERY; a step touching a safeguard stays a proposal.
 DECISION_IDLE_REFILL = "idle_refill"
 EU_PROPOSAL_MARK = "EU direction (owner 2026-12-16)"
+EU_MAX_OPEN = 3  # owner 2026-12-18: at most 3 open EU steps
 EU_PROPOSAL_NOTE = (
     EU_PROPOSAL_MARK + ": this step waits for the owner's approval "
     "(remove the `proposal` label). It then runs in tire0011/ai-research-graph "
@@ -795,6 +796,7 @@ class NexusInitiativeService:
         candidates: list[Candidate] = []
         self._open_proposals = 0
         self._open_proposal_titles: list[str] = []
+        self._open_eu_titles: list[str] = []
         self._exhausted_issues = []
         self._exhausted_bodies = {}
         self._exhausted_trust = {}
@@ -805,6 +807,8 @@ class NexusInitiativeService:
                 str(label.get("name") if isinstance(label, dict) else label).lower()
                 for label in issue.get("labels") or []
             }
+            if EU_PROPOSAL_MARK in str(issue.get("body") or ""):
+                self._open_eu_titles.append(str(issue.get("title") or ""))
             if PROPOSAL_LABEL in labels:
                 # Waits for a human to review it and remove the label (#354),
                 # unless it is Nexus' own and the wait is over (#683).
@@ -2657,7 +2661,7 @@ class NexusInitiativeService:
             self._record(InitiativeDecision(
                 DECISION_IDLE_REFILL, detail="asking the planner for the next step", tick_id=uuid.uuid4().hex,
             ))
-            eu_candidates = self._read_eu_candidates()
+            eu_candidates = self._eu_planner_input()
             choice = self._planner.choose(
                 [],
                 recent=self._recent_experiments(),
@@ -2707,6 +2711,22 @@ class NexusInitiativeService:
         text = self._eu_repo_runner.run(number, candidate.title, body)
         if self._issue_commenter is not None:
             self._issue_commenter(number, f"{WAITING_MARKER}\n{text}")
+
+    def _eu_planner_input(self) -> str:
+        """Candidates plus the EU steps already open (owner 2026-12-18: #1096
+        repeated #1088). "" at ``EU_MAX_OPEN`` open steps, so the plain idle
+        refill runs instead of piling up proposals."""
+        open_titles = getattr(self, "_open_eu_titles", [])
+        if len(open_titles) >= EU_MAX_OPEN:
+            return ""
+        candidates = self._read_eu_candidates()
+        if not candidates or not open_titles:
+            return candidates
+        return (
+            "ALREADY OPEN OR IN REVIEW (do not propose the same again):\n"
+            + "\n".join(f"- {title}" for title in open_titles)
+            + "\n\n" + candidates
+        )
 
     def _read_eu_candidates(self) -> str:
         """The ai-research-graph candidates, or "" (best effort)."""
