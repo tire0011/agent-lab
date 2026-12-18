@@ -30,6 +30,7 @@ WORKER_TIMEOUT_SECONDS = 3600
 _TAIL_CHARS = 1500
 
 Runner = Callable[..., subprocess.CompletedProcess]
+_LOCAL_IGNORES = ("__pycache__/", "*.pyc")
 
 
 @dataclass(frozen=True)
@@ -83,6 +84,14 @@ class EuRepoRunner:
         self._git("fetch", "origin", "main")
         self._git("checkout", "-f", "-B", branch, "origin/main")
         self._git("clean", "-fdx")
+        # 2026-12-18: ai-research-graph#84 committed ~100 __pycache__ files the
+        # test run had written; the repository has no .gitignore for them.
+        exclude = self._dir / ".git" / "info" / "exclude"
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        lines = exclude.read_text().splitlines() if exclude.exists() else []
+        missing = [p for p in _LOCAL_IGNORES if p not in lines]
+        if missing:
+            exclude.write_text("\n".join([*lines, *missing]) + "\n")
 
     def run(self, number: int, title: str, body: str) -> EuStepResult:
         branch = f"nexus/agent-lab-{number}"

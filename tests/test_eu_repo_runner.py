@@ -82,6 +82,16 @@ class EuRepoRunnerTests(unittest.TestCase):
         self.assertIn("--squash", merge)
         self.assertIn("tire0011/ai-research-graph", merge)
 
+    def test_test_caches_are_never_committed(self):
+        # 2026-12-18: ai-research-graph#84 carried ~100 __pycache__ files.
+        self._run(FakeGit())
+        exclude = Path(self.root, "ai-research-graph", ".git", "info", "exclude").read_text()
+        self.assertIn("__pycache__/", exclude.splitlines())
+        self.assertIn("*.pyc", exclude.splitlines())
+        self._run(FakeGit())  # a second run does not repeat the lines
+        exclude = Path(self.root, "ai-research-graph", ".git", "info", "exclude").read_text()
+        self.assertEqual(exclude.splitlines().count("*.pyc"), 1)
+
     def test_a_failed_merge_is_reported_not_counted_as_done(self):
         text, _ = self._run(FakeGit(merge_ok=False))
         self.assertFalse(self.last.merged)
