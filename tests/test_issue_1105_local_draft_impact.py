@@ -237,14 +237,10 @@ class VerdictTests(unittest.TestCase):
                                report.no_draft.first_try_merge_share)
 
     def test_plus_5_points_and_minus_10_percent_gives_disable(self):
-        # Draft arm: 4/5 merged (80%); no-draft: 15/20... keep it simple:
-        # draft 4/5 (80%), no_draft 15/20 is overkill; use 5 arms:
-        # draft 4/5 = 80%, no_draft 15/20 -> too many. Use:
-        # draft: 5 first tries, 4 merged (80%)
-        # no_draft: 5 first tries, ... 80% - 5 points = 75% -> not integral.
-        # Use 20 experiments per arm for clean percentages:
-        # draft: 16/20 = 80%, no_draft: 15/20 = 75% -> +5 points.
-        # seconds: draft 540s vs no_draft 600s -> -10%.
+        # 20 experiments per arm for clean percentages:
+        # draft 16/20 = 80%, no_draft 15/20 = 75% -> only +5 points (< 15).
+        # seconds: draft 540s vs no_draft 600s -> only -10% (< 25%).
+        # Neither keep rule fires, so the verdict is disable.
         _fill_arm(self.fx, "draft", 100, 20, handover=True, merged_count=16,
                   implementing_seconds=540.0)
         _fill_arm(self.fx, "nodraft", 200, 20, handover=False, merged_count=15,
@@ -294,15 +290,21 @@ class VerdictTests(unittest.TestCase):
                   implementing_seconds=600.0)
         _fill_arm(self.fx, "nodraft", 200, 5, handover=False, merged_count=0,
                   implementing_seconds=600.0)
-        # One experiment that started before the window.
+        # One experiment that started before the window: excluded from both
+        # arms even though it has a handover row.
         self.fx.add_experiment("old-1", 500, handover=True, merged=True,
                                implementing_seconds=600.0,
-                               started_day=1, created_day=1)
-        # started_day=1 -> 2026-08-01T00:00:00, which is == SINCE, so it IS in
-        # the window. Use a day before instead.
+                               created_at="2026-07-29T00:00:00+00:00",
+                               started_at="2026-07-30T00:00:00+00:00")
+        # One experiment that starts exactly at `until`: the window is
+        # half-open, so it is excluded too.
+        self.fx.add_experiment("new-1", 501, handover=True, merged=True,
+                               implementing_seconds=600.0,
+                               created_at="2026-08-15T00:00:00+00:00",
+                               started_at="2026-08-15T00:00:00+00:00")
         report = measure(self.fx.conn, SINCE, UNTIL)
-        # old-1 started exactly at SINCE, so it counts (half-open [since, until)).
-        self.assertEqual(report.draft.n, 6)
+        self.assertEqual(report.draft.n, 5)
+        self.assertEqual(report.no_draft.n, 5)
 
     def test_applied_tests_pass_share_of_finished_drafts(self):
         _fill_arm(self.fx, "draft", 100, 5, handover=True, merged_count=5,
@@ -505,6 +507,56 @@ class RobustnessTests(unittest.TestCase):
         after = "\n".join(self.fx.conn.iterdump())
         self.assertEqual(first.to_dict(), second.to_dict())
         self.assertEqual(before, after)
+
+    def test_measure_preserves_callers_row_factory(self):
+        # measure needs named-column access internally, but it must not
+        # reconfigure the caller's connection: whatever row_factory was in
+        # place before the call is still in place after it.
+        self._fill_both_arms()
+        conn = self.fx.conn
+        self.assertIsNone(conn.row_factory)
+        first = measure(conn, SINCE, UNTIL)
+        self.assertIsNone(conn.row_factory)
+        # The caller's own queries still return plain tuples.
+        row = conn.execute("SELECT id FROM experiments LIMIT 1").fetchone()
+        self.assertIsInstance(row, tuple)
+        # A caller that already uses the Row factory keeps it, and the
+        # report is identical either way.
+        conn.row_factory = sqlite3.Row
+        try:
+            second = measure(conn, SINCE, UNTIL)
+            self.assertIs(conn.row_factory, sqlite3.Row)
+        finally:
+            conn.row_factory = None
+        self.assertEqual(first.to_dict(), second.to_dict())
+
+    def test_half_written_link_row_is_skipped(self):
+        # A crashed write can leave a link row whose issue_number is not an
+        # integer (SQLite stores TEXT in an INTEGER-affinity column). The
+        # report must skip that row and fall back to source_type/goal
+        # resolution instead of crashing.
+        self._fill_both_arms()
+        self.fx.conn.execute(
+            """
+            CREATE TABLE github_experiment_links (
+                experiment_id TEXT PRIMARY KEY,
+                issue_number INTEGER NOT NULL
+            )
+            """
+        )
+        self.fx.conn.execute(
+            "INSERT INTO github_experiment_links (experiment_id, issue_number) "
+            "VALUES ('linked-1', 'not-a-number')"
+        )
+        self.fx.add_experiment("linked-1", 777, handover=False, merged=True,
+                               implementing_seconds=600.0)
+        self.fx.conn.commit()
+        report = measure(self.fx.conn, SINCE, UNTIL)
+        # linked-1 resolves via source_type/source_id (issue 777) and lands
+        # in no_draft as that issue's first paid try.
+        self.assertEqual(report.no_draft.n, 6)
+        self.assertEqual(report.no_draft.first_try_count, 6)
+        self.assertEqual(report.no_draft.first_try_merged, 4)
 
     def test_measure_works_on_a_read_only_connection(self):
         self._fill_both_arms()

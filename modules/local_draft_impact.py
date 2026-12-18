@@ -167,8 +167,15 @@ def _load_issue_links(conn: sqlite3.Connection) -> dict[str, int]:
         except sqlite3.Error:
             continue
         for experiment_id, issue_number in rows:
-            if experiment_id and issue_number:
+            if not experiment_id or not issue_number:
+                continue
+            try:
                 links.setdefault(str(experiment_id), int(issue_number))
+            except (TypeError, ValueError):
+                # A half-written link row (SQLite happily stores TEXT in an
+                # INTEGER-affinity column) must not crash the report; the
+                # experiment falls back to source_type/goal resolution.
+                continue
     return links
 
 
@@ -430,8 +437,9 @@ def measure(conn: sqlite3.Connection, since: Any, until: Any) -> Report:
 
     Returns a :class:`Report` with per-arm statistics, the draft outcome share
     and the keep/disable/insufficient verdict. Pure and read-only: nothing is
-    written, so calling it twice (or after an interrupted run) returns the
-    same report.
+    written and the connection is left exactly as it was found (its
+    ``row_factory`` included), so calling it twice (or after an interrupted
+    run) returns the same report.
 
     First-try semantics (#1105 review finding 1): an experiment counts as a
     first try only when it is its issue's chronologically first paid
@@ -442,42 +450,48 @@ def measure(conn: sqlite3.Connection, since: Any, until: Any) -> Report:
     """
     since_iso = _iso(since)
     until_iso = _iso(until)
+    # Column access by name needs the Row factory, but measure must stay
+    # pure: the caller's connection is restored afterwards (also on error),
+    # so their subsequent queries keep returning what they expect.
+    previous_factory = conn.row_factory
     conn.row_factory = sqlite3.Row
+    try:
+        links = _load_issue_links(conn)
+        rows = _load_paid_issue_experiments(conn, since_iso, until_iso, links)
+        handover_ids = _handover_experiment_ids(conn)
+        merged_ids = _merged_experiment_ids(conn)
+        first_try_ids = _global_first_try_ids(conn, links)
 
-    links = _load_issue_links(conn)
-    rows = _load_paid_issue_experiments(conn, since_iso, until_iso, links)
-    handover_ids = _handover_experiment_ids(conn)
-    merged_ids = _merged_experiment_ids(conn)
-    first_try_ids = _global_first_try_ids(conn, links)
+        draft_experiments: list[dict[str, Any]] = []
+        no_draft_experiments: list[dict[str, Any]] = []
+        for row in rows:
+            experiment = {
+                "id": str(row["id"]),
+                "issue": _issue_number(row, links),
+                "implementation_seconds": _implementation_seconds(conn, str(row["id"])),
+                "is_first_try": str(row["id"]) in first_try_ids,
+            }
+            if str(row["id"]) in handover_ids:
+                draft_experiments.append(experiment)
+            else:
+                no_draft_experiments.append(experiment)
 
-    draft_experiments: list[dict[str, Any]] = []
-    no_draft_experiments: list[dict[str, Any]] = []
-    for row in rows:
-        experiment = {
-            "id": str(row["id"]),
-            "issue": _issue_number(row, links),
-            "implementation_seconds": _implementation_seconds(conn, str(row["id"])),
-            "is_first_try": str(row["id"]) in first_try_ids,
-        }
-        if str(row["id"]) in handover_ids:
-            draft_experiments.append(experiment)
-        else:
-            no_draft_experiments.append(experiment)
+        draft = _arm_stats(draft_experiments, merged_ids)
+        no_draft = _arm_stats(no_draft_experiments, merged_ids)
+        pass_share, finished, passed = _draft_outcome_share(conn, since_iso, until_iso)
 
-    draft = _arm_stats(draft_experiments, merged_ids)
-    no_draft = _arm_stats(no_draft_experiments, merged_ids)
-    pass_share, finished, passed = _draft_outcome_share(conn, since_iso, until_iso)
-
-    return Report(
-        since=since_iso,
-        until=until_iso,
-        draft=draft,
-        no_draft=no_draft,
-        applied_tests_pass_share=pass_share,
-        finished_drafts=finished,
-        applied_tests_pass=passed,
-        verdict=_verdict(draft, no_draft),
-    )
+        return Report(
+            since=since_iso,
+            until=until_iso,
+            draft=draft,
+            no_draft=no_draft,
+            applied_tests_pass_share=pass_share,
+            finished_drafts=finished,
+            applied_tests_pass=passed,
+            verdict=_verdict(draft, no_draft),
+        )
+    finally:
+        conn.row_factory = previous_factory
 
 
 def render_markdown(report: Report) -> str:
