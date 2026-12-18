@@ -158,14 +158,21 @@ class EuDirectionTests(unittest.TestCase):
         svc.tick()
         return svc
 
-    def test_an_eu_step_is_always_a_proposal_for_the_owner(self):
+    def test_an_eu_step_opens_as_work_without_approval(self):
+        # Owner 2026-12-18: work on ai-research-graph needs no approval.
         planner = StubPlanner(title="Check #467 evidence", body="Compare the stored results.")
         self._tick(planner, lambda: self.CANDIDATES)
         self.assertEqual(planner.kwargs["eu_candidates"], self.CANDIDATES)
-        self.assertEqual(self.created, [])
-        [(title, body)] = self.proposed
+        self.assertEqual(self.proposed, [])
+        [(title, body)] = self.created
         self.assertEqual(title, "Check #467 evidence")
         self.assertIn(EU_PROPOSAL_MARK, body)
+
+    def test_an_eu_step_naming_a_safeguard_still_waits_as_a_proposal(self):
+        self._tick(StubPlanner(title="Raise the daily budget", body="change daily_budget"),
+                   lambda: self.CANDIDATES)
+        self.assertEqual(self.created, [])
+        self.assertEqual([t for t, _ in self.proposed], ["Raise the daily budget"])
 
     def _eu_issue(self, number, title):
         return {"number": number, "title": title, "author": {"login": "tire0011"},
@@ -191,13 +198,14 @@ class EuDirectionTests(unittest.TestCase):
         self.assertIn("do not propose the same again", sent)
         self.assertIn("- One card per source issue", sent)
         self.assertIn(self.CANDIDATES, sent)
-        self.assertEqual([t for t, _ in self.proposed], ["Next EU step"])
+        self.assertEqual([t for t, _ in self.created], ["Next EU step"])
 
     def test_at_three_open_eu_steps_no_new_one_is_proposed(self):
         issues = [self._eu_issue(n, f"Step {n}") for n in (1, 2, 3)]
         planner = self._tick_with(issues)
         self.assertEqual(planner.kwargs["eu_candidates"], "")
-        self.assertEqual(self.proposed, [])  # the plain refill runs instead
+        self.assertEqual(self.proposed, [])
+        self.assertEqual([t for t, _ in self.created], ["Next EU step"])  # the plain refill runs instead
 
     def test_without_candidates_the_plain_refill_runs(self):
         def broken():

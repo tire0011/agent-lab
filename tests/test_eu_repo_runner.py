@@ -1,5 +1,5 @@
-"""Owner 2026-12-17: Nexus may change tire0011/ai-research-graph. An approved
-EU step runs there and ends as a draft pull request the owner merges."""
+"""Owner 2026-12-17/18: Nexus may change tire0011/ai-research-graph. An EU
+step runs there and Nexus merges it when its tests pass."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from modules.eu_repo_runner import EuRepoRunner
+from modules.eu_repo_runner import EuRepoRunner, EuStepResult
 from modules.nexus_initiative import EU_PROPOSAL_MARK, WAITING_MARKER
 from tests.test_nexus_initiative import InitiativeFixture
 
@@ -26,9 +26,9 @@ class FakeWorker:
 
 
 class FakeGit:
-    def __init__(self, *, changed=True, tests_ok=True, ahead=0, pr_exists=False):
+    def __init__(self, *, changed=True, tests_ok=True, ahead=0, pr_exists=False, merge_ok=True):
         self.changed, self.tests_ok, self.calls = changed, tests_ok, []
-        self.ahead, self.pr_exists = ahead, pr_exists
+        self.ahead, self.pr_exists, self.merge_ok = ahead, pr_exists, merge_ok
 
     def __call__(self, argv, **kwargs):
         self.calls.append(argv)
@@ -45,6 +45,8 @@ class FakeGit:
             if self.pr_exists:
                 return subprocess.CompletedProcess(argv, 1, "", f"a pull request already exists: {PR_URL}")
             out = PR_URL + "\n"
+        elif argv[:3] == ["gh", "pr", "merge"] and not self.merge_ok:
+            return subprocess.CompletedProcess(argv, 1, "", "base branch policy prohibits the merge")
         return subprocess.CompletedProcess(argv, rc, out, "FAILED test_x" if rc else "")
 
     def ran(self, prefix):
@@ -59,12 +61,15 @@ class EuRepoRunnerTests(unittest.TestCase):
 
     def _run(self, git, worker=None):
         worker = worker or FakeWorker()
-        text = EuRepoRunner(self.root, worker, runner=git).run(1088, "Group cards", "Do it.")
-        return text, worker
+        result = EuRepoRunner(self.root, worker, runner=git).run(1088, "Group cards", "Do it.")
+        self.assertIsInstance(result, EuStepResult)
+        self.last = result
+        return result.text, worker
 
-    def test_a_green_change_ends_as_a_draft_pr_that_nexus_does_not_merge(self):
+    def test_a_green_change_is_merged_by_nexus(self):
         git = FakeGit()
         text, worker = self._run(git)
+        self.assertTrue(self.last.merged)
         self.assertIn(PR_URL, text)
         self.assertEqual(len(git.ran(["git", "clone"])), 1)
         self.assertEqual(worker.calls[0][1], str(Path(self.root, "ai-research-graph")))
@@ -72,17 +77,25 @@ class EuRepoRunnerTests(unittest.TestCase):
         [push] = git.ran(["git", "push"])
         self.assertIn("HEAD:refs/heads/nexus/agent-lab-1088", push)
         [pr] = git.ran(["gh", "pr", "create"])
-        self.assertIn("--draft", pr)
         self.assertIn("tire0011/ai-research-graph", pr)
-        self.assertEqual(git.ran(["gh", "pr", "merge"]), [])
+        [merge] = git.ran(["gh", "pr", "merge"])
+        self.assertIn("--squash", merge)
+        self.assertIn("tire0011/ai-research-graph", merge)
+
+    def test_a_failed_merge_is_reported_not_counted_as_done(self):
+        text, _ = self._run(FakeGit(merge_ok=False))
+        self.assertFalse(self.last.merged)
+        self.assertIn("merge failed", text)
 
     def test_failing_tests_open_no_pr(self):
         git = FakeGit(tests_ok=False)
         text, _ = self._run(git)
         self.assertIn("fails its tests", text)
         self.assertIn("FAILED test_x", text)
+        self.assertFalse(self.last.merged)
         self.assertEqual(git.ran(["git", "push"]), [])
         self.assertEqual(git.ran(["gh", "pr", "create"]), [])
+        self.assertEqual(git.ran(["gh", "pr", "merge"]), [])
 
     def test_no_change_and_a_failed_run_are_reported(self):
         self.assertIn("made no change", self._run(FakeGit(changed=False))[0])
@@ -97,7 +110,7 @@ class EuRepoRunnerTests(unittest.TestCase):
         git = FakeGit(changed=False, ahead=1, pr_exists=True)
         text, worker = self._run(git)
         self.assertNotIn("made no change", text)
-        self.assertIn(PR_URL, text)
+        self.assertTrue(self.last.merged)  # the existing PR is merged
         self.assertEqual(git.ran(["git", "commit"]), [])  # nothing left to commit
         self.assertEqual(len(git.ran(["git", "push"])), 1)
         self.assertEqual(len(git.ran(["uv"])) + len([c for c in git.calls if "unittest" in c]), 1)
@@ -105,22 +118,31 @@ class EuRepoRunnerTests(unittest.TestCase):
 
 
 class EuStepDispatchTests(unittest.TestCase):
-    def test_an_approved_eu_issue_runs_in_the_research_repo_and_then_waits(self):
+    def _tick(self, result):
         fx = InitiativeFixture()
-        runs, comments = [], []
-        runner = SimpleNamespace(run=lambda n, t, b: runs.append(n) or f"Draft pull request: {PR_URL}")
+        self.runs, self.comments, self.closed = [], [], []
+        runner = SimpleNamespace(run=lambda n, t, b: self.runs.append(n) or result)
         fx.controller = SimpleNamespace(handle_issue=lambda *a, **k: self.fail("controller must not run"))
-        issue = {"number": 1088, "title": "Group cards", "author": {"login": "tire0011"},
-                 "body": f"Do it.\n\n---\n{EU_PROPOSAL_MARK}: approved.", "comments": []}
+        issue = {"number": 1095, "title": "open_question signal", "author": {"login": "tire0011"},
+                 "body": f"Do it.\n\n---\n{EU_PROPOSAL_MARK}: runs.", "comments": []}
         svc = fx.service(issue_lister=lambda: [dict(issue)], eu_repo_runner=runner,
-                         issue_commenter=lambda n, text: comments.append((n, text)))
+                         issue_commenter=lambda n, text: self.comments.append((n, text)),
+                         issue_closer=lambda n, text: self.closed.append((n, text)))
         self.addCleanup(svc.close)
         svc.tick()
-        self.assertEqual(runs, [1088])
-        [(number, text)] = comments
-        self.assertEqual(number, 1088)
+
+    def test_a_merged_eu_step_closes_its_issue(self):
+        self._tick(EuStepResult(True, f"Merged: {PR_URL}"))
+        self.assertEqual(self.runs, [1095])
+        self.assertEqual(self.closed, [(1095, f"Merged: {PR_URL}")])
+        self.assertEqual(self.comments, [])
+
+    def test_a_failed_eu_step_waits_for_the_owner(self):
+        self._tick(EuStepResult(False, "fails its tests"))
+        self.assertEqual(self.closed, [])
+        [(number, text)] = self.comments
+        self.assertEqual(number, 1095)
         self.assertTrue(text.startswith(WAITING_MARKER))
-        self.assertIn(PR_URL, text)
 
 
 if __name__ == "__main__":
