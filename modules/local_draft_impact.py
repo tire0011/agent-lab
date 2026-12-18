@@ -13,9 +13,16 @@ it computes:
 - ``n``: how many experiments landed in the arm;
 - ``median_implementation_seconds``: median seconds from the experiment's
   ``implementing`` -> ``verifying`` timestamps in ``activity_log``;
-- ``first_try_merge_share``: among the arm's experiments that are the first
-  experiment of their issue, the share whose ``experiment_adoptions`` row
-  reached ``adopted`` (merged).
+- ``first_try_merge_share``: among the arm's experiments that are their
+  issue's chronologically first paid experiment *globally* (across all time
+  and both arms - not merely the earliest one inside the window or the
+  arm), the share whose ``experiment_adoptions`` row reached ``adopted``
+  (merged). A retry never counts as a first try: when the issue's real
+  first paid experiment sits in the other arm or started before ``since``,
+  the issue contributes no first-try data point to this arm. This is the
+  normal draft case - a draft is made on a budget-exhausted tick, often
+  after a paid try already failed, and handed to the next paid start,
+  which is a retry (#1105 review finding 1).
 
 Across all finished ``local_drafts`` rows in the window it also computes the
 ``applied_tests_pass`` share - how often a draft produced a patch whose
@@ -115,6 +122,25 @@ def _iso(value: Any) -> str:
     return str(value)
 
 
+def _parse_moment(value: Any) -> datetime | None:
+    """Parse *value* as an ISO timestamp; ``None`` when unparseable.
+
+    Naive timestamps are treated as UTC so aware and naive values never mix
+    in a subtraction or comparison (a half-written row must not crash the
+    report). A trailing ``Z`` is accepted too.
+    """
+    text = str(value).strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        moment = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment
+
+
 def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
     row = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
@@ -122,24 +148,41 @@ def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
     return row is not None
 
 
-def _issue_number(conn: sqlite3.Connection, row: sqlite3.Row) -> int | None:
-    """The GitHub issue number of an experiment row, or ``None``.
+def _load_issue_links(conn: sqlite3.Connection) -> dict[str, int]:
+    """Batch-load ``experiment_id -> issue_number`` from the GitHub link tables.
 
-    Same resolution order as :func:`modules.local_shadow_replay._issue_number`:
-    linked tables first, then ``source_type``/``source_id``, then a
-    ``GitHub Issue #N`` mark in the goal text.
+    One query per table instead of one per experiment row; the report also
+    scans experiments outside the window (see :func:`_global_first_try_ids`),
+    so per-row lookups would be needlessly slow. Missing/broken tables yield
+    an empty map, exactly like the per-row version did.
     """
+    links: dict[str, int] = {}
     for table in ("github_experiment_links", "github_work_links"):
         if not _table_exists(conn, table):
             continue
         try:
-            found = conn.execute(
-                f"SELECT issue_number FROM {table} WHERE experiment_id=?", (row["id"],)
-            ).fetchone()
+            rows = conn.execute(
+                f"SELECT experiment_id, issue_number FROM {table}"
+            ).fetchall()
         except sqlite3.Error:
             continue
-        if found and found[0]:
-            return int(found[0])
+        for experiment_id, issue_number in rows:
+            if experiment_id and issue_number:
+                links.setdefault(str(experiment_id), int(issue_number))
+    return links
+
+
+def _issue_number(row: sqlite3.Row, links: dict[str, int]) -> int | None:
+    """The GitHub issue number of an experiment row, or ``None``.
+
+    Same resolution order as :func:`modules.local_shadow_replay._issue_number`:
+    linked tables first, then ``source_type``/``source_id``, then a
+    ``GitHub Issue #N`` mark in the goal text. *links* is the batched map
+    from :func:`_load_issue_links`.
+    """
+    linked = links.get(str(row["id"]))
+    if linked:
+        return linked
     if str(row["source_type"] or "") in ISSUE_SOURCE_TYPES and str(row["source_id"] or "").isdigit():
         return int(str(row["source_id"]))
     match = _GOAL_ISSUE_RE.search(str(row["goal"] or ""))
@@ -147,7 +190,7 @@ def _issue_number(conn: sqlite3.Connection, row: sqlite3.Row) -> int | None:
 
 
 def _load_paid_issue_experiments(
-    conn: sqlite3.Connection, since: str, until: str
+    conn: sqlite3.Connection, since: str, until: str, links: dict[str, int]
 ) -> list[sqlite3.Row]:
     """Issue experiments in ``[since, until)`` that had a paid start."""
     marks = ", ".join("?" for _ in PAID_PROVIDERS)
@@ -165,7 +208,51 @@ def _load_paid_issue_experiments(
         """,
         (since, until, *PAID_PROVIDERS),
     ).fetchall()
-    return [row for row in rows if _issue_number(conn, row) is not None]
+    return [row for row in rows if _issue_number(row, links) is not None]
+
+
+def _global_first_try_ids(conn: sqlite3.Connection, links: dict[str, int]) -> set[str]:
+    """Ids of each issue's chronologically first paid experiment, across all time.
+
+    The first-try merge share must measure the issue's real first paid
+    start, not the earliest experiment that happens to sit in one arm inside
+    the window (#1105 review finding 1): a draft is usually handed to a
+    *retry* after an earlier paid try failed, and that retry must not count
+    as a first try. Only experiments with a paid start (paid provider,
+    ``implementation_started_at`` set) are candidates - an experiment that
+    never started paid work is not a paid try. Ordering is by start time
+    (unparseable timestamps sort last), then ``created_at``, then ``id``,
+    so the choice is deterministic. Issues whose first paid experiment
+    started outside the window contribute no first-try data point at all:
+    only in-window experiments are placed in arms.
+    """
+    marks = ", ".join("?" for _ in PAID_PROVIDERS)
+    try:
+        rows = conn.execute(
+            f"""
+            SELECT id, goal, source_type, source_id, created_at,
+                   implementation_started_at
+            FROM experiments
+            WHERE implementation_started_at IS NOT NULL
+              AND implementation_started_at != ''
+              AND implementation_provider IN ({marks})
+            """,
+            PAID_PROVIDERS,
+        ).fetchall()
+    except sqlite3.Error:
+        return set()
+    far_future = datetime.max.replace(tzinfo=timezone.utc)
+    best: dict[int, tuple[tuple[datetime, str, str], str]] = {}
+    for row in rows:
+        issue = _issue_number(row, links)
+        if issue is None:
+            continue
+        moment = _parse_moment(row["implementation_started_at"]) or far_future
+        key = (moment, str(row["created_at"] or ""), str(row["id"]))
+        current = best.get(issue)
+        if current is None or key < current[0]:
+            best[issue] = (key, str(row["id"]))
+    return {experiment_id for _, experiment_id in best.values()}
 
 
 def _handover_experiment_ids(conn: sqlite3.Connection) -> set[str]:
@@ -224,9 +311,8 @@ def _implementation_seconds(
         return None
     implementing_at: datetime | None = None
     for timestamp, to_status in rows:
-        try:
-            moment = datetime.fromisoformat(str(timestamp))
-        except ValueError:
+        moment = _parse_moment(timestamp)
+        if moment is None:
             continue
         if to_status == "implementing" and implementing_at is None:
             implementing_at = moment
@@ -252,8 +338,13 @@ def _arm_stats(
 ) -> ArmStats:
     """Compute :class:`ArmStats` for one arm from its experiment dicts.
 
-    Each dict carries ``id``, ``issue``, ``created_at`` and
-    ``implementation_seconds`` (``None`` when unknown).
+    Each dict carries ``id``, ``issue``, ``implementation_seconds``
+    (``None`` when unknown) and ``is_first_try`` - whether the experiment is
+    its issue's chronologically first paid experiment globally (see
+    :func:`_global_first_try_ids`). Only first tries contribute to the
+    first-try merge share; retries count toward ``n`` and the median seconds
+    only, so an issue never contributes more than one first-try data point
+    and never to both arms.
     """
     n = len(experiments)
     seconds = [
@@ -263,21 +354,9 @@ def _arm_stats(
     ]
     median_seconds = _median(seconds)
 
-    # First-try merge share: group by issue, the earliest experiment (by
-    # created_at, then id) is the issue's first try.
-    by_issue: dict[int, list[dict[str, Any]]] = {}
-    for experiment in experiments:
-        by_issue.setdefault(experiment["issue"], []).append(experiment)
-    first_try_count = 0
-    first_try_merged = 0
-    for issue_experiments in by_issue.values():
-        ordered = sorted(
-            issue_experiments, key=lambda e: (str(e["created_at"] or ""), str(e["id"]))
-        )
-        first = ordered[0]
-        first_try_count += 1
-        if str(first["id"]) in merged_ids:
-            first_try_merged += 1
+    first_tries = [e for e in experiments if e["is_first_try"]]
+    first_try_count = len(first_tries)
+    first_try_merged = sum(1 for e in first_tries if str(e["id"]) in merged_ids)
     share = (first_try_merged / first_try_count) if first_try_count else None
     return ArmStats(
         n=n,
@@ -350,24 +429,35 @@ def measure(conn: sqlite3.Connection, since: Any, until: Any) -> Report:
     drafts.
 
     Returns a :class:`Report` with per-arm statistics, the draft outcome share
-    and the keep/disable/insufficient verdict. Pure and read-only.
+    and the keep/disable/insufficient verdict. Pure and read-only: nothing is
+    written, so calling it twice (or after an interrupted run) returns the
+    same report.
+
+    First-try semantics (#1105 review finding 1): an experiment counts as a
+    first try only when it is its issue's chronologically first paid
+    experiment across the whole database - not merely the earliest one in
+    the window or in its arm. A retry whose issue's real first paid try sits
+    in the other arm or started before ``since`` contributes to ``n`` and
+    the median seconds but never to the first-try merge share.
     """
     since_iso = _iso(since)
     until_iso = _iso(until)
     conn.row_factory = sqlite3.Row
 
-    rows = _load_paid_issue_experiments(conn, since_iso, until_iso)
+    links = _load_issue_links(conn)
+    rows = _load_paid_issue_experiments(conn, since_iso, until_iso, links)
     handover_ids = _handover_experiment_ids(conn)
     merged_ids = _merged_experiment_ids(conn)
+    first_try_ids = _global_first_try_ids(conn, links)
 
     draft_experiments: list[dict[str, Any]] = []
     no_draft_experiments: list[dict[str, Any]] = []
     for row in rows:
         experiment = {
             "id": str(row["id"]),
-            "issue": _issue_number(conn, row),
-            "created_at": str(row["created_at"] or ""),
+            "issue": _issue_number(row, links),
             "implementation_seconds": _implementation_seconds(conn, str(row["id"])),
+            "is_first_try": str(row["id"]) in first_try_ids,
         }
         if str(row["id"]) in handover_ids:
             draft_experiments.append(experiment)
