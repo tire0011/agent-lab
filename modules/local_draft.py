@@ -191,17 +191,29 @@ def _ensure_handovers_table(conn: sqlite3.Connection) -> None:
     _migrate_local_draft_handovers(conn)
 
 
-def _experiment_issue(experiment: Any) -> int | None:
-    """The GitHub issue number of *experiment*: from ``source_type == 'issue'`` /
-    ``source_id``, or from a ``GitHub Issue #N`` mark in the goal text."""
-    if str(getattr(experiment, "source_type", "") or "") == "issue" and str(
-        getattr(experiment, "source_id", "") or ""
-    ).isdigit():
-        return int(str(experiment.source_id))
-    match = re.search(r"GitHub Issue #(\d+)", str(getattr(experiment, "goal", "") or ""))
+def issue_number(source_type: Any, source_id: Any, goal: Any) -> int | None:
+    """The GitHub issue number from ``source_type == 'issue'`` / ``source_id``,
+    or from a ``GitHub Issue #N`` mark in the goal text.
+
+    Pure over the raw column values so the #1105 impact measurement
+    (:mod:`modules.local_draft_impact`) resolves cohort issues exactly the way
+    handover recording does.
+    """
+    if str(source_type or "") == "issue" and str(source_id or "").isdigit():
+        return int(str(source_id))
+    match = re.search(r"GitHub Issue #(\d+)", str(goal or ""))
     if match:
         return int(match.group(1))
     return None
+
+
+def _experiment_issue(experiment: Any) -> int | None:
+    """The GitHub issue number of *experiment* (see :func:`issue_number`)."""
+    return issue_number(
+        getattr(experiment, "source_type", ""),
+        getattr(experiment, "source_id", ""),
+        getattr(experiment, "goal", ""),
+    )
 
 
 def record_handover(db_path: str, experiment: Any, row: dict[str, Any]) -> None:
