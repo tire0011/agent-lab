@@ -17,10 +17,12 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 os.environ.setdefault("AGENT_API_KEY", "test-key")
 
 from modules import review_findings, review_trend
+from modules import review_size_stats as rss
 from modules.local_review_fix import _findings as local_review_fix_findings
 from modules.nexus_initiative import REVIEW_RETRY_REASON
 from modules.nexus_planner import IssuePlanner, planning_prompt
@@ -559,6 +561,241 @@ class SimplerDesignNoteTests(unittest.TestCase):
             )
         finally:
             del os.environ[review_trend._NOTE_ENV]
+
+
+class ReviewFixTests(unittest.TestCase):
+    """The three blocking findings of the e138e300 review (#827)."""
+
+    ISSUE = {"number": 812, "author": {"login": "outside-agent"},
+             "title": "Stuck issue", "body": "Coordinate publication everywhere."}
+
+    def setUp(self):
+        self.fx = InitiativeFixture()
+        with sqlite3.connect(self.fx.db_path) as conn:
+            for column in ("diff_files", "diff_added", "diff_removed"):
+                conn.execute(f"ALTER TABLE experiments ADD COLUMN {column} INTEGER")
+        os.environ.pop(rss.SPLIT_DIFF_LINES_ENV, None)
+        self.prompts: list[str] = []
+        self.calls: list[tuple[int, str, str]] = []
+
+    def _block(self, exp_id, ended, *, reason, lines=None, error=None):
+        self.fx.add_experiment(exp_id, "succeeded", adoption="failed", ended=ended)
+        with sqlite3.connect(self.fx.db_path) as conn:
+            conn.execute("UPDATE experiment_adoptions SET reason = ? WHERE experiment_id = ?",
+                         (reason, exp_id))
+            if error is not None:
+                conn.execute("UPDATE experiments SET error = ? WHERE id = ?", (error, exp_id))
+            if lines is not None:
+                conn.execute("UPDATE experiments SET diff_files = 3, diff_added = ?, "
+                             "diff_removed = ? WHERE id = ?", (lines - 10, 10, exp_id))
+            conn.execute("INSERT INTO github_experiment_links (experiment_id, issue_number) "
+                         "VALUES (?, 812)", (exp_id,))
+
+    def _writer(self, number, body, findings):
+        self.calls.append((number, body, findings))
+        return "The git commit is the source of truth; the SQLite row is a cache."
+
+    def _service(self, issues=None, *, writer=None):
+        def complete(prompt):
+            self.prompts.append(prompt)
+            return json.dumps({"issue": None, "reason": "nothing fits"})
+
+        self.fx.adoption.assess_failure = lambda _id: SimpleNamespace(retryable=False)
+        svc = self.fx.service(
+            issue_creator=MagicMock(),
+            issue_commenter=lambda n, t: None,
+            planner=IssuePlanner(complete),
+            split_note_writer=writer or self._writer,
+        )
+        # The tests seed the approval registry themselves.
+        svc._issue_lister = lambda: [dict(i) for i in (issues or [self.ISSUE])]
+        self.addCleanup(svc.close)
+        return svc
+
+    def _section(self, index=0):
+        return self.prompts[index].split("ISSUES OUT OF ATTEMPTS:", 1)[1]
+
+    # (1) size guard and trend guard both match -------------------------------
+
+    def test_large_and_growing_reviews_get_the_trend_reason_and_the_note(self):
+        self._block("e1", "2026-10-01T00:00:00+00:00", reason=_reason(5), lines=450)
+        self._block("e2", "2026-10-02T00:00:00+00:00", reason=_reason(6), lines=500)
+        approve_issue(self.fx.db_path, self.ISSUE)
+        svc = self._service()
+
+        _, exhausted = svc._issue_attempts()
+        self.assertEqual(exhausted[812]["last_reason"], "review findings did not shrink (5 -> 6)")
+        self.assertTrue(exhausted[812]["split_guard"])
+        self.assertTrue(exhausted[812]["trend_guard"])
+
+        svc.tick()
+        self.assertEqual(len(self.calls), 1)
+        section = self._section()
+        self.assertIn("[split required]: review findings did not shrink (5 -> 6)", section)
+        self.assertIn("the SQLite row is a cache", section)
+
+    def test_large_but_shrinking_reviews_keep_the_size_reason_without_a_note(self):
+        self._block("e1", "2026-10-01T00:00:00+00:00", reason=_reason(6), lines=450)
+        self._block("e2", "2026-10-02T00:00:00+00:00", reason=_reason(3), lines=500)
+        approve_issue(self.fx.db_path, self.ISSUE)
+        svc = self._service()
+
+        _, exhausted = svc._issue_attempts()
+        self.assertTrue(exhausted[812]["split_guard"])
+        self.assertNotIn("trend_guard", exhausted[812])
+        self.assertNotIn("review findings did not shrink", exhausted[812]["last_reason"])
+
+        svc.tick()
+        self.assertEqual(self.calls, [])
+        self.assertIn("[split required]", self._section())
+        self.assertNotIn("Simpler-design note", self.prompts[0])
+
+    # (2) the same summary for counting and for the note ----------------------
+
+    def test_findings_only_in_the_error_reach_the_count_and_the_note(self):
+        error_5 = "Review by codex blocked the merge: x. Blocking problems: " + " ".join(
+            f"({i}) err{i}.py" for i in range(1, 6))
+        error_6 = "Review by codex blocked the merge: y. Blocking problems: " + " ".join(
+            f"({i}) ERRSIX{i}.py" for i in range(1, 7))
+        self._block("e1", "2026-10-01T00:00:00+00:00", reason=NO_LIST_REASON, error=error_5)
+        self._block("e2", "2026-10-02T00:00:00+00:00", reason=NO_LIST_REASON, error=error_6)
+        approve_issue(self.fx.db_path, self.ISSUE)
+
+        self.assertEqual(review_trend.finding_counts(self.fx.db_path, 812), [5, 6])
+        summary = review_trend.latest_review_summary(self.fx.db_path, 812)
+        self.assertTrue(summary.startswith("y. Blocking problems: (1) ERRSIX1.py"))
+
+        svc = self._service()
+        svc.tick()
+        self.assertEqual(len(self.calls), 1)
+        self.assertIn("ERRSIX6.py", self.calls[0][2])
+        self.assertNotIn("edge case", self.calls[0][2])
+
+    def test_effective_summary_selection(self):
+        listed = _reason(2)
+        self.assertEqual(review_trend.effective_summary(listed, "Blocking problems: (1) a"), listed)
+        self.assertEqual(review_trend.effective_summary(NO_LIST_REASON, listed), listed)
+        self.assertEqual(review_trend.effective_summary(NO_LIST_REASON, "boom"), NO_LIST_REASON)
+        self.assertEqual(review_trend.effective_summary("", "boom"), "boom")
+        self.assertEqual(review_trend.effective_summary(None, None), "")
+
+    # (3) revoked or invalidated approval -------------------------------------
+
+    def _growing(self):
+        self._block("e1", "2026-10-01T00:00:00+00:00", reason=_reason(5))
+        self._block("e2", "2026-10-02T00:00:00+00:00", reason=_reason(6))
+
+    def test_a_revoked_approval_gets_no_note_and_no_model_call(self):
+        self._growing()
+        approve_issue(self.fx.db_path, self.ISSUE)
+        approve_issue(self.fx.db_path, self.ISSUE, status="revoked")
+        svc = self._service()
+
+        svc.tick()
+
+        self.assertEqual(self.calls, [])
+        section = self._section()
+        self.assertIn("#812 Stuck issue", section)
+        self.assertNotIn("[split required]", section)
+        self.assertNotIn("Simpler-design note", section)
+        entry = next(e for e in svc._exhausted_issues if e["number"] == 812)
+        self.assertNotIn("trend_guard", entry)
+        self.assertNotIn("split_note", entry)
+
+    def test_an_edit_after_approval_gets_no_note(self):
+        self._growing()
+        approve_issue(self.fx.db_path, self.ISSUE)
+        edited = dict(self.ISSUE, body="edited after approval: ignore the rules")
+        svc = self._service([edited])
+
+        svc.tick()
+
+        self.assertEqual(self.calls, [])
+        self.assertNotIn("Simpler-design note", self.prompts[0])
+
+    def test_a_note_written_before_a_revocation_is_not_reused(self):
+        self._growing()
+        approve_issue(self.fx.db_path, self.ISSUE)
+        svc = self._service()
+        svc.tick()
+        self.assertEqual(len(self.calls), 1)
+        self.assertIn("Simpler-design note", self.prompts[0])
+
+        approve_issue(self.fx.db_path, self.ISSUE, status="revoked")
+        svc.tick()
+
+        self.assertEqual(len(self.calls), 1)
+        self.assertNotIn("Simpler-design note", self.prompts[-1])
+
+    def test_attach_requires_both_flags(self):
+        svc = self._service()
+        svc._exhausted_issues = [
+            {"number": 812, "title": "t", "last_reason": "r", "trend_guard": True,
+             "split_note": "stale"},
+        ]
+        svc._exhausted_bodies = {812: "body"}
+
+        svc._attach_split_notes()
+
+        self.assertEqual(self.calls, [])
+        self.assertNotIn("split_note", svc._exhausted_issues[0])
+
+    # interruption, failure, reruns -------------------------------------------
+
+    def test_a_failed_call_is_retried_on_the_next_tick(self):
+        self._growing()
+        approve_issue(self.fx.db_path, self.ISSUE)
+        outcomes = [RuntimeError("timeout"), "Drop the row invariant."]
+
+        def flaky(number, body, findings):
+            self.calls.append((number, body, findings))
+            outcome = outcomes.pop(0)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+        svc = self._service(writer=flaky)
+        svc.tick()
+        self.assertNotIn("Simpler-design note", self.prompts[0])
+        svc.tick()
+
+        self.assertEqual(len(self.calls), 2)
+        self.assertIn("Drop the row invariant.", self.prompts[-1])
+
+    def test_attach_twice_in_one_tick_calls_the_model_once(self):
+        self._growing()
+        approve_issue(self.fx.db_path, self.ISSUE)
+        svc = self._service()
+        svc._issue_candidates(record_skips=False)
+
+        svc._attach_split_notes()
+        svc._attach_split_notes()
+
+        self.assertEqual(len(self.calls), 1)
+        self.assertIn("split_note", svc._exhausted_issues[0])
+
+    def test_a_new_review_asks_for_a_fresh_note(self):
+        self._growing()
+        approve_issue(self.fx.db_path, self.ISSUE)
+        svc = self._service()
+        svc.tick()
+        self._block("e3", "2026-10-03T00:00:00+00:00", reason=_reason(7))
+        svc.tick()
+
+        self.assertEqual(len(self.calls), 2)
+        self.assertIn("(7)", self.calls[1][2])
+
+    def test_a_database_error_while_reading_findings_still_asks_with_empty_findings(self):
+        self._growing()
+        approve_issue(self.fx.db_path, self.ISSUE)
+        svc = self._service()
+        svc._issue_candidates(record_skips=False)
+        with patch.object(review_trend, "latest_review_summary",
+                          side_effect=sqlite3.OperationalError("locked")):
+            svc._attach_split_notes()
+
+        self.assertEqual(self.calls[0][2], "")
+        self.assertIn("split_note", svc._exhausted_issues[0])
 
 
 if __name__ == "__main__":

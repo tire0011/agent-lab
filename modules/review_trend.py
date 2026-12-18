@@ -98,9 +98,9 @@ def _review_blocked_rows(conn: sqlite3.Connection, issue_number: int) -> list[tu
 def finding_counts(db: Any, issue_number: int) -> list[int | None]:
     """Numbered findings per review-blocked attempt of the issue, oldest first.
 
-    The adoption reason carries the review summary; when it has no findings
-    list the stored experiment error is tried too. An attempt whose summaries
-    have no list at all counts as ``None``.
+    Each attempt is counted on its :func:`effective_summary` (the adoption
+    reason, or the experiment error when only that lists findings). An
+    attempt whose summaries have no list at all counts as ``None``.
     """
     conn, owned = _connect(db)
     try:
@@ -108,13 +108,24 @@ def finding_counts(db: Any, issue_number: int) -> list[int | None]:
     finally:
         if owned:
             conn.close()
-    counts: list[int | None] = []
-    for _when, _exp_id, reason, error in rows:
-        count = count_findings(reason)
-        if count is None:
-            count = count_findings(error)
-        counts.append(count)
-    return counts
+    return [count_findings(effective_summary(reason, error)) for _w, _e, reason, error in rows]
+
+
+def effective_summary(reason: str, error: str) -> str:
+    """The one stored summary of a review block that is counted and quoted.
+
+    The adoption reason when it lists findings; else the experiment error when
+    that lists them; else whichever is nonempty (reason first). Counting
+    (:func:`finding_counts`) and the note input (:func:`latest_review_summary`)
+    both use this, so the local model always sees the findings that were
+    counted (#827 review).
+    """
+    reason, error = str(reason or ""), str(error or "")
+    if count_findings(reason) is not None:
+        return reason
+    if count_findings(error) is not None:
+        return error
+    return reason or error
 
 
 def trend_of(counts: Iterable[int | None]) -> str:
@@ -156,8 +167,9 @@ def split_reason(counts: Iterable[int | None]) -> str | None:
 def latest_review_summary(db: Any, issue_number: int) -> str:
     """The stored summary of the newest review-blocked attempt (``""`` if none).
 
-    The ``Review by <name> blocked the merge: `` prefix is stripped; the
-    experiment error is the fallback when the adoption reason is empty.
+    The ``Review by <name> blocked the merge: `` prefix is stripped. The text
+    is the same :func:`effective_summary` the counts use, so findings stored
+    only in the experiment error reach the note too.
     """
     conn, owned = _connect(db)
     try:
@@ -168,7 +180,7 @@ def latest_review_summary(db: Any, issue_number: int) -> str:
     if not rows:
         return ""
     _when, _exp_id, reason, error = rows[-1]
-    text = reason or error
+    text = effective_summary(reason, error)
     _, prefix, rest = text.partition(_BLOCK_PREFIX)
     return rest if prefix else text
 

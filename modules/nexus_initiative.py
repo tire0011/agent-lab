@@ -384,7 +384,7 @@ class NexusInitiativeService:
         # notes already written (keyed by issue and reason, so an unchanged
         # issue is not asked again on every tick).
         self._split_note_writer = split_note_writer
-        self._split_notes: dict[tuple[int, str], str] = {}
+        self._split_notes: dict[tuple[int, str, str, str], str] = {}
         # Open Nexus PRs whose issue is closed (split parts done, owner closed
         # it) are closed too, so finished work does not leave PRs behind.
         self._pr_lister = pr_lister
@@ -871,7 +871,9 @@ class NexusInitiativeService:
                         # #821 review: an approval revoked or invalidated by an
                         # edit is not offered for a split; the issue is shown
                         # as plainly out of attempts instead.
-                        attempts = {**attempts, "split_guard": False}
+                        # #827 review: the trend flag goes with it, so no
+                        # simpler-design note is written for an unapproved body.
+                        attempts = {**attempts, "split_guard": False, "trend_guard": False}
                     self._note_exhausted(issue, attempts, reported, record=record_skips)
                 continue
             if int(number) in looping:
@@ -1206,7 +1208,9 @@ class NexusInitiativeService:
         entry = {"number": int(ref), "title": title, "last_reason": attempts["last_reason"]}
         if attempts.get("split_guard"):
             entry["split_guard"] = True
-        if attempts.get("trend_guard"):
+        # #827: the trend flag only counts together with the split flag (an
+        # issue whose approval was revoked loses both).
+        if attempts.get("split_guard") and attempts.get("trend_guard"):
             entry["trend_guard"] = True
         self._exhausted_issues.append(entry)
         self._exhausted_bodies[int(ref)] = str(issue.get("body") or "")
@@ -1371,11 +1375,12 @@ class NexusInitiativeService:
             if number in blocked:
                 continue
             blocked_ids = review_blocked.get(number, set())
-            reason = self._split_guard_reason(attempts, blocked_ids)
-            trend_guard = False
-            if reason is None:
-                reason = self._trend_guard_reason(number, blocked_ids)
-                trend_guard = reason is not None
+            # #827 review: both guards are evaluated. A matching trend wins
+            # (its reason and the simpler-design note), even when the size
+            # guard matches too; the size reason stays for every other case.
+            trend_reason = self._trend_guard_reason(number, blocked_ids)
+            trend_guard = trend_reason is not None
+            reason = trend_reason or self._split_guard_reason(attempts, blocked_ids)
             if reason is None:
                 continue
             exhausted[number] = {
@@ -1994,26 +1999,32 @@ class NexusInitiativeService:
         Runs right before the planner is asked, so the note reaches the split
         prompt as context. Best effort: a failed call leaves the entry without
         a note and the split runs without it. Written notes are cached per
-        (issue, reason), so an unchanged issue is not asked again on the next
-        tick; a failed call is retried then.
+        (issue, reason, body, findings), so an unchanged issue is not asked
+        again on the next tick (or twice in one tick), while an edited body or
+        a new review gets a fresh note; a failed call is retried next time.
         """
         writer = self._split_note_writer
         if writer is None:
             return
         for entry in self._exhausted_issues:
-            if not entry.get("trend_guard"):
+            # Both flags: an unapproved issue (split flag cleared) never has
+            # its body sent to the model or a note put in the prompt.
+            if not (entry.get("split_guard") and entry.get("trend_guard")):
+                entry.pop("split_note", None)
                 continue
             number = int(entry["number"])
-            key = (number, str(entry.get("last_reason") or ""))
-            if key in self._split_notes:
-                entry["split_note"] = self._split_notes[key]
-                continue
+            entry.pop("split_note", None)
+            body = self._exhausted_bodies.get(number, "")
             try:
                 findings = review_trend.latest_review_summary(self._conn, number)
             except sqlite3.Error:
                 findings = ""
+            key = (number, str(entry.get("last_reason") or ""), body, findings)
+            if key in self._split_notes:
+                entry["split_note"] = self._split_notes[key]
+                continue
             try:
-                note = writer(number, self._exhausted_bodies.get(number, ""), findings)
+                note = writer(number, body, findings)
             except Exception:  # noqa: BLE001 - the split runs without the note
                 logger.warning("initiative: split note call failed for #%s", number, exc_info=True)
                 continue
