@@ -218,6 +218,16 @@ def _release_proposal(repo_root: str, number: int, text: str) -> None:
     _events.append(f"Released own proposal #{number}")
 
 
+def _split_note_writer(issue_number: int, body: str, findings: str) -> str | None:
+    """#827: the free local model's 'simpler design' note before a split.
+
+    Best effort: a failed call returns None and the split runs without it.
+    """
+    from modules.review_trend import simpler_design_note
+
+    return simpler_design_note(issue_number, body, findings)
+
+
 def _close_issue(repo_root: str, number: int, text: str) -> None:
     # The VM's gh has no `issue close --comment`: comment first, then close.
     _gh(repo_root, ["issue", "comment", str(number), "--body", text])
@@ -447,6 +457,7 @@ def _build_service(args) -> NexusInitiativeService:
         main_commit_date=lambda: _main_commit_date(args.repo_root),
         restart_hook=_restart_stale_service,
         daily_budget=args.daily_budget,
+        split_note_writer=_split_note_writer,
     )
 
 

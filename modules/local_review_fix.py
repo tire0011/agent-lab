@@ -25,16 +25,13 @@ from modules.local_file_localizer import hint_line
 from modules.mailbox import MailboxLock
 from modules.nexus_reviewer import review_comment
 from modules.redaction import redact_secrets, sanitized_reason
+from modules.review_findings import parse_findings as _findings
 from modules.test_run_log import global_heartbeat_bridge
 from modules.verification_runner import run_verification_test_monitored
 
 logger = logging.getLogger(__name__)
 
 _BLOCK = re.compile(r"^Review by (\w+) blocked the merge: (.+)", re.DOTALL)
-_NUMBER = re.compile(r"(?:^|\s)\((\d+)\)\s+")
-_PATH = re.compile(r"(?<![\w./-])(?:\./)?(?:[\w.-]+/)*[\w.-]+\.[\w-]+(?![\w/-])")
-_PATH_TOKEN = re.compile(r"[\w./-]+")
-_QUOTED_PATH = re.compile(r"`([^`\n]+)`")
 _HUNK = re.compile(r"^@@ ", re.MULTILINE)
 _LOCAL_BUDGET_SECONDS = 900
 
@@ -60,24 +57,6 @@ def _git(cwd: Path, *args: str) -> str:
     if result.returncode:
         raise RuntimeError(f"git {args[0]} failed: {result.stderr.strip()}")
     return result.stdout
-
-
-def _findings(summary: str, tracked_paths: set[str]) -> list[tuple[int, str, set[str]]]:
-    _, _, listed = summary.partition("Blocking problems: ")
-    markers = list(_NUMBER.finditer(listed or summary))
-    findings = []
-    for index, marker in enumerate(markers):
-        end = markers[index + 1].start() if index + 1 < len(markers) else None
-        finding = (listed or summary)[marker.end():end].strip()
-        paths = {path.removeprefix("./") for path in _PATH.findall(finding)}
-        paths.update(
-            path.removeprefix("./").rstrip(".")
-            for path in _PATH_TOKEN.findall(finding)
-            if path.removeprefix("./").rstrip(".") in tracked_paths
-        )
-        paths.update(path for path in _QUOTED_PATH.findall(finding) if path in tracked_paths)
-        findings.append((int(marker[1]), finding, paths))
-    return findings
 
 
 def _timing(tree: Path, diff: str, python: str, remaining: float) -> str:
