@@ -477,6 +477,26 @@ class LocalReplaysResponse(BaseModel):
     unit_variants: list[LocalReplayUnitVariantStats] = Field(default_factory=list)
 
 
+class LocalDraft(BaseModel):
+    """One free local draft of an open issue, made on a budget-exhausted tick (#815)."""
+
+    id: int
+    issue: int
+    main_sha: str
+    outcome: str
+    changed_files: list[str] = Field(default_factory=list)
+    seconds: float
+    test_ids: list[str] = Field(default_factory=list)
+    diff_path: str | None = None
+    created_at: str
+    finished_at: str | None = None
+
+
+class LocalDraftsResponse(BaseModel):
+    count: int
+    drafts: list[LocalDraft]
+
+
 class ActivityEntry(BaseModel):
     id: int
     timestamp: str

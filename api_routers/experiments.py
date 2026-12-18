@@ -7,12 +7,14 @@ from models import (
     ExperimentReflection,
     ExperimentsResponse,
     LessonsResponse,
+    LocalDraft,
+    LocalDraftsResponse,
     LocalReplay,
     LocalReplaysResponse,
     PublicExperimentSummary,
     ReflectionsResponse,
 )
-from modules import experiment_lessons, experiment_reflection, local_shadow_replay, planner_shadow, review_size_stats
+from modules import experiment_lessons, experiment_reflection, local_draft, local_shadow_replay, planner_shadow, review_size_stats
 from modules.experiment_adoption_service import ExperimentAdoptionService
 from modules.experiment_service import ExperimentService
 
@@ -38,6 +40,8 @@ LESSONS_DEFAULT_LIMIT = 20
 LESSONS_MAX_LIMIT = 100
 LOCAL_REPLAYS_DEFAULT_LIMIT = 20
 LOCAL_REPLAYS_MAX_LIMIT = 200
+LOCAL_DRAFTS_DEFAULT_LIMIT = 20
+LOCAL_DRAFTS_MAX_LIMIT = 200
 PLANNER_SHADOW_DEFAULT_LIMIT = 20
 PLANNER_SHADOW_MAX_LIMIT = 200
 REVIEW_SIZE_STATS_DEFAULT_DAYS = 30
@@ -194,6 +198,19 @@ def list_local_replays(
         replays.append(LocalReplay(**item))
     summary = local_shadow_replay.variant_summary(db_path=db_path)
     return LocalReplaysResponse(count=len(replays), replays=replays, **summary)
+
+
+@router.get("/local-drafts", response_model=LocalDraftsResponse)
+def list_local_drafts(
+    x_api_key: str | None = Header(default=None),
+    limit: int = Query(default=LOCAL_DRAFTS_DEFAULT_LIMIT, ge=LIMIT_MIN, le=LOCAL_DRAFTS_MAX_LIMIT),
+    service: ExperimentService = Depends(get_experiment_service),
+) -> LocalDraftsResponse:
+    """Free local drafts of open issues made on budget-exhausted ticks, newest first (#815)."""
+    api.authorize(x_api_key)
+    rows = local_draft.list_drafts(limit, db_path=_reflection_db_path(service))
+    drafts = [LocalDraft(**row) for row in rows]
+    return LocalDraftsResponse(count=len(drafts), drafts=drafts)
 
 
 @router.get("/planner/shadow")

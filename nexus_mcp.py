@@ -493,6 +493,22 @@ def _build_mount_app() -> tuple[FastAPI, Any]:
             service=nexus_api._resolve_experiment_service(),
         )
 
+    @mcp.tool(
+        description="GET /local-drafts - free local drafts of open issues made on budget-exhausted "
+        "ticks (#815), with outcome, changed files and the stored diff path",
+        structured_output=True,
+    )
+    def local_drafts_list(limit: int | None = None) -> dict[str, Any]:
+        nexus_api = _api()
+        limit = nexus_api.LOCAL_DRAFTS_DEFAULT_LIMIT if limit is None else limit
+        limit = _validate_limit(limit, minimum=nexus_api.LIMIT_MIN, maximum=nexus_api.LOCAL_DRAFTS_MAX_LIMIT)
+        return _call_api(
+            nexus_api.list_local_drafts,
+            x_api_key=_internal_api_key(),
+            limit=limit,
+            service=nexus_api._resolve_experiment_service(),
+        )
+
     @mcp.tool(description="Stored local GGUF model bake-off rows (#690)", structured_output=True)
     def local_model_bakeoffs_list(limit: int = 50) -> dict[str, Any]:
         from modules.local_model_bakeoff import list_bakeoffs

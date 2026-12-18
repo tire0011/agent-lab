@@ -266,6 +266,7 @@ class OperationsRegistry:
             "reflections_list": OperationSpec("reflections_list", "Neueste gespeicherte Experiment-Reflexionen mit ihren Vorschlägen.", [limit10], ["reflection", "suggestions", "lessons", "ideas", "history"], mutates_state=False),
             "lessons_list": OperationSpec("lessons_list", "Gespeicherte Lessons aus fehlgeschlagen-then-fix Experimenten (#715): Regel, Ursache, Dateien, Evidence-IDs und Nutzung.", [limit10], ["lessons", "experiment", "history", "rules", "failures"], mutates_state=False),
             "local_replays_list": OperationSpec("local_replays_list", "Lokale Shadow-Replays gemergter Experimente mit lokaler Test-Passrate je Prompt-Variante.", [limit10], ["local", "replay", "benchmark", "pass rate", "variant", "local model"], mutates_state=False),
+            "local_drafts_list": OperationSpec("local_drafts_list", "Kostenlose lokale Entwürfe offener Issues von budgeterschöpften Ticks (#815): Outcome, geänderte Dateien, Test-IDs und Diff-Pfad.", [limit10], ["local", "draft", "issue", "budget", "diff", "local model"], mutates_state=False),
             "known_drift_tests_list": OperationSpec("known_drift_tests_list", "Tests auf main, die unter der Uhr-Drift des Timing-Checks auch auf dem Basis-Commit fehlschlagen (#725), mit Zähler und Issue.", [limit10], ["timing", "drift", "clock", "known drift", "flaky", "test"], mutates_state=False),
             "failure_triage_list": OperationSpec("failure_triage_list", " gespeicherte Failure-Triage-Gruppen (#873): Signatur, Anzahl, Label (host_blocker/experiment_fault/unclear) und Grund der fehlgeschlagenen Timing-Checks, die needs_review wurden.", [limit10], ["failure", "triage", "timing", "needs_review", "host blocker", "host_blocker", "tests"], mutates_state=False),
             "reverifications_list": OperationSpec("reverifications_list", "Neueste kostenlose Re-Verifikationen geparkter Experimente.", [limit10], ["experiment", "reverification", "parked", "timing", "ready"], mutates_state=False),
@@ -917,6 +918,20 @@ class OperationsRegistry:
                 line += f" | {sanitized_reason(str(row['error']))}"
             lines.append(redact(line)[:500])
         return OperationResult("local_replays_list", True, lines or ["(no local replays stored)"], 0)
+
+    def _op_local_drafts_list(self, args: dict[str, Any]) -> OperationResult:
+        from modules.local_draft import list_drafts
+
+        limit = self._limit(args, default=10, maximum=200)
+        rows = list_drafts(limit, db_path=self.db_path)
+        lines = [
+            f"draft issue #{row['issue']} @ {str(row['main_sha'])[:12]}: {row['outcome']}, "
+            f"{float(row['seconds'] or 0):.0f}s, {len(row.get('changed_files') or [])} file(s), "
+            f"{len(row.get('test_ids') or [])} test(s)"
+            + (f", diff {row['diff_path']}" if row.get("diff_path") else "")
+            for row in rows
+        ]
+        return OperationResult("local_drafts_list", True, [redact(line)[:500] for line in lines] or ["(no local drafts stored)"], 0)
 
     def _op_measurement_health(self, args: dict[str, Any]) -> OperationResult:
         from modules.measurement_health import health_summary, read_health
