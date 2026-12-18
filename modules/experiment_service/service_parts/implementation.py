@@ -515,6 +515,11 @@ class ImplementationMixin:
                 )
             else:
                 implementation_prompt = _with_repo_facts(implementation_prompt, worktree_path, elog)
+            # #815: the paid fallback gets the free local draft of this issue too,
+            # exactly like the initially paid start above.
+            implementation_prompt = _with_local_draft(
+                implementation_prompt, experiment, self.db_path, self.repo_root
+            )
             worker = GuardedWorker(self.worker_factory(worktree_path), self.repo_root)
             implementation_provider = provider_of(worker)
             elog.warning(

@@ -446,10 +446,16 @@ def _migrate_local_drafts(conn: sqlite3.Connection) -> None:
     updated to a terminal outcome when the run ends. ``outcome`` is one of
     ``applied_tests_pass`` / ``applied_tests_fail`` (a patch was applied and the
     generated tests passed/failed on it), ``edit_format`` (the model never produced
-    an applicable edit), ``too_slow`` (the local model was never called) or
-    ``no_diff`` (the run ended without any changed file); ``error`` marks a draft
-    whose setup failed. ``diff_path`` points at the stored unified diff (NULL for
-    ``no_diff``/``error``), ``test_ids_json`` at the generated test-first ids.
+    an applicable edit), ``too_slow`` (the local model was never called or the run
+    exceeded its single deadline) or ``no_diff`` (the run ended without any
+    implementation change); ``error`` marks a draft whose setup failed and
+    ``interrupted`` one whose owner process died before it could finish.
+    ``diff_path`` points at the stored unified diff (NULL for ``no_diff``/
+    ``error``/``interrupted``), ``test_ids_json`` at the generated test-first ids.
+    The ``claim_token``/``owner_*``/``lease_expires_at``/``worktree_path`` columns
+    make the claim atomic and cross-process safe: only the attempt holding the
+    token may update the row, and a ``running`` row of a provably dead owner is
+    reclaimed (and its worktree removed) at startup.
     """
     conn.executescript(
         """
@@ -458,14 +464,21 @@ def _migrate_local_drafts(conn: sqlite3.Connection) -> None:
             issue INTEGER NOT NULL,
             main_sha TEXT NOT NULL,
             outcome TEXT NOT NULL DEFAULT 'running'
-                CHECK (outcome IN ('running', 'applied_tests_pass', 'applied_tests_fail',
-                                   'edit_format', 'too_slow', 'no_diff', 'error')),
+                CHECK (outcome IN ('running', 'interrupted', 'applied_tests_pass',
+                                   'applied_tests_fail', 'edit_format', 'too_slow',
+                                   'no_diff', 'error')),
             changed_files_json TEXT NULL,
             seconds REAL NOT NULL DEFAULT 0,
             test_ids_json TEXT NULL,
             diff_path TEXT NULL,
             created_at TEXT NOT NULL,
             finished_at TEXT NULL,
+            claim_token TEXT NULL,
+            owner_host TEXT NULL,
+            owner_pid INTEGER NULL,
+            owner_started TEXT NULL,
+            lease_expires_at TEXT NULL,
+            worktree_path TEXT NULL,
             UNIQUE(issue, main_sha)
         );
 
@@ -473,6 +486,19 @@ def _migrate_local_drafts(conn: sqlite3.Connection) -> None:
             ON local_drafts(created_at DESC, id DESC);
         """
     )
+    # A database created by an earlier WIP of #815 may lack the claim columns.
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(local_drafts)")}
+    for name, decl in (
+        ("claim_token", "TEXT NULL"),
+        ("owner_host", "TEXT NULL"),
+        ("owner_pid", "INTEGER NULL"),
+        ("owner_started", "TEXT NULL"),
+        ("lease_expires_at", "TEXT NULL"),
+        ("worktree_path", "TEXT NULL"),
+    ):
+        if name not in existing:
+            conn.execute(f"ALTER TABLE local_drafts ADD COLUMN {name} {decl}")
+    conn.commit()
 
 
 def _migrate_known_drift_tests(conn: sqlite3.Connection) -> None:

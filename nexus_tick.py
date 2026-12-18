@@ -475,6 +475,26 @@ def _reconcile_stale_claims(db_path: str) -> None:
                 pass
 
 
+def _recover_interrupted_local_drafts(db_path: str, repo_root: str) -> None:
+    """Reap local drafts whose owner process died mid-run (#815).
+
+    A tick killed between claim and finalize would otherwise leave a permanent
+    ``running`` row (blocking the single-flight slot) and a leaked worktree.
+    Never fails the tick.
+    """
+    try:
+        from modules import local_draft
+
+        reaped = local_draft.recover_interrupted_drafts(db_path, repo_root=repo_root)
+        for entry in reaped:
+            logger.warning(
+                "reaped interrupted local draft: issue #%s @ %s",
+                entry["issue"], str(entry["main_sha"])[:12],
+            )
+    except Exception as exc:  # noqa: BLE001 - reaping must not break a tick
+        logger.warning("could not recover interrupted local drafts: %s", exc)
+
+
 def _issue_state(repo_root: str, number: int) -> str | None:
     """One GitHub read: the state of issue *number* (``open``/``closed``), or ``None``.
 
@@ -766,10 +786,11 @@ def _sweep_stalled_experiments(service) -> None:
 def _wait_for_experiments(service=None) -> None:
     """Keep the process alive until the work it started has ended (#358).
 
-    Experiments and adoptions run in daemon threads; the oneshot unit would
-    otherwise kill them on exit.
+    Experiments, adoptions and local drafts (#815) run in daemon threads; the
+    oneshot unit would otherwise kill them on exit.
     """
     from modules.experiment_adoption_service import ADOPTION_THREAD_PREFIX
+    from modules.local_draft import DRAFT_THREAD_PREFIX
     from modules.nexus_controller_service import EXPERIMENT_THREAD_PREFIX
 
     # A thread can start the next one - a controller session that resumes
@@ -778,7 +799,9 @@ def _wait_for_experiments(service=None) -> None:
     while True:
         pending = [
             thread for thread in threading.enumerate()
-            if thread.is_alive() and thread.name.startswith((EXPERIMENT_THREAD_PREFIX, ADOPTION_THREAD_PREFIX))
+            if thread.is_alive() and thread.name.startswith(
+                (EXPERIMENT_THREAD_PREFIX, ADOPTION_THREAD_PREFIX, DRAFT_THREAD_PREFIX)
+            )
         ]
         if not pending:
             return
@@ -1030,6 +1053,7 @@ def _run_tick(args: argparse.Namespace) -> int:
         if not args.integration_only:
             _record_tick_start(args.db_path, tick_start)
         _reconcile_stale_claims(args.db_path)
+        _recover_interrupted_local_drafts(args.db_path, args.repo_root)
         reverted = _guard_main_with_store(args.db_path, args.repo_root)
         if reverted:
             logger.warning("main guard: %s", reverted)

@@ -8,12 +8,16 @@ generated test (to prove the handover), one produces nothing.
 
 from __future__ import annotations
 
+import json
 import os
+import socket
 import sqlite3
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -78,12 +82,16 @@ class FakeClient:
 class FakeWorker:
     """Stands in for LocalCodingWorker: writes *changes* and reports *tests*."""
 
-    def __init__(self, *, changes=None, tests=(), block=None, error=None, timed_out=False):
+    def __init__(self, *, changes=None, tests=(), block=None, error=None, timed_out=False,
+                 sleep=0.0, exception=None, generated_test_file=None):
         self.changes = changes or {}
         self.tests = tuple(tests)
         self.block = block
         self.error = error
         self.timed_out = timed_out
+        self.sleep = sleep
+        self.exception = exception
+        self.generated_test_file = generated_test_file
         self.run_calls = 0
         self.generated_tests: tuple[str, ...] = ()
         self.last_task = ""
@@ -93,6 +101,10 @@ class FakeWorker:
         self.last_task = task
         if self.block is not None:
             self.block.wait(30)
+        if self.exception is not None:
+            raise self.exception
+        if self.sleep:
+            time.sleep(self.sleep)
         if self.error:
             return _result(False, error=self.error, timed_out=self.timed_out, working_dir=working_dir)
         for rel, text in self.changes.items():
@@ -467,6 +479,538 @@ class ReadToolTests(unittest.TestCase):
         result = registry.execute("local_drafts_list", {"limit": 5})
         self.assertTrue(result.success)
         self.assertIn("#815", result.output_lines[0])
+
+
+FAILING_TEST = (
+    "import unittest\n\n\n"
+    "class TestBad(unittest.TestCase):\n"
+    "    def test_bad(self):\n"
+    "        self.fail('draft does not work yet')\n"
+)
+
+SECRET_CHECK_TEST = (
+    "import os\nimport unittest\n\n\n"
+    "class TestEnv(unittest.TestCase):\n"
+    "    def test_no_service_credentials(self):\n"
+    "        self.assertNotIn('NEXUS_TEST_SECRET_TOKEN', os.environ)\n"
+    "        self.assertNotEqual(os.environ.get('AGENT_API_KEY'), 'super-secret-value')\n"
+)
+
+
+class DurableLifecycleTests(unittest.TestCase):
+    """Fix (1): the oneshot tick waits for the draft thread, and a tick killed
+    mid-draft is recovered at the next start."""
+
+    def setUp(self):
+        self.fx = DraftFixture(self)
+        self.addCleanup(local_draft.wait_idle, 30)
+
+    def _draft(self, worker, number=815):
+        factory = MagicMock(return_value=worker)
+        with patch("modules.llama_cpp_client.LlamaCppClient", FakeClient):
+            started = local_draft.draft_next(
+                _candidate(number), self.fx.main_sha, self.fx.db_path, repo_root=self.fx.repo,
+                client=FakeClient(), worker_factory=factory,
+            )
+        self.assertTrue(started)
+
+    def test_wait_for_experiments_waits_for_the_draft_thread(self):
+        """The actual tick shutdown path: nexus_tick._wait_for_experiments blocks
+        until the running draft thread has finished, not just experiments."""
+        import nexus_tick
+
+        block = threading.Event()
+        worker = FakeWorker(block=block)
+        self._draft(worker)
+        finished: list[bool] = []
+        waiter = threading.Thread(
+            target=lambda: (nexus_tick._wait_for_experiments(None), finished.append(True)),
+            daemon=True,
+        )
+        waiter.start()
+        time.sleep(1.0)
+        # The draft is blocked inside the worker; the tick must still be waiting.
+        self.assertTrue(waiter.is_alive())
+        self.assertEqual(finished, [])
+        block.set()
+        waiter.join(30)
+        self.assertFalse(waiter.is_alive())
+        self.assertEqual(finished, [True])
+        local_draft.wait_idle(30)
+        rows = self.fx.draft_rows()
+        self.assertEqual(len(rows), 1)
+        self.assertNotEqual(rows[0]["outcome"], "running")
+
+    def _insert_running_row(self, issue, *, lease_expires_at, owner_pid, owner_started, worktree_path=None):
+        conn = sqlite3.connect(self.fx.db_path)
+        try:
+            conn.execute(
+                "INSERT INTO local_drafts (issue, main_sha, outcome, created_at, claim_token, "
+                "owner_host, owner_pid, owner_started, lease_expires_at, worktree_path) "
+                "VALUES (?, ?, 'running', ?, ?, ?, ?, ?, ?, ?)",
+                (issue, self.fx.main_sha, datetime.now(timezone.utc).isoformat(), f"tok-{issue}",
+                 socket.gethostname(), owner_pid, owner_started, lease_expires_at, worktree_path),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def test_recover_interrupted_draft_of_dead_owner(self):
+        from modules.local_shadow_replay import _process_started
+
+        # A real worktree recorded on the row, as a killed tick would leave it.
+        worktree = local_draft._create_worktree(self.fx.repo, "nexus-draft/900", self.fx.main_sha)
+        self.assertTrue(Path(worktree).is_dir())
+        past = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+        # Provably dead owner: right pid, wrong process start ticks.
+        self._insert_running_row(900, lease_expires_at=past, owner_pid=os.getpid(),
+                                 owner_started="0", worktree_path=worktree)
+        # A live owner: current pid with its real start ticks and a future lease.
+        future = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+        self._insert_running_row(901, lease_expires_at=future, owner_pid=os.getpid(),
+                                 owner_started=_process_started(os.getpid()))
+
+        reaped = local_draft.recover_interrupted_drafts(self.fx.db_path, repo_root=self.fx.repo)
+
+        self.assertEqual([entry["issue"] for entry in reaped], [900])
+        rows = {row["issue"]: row for row in self.fx.draft_rows()}
+        self.assertEqual(rows[900]["outcome"], "interrupted")
+        self.assertIsNotNone(rows[900]["finished_at"])
+        self.assertEqual(rows[901]["outcome"], "running")  # live owner untouched
+        self.assertFalse(Path(worktree).exists())  # orphaned worktree removed
+        branches = _git(self.fx.repo, "branch", "--list").splitlines()
+        self.assertEqual(branches, ["* main"])  # draft branch deleted too
+        # Idempotent: a second recovery finds nothing left to reap.
+        self.assertEqual(local_draft.recover_interrupted_drafts(self.fx.db_path, repo_root=self.fx.repo), [])
+
+    def test_recover_ignores_unrecognized_worktree_path(self):
+        past = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+        outside = str(self.fx.root / "precious-dir")
+        Path(outside).mkdir()
+        self._insert_running_row(902, lease_expires_at=past, owner_pid=os.getpid(),
+                                 owner_started="0", worktree_path=outside)
+        reaped = local_draft.recover_interrupted_drafts(self.fx.db_path, repo_root=self.fx.repo)
+        self.assertEqual([entry["issue"] for entry in reaped], [902])
+        self.assertTrue(Path(outside).is_dir())  # never removed: not a draft worktree
+
+
+class ClaimTests(unittest.TestCase):
+    """Fix (8): the database claim is atomic and cross-process; only the owner
+    token may update the row."""
+
+    def setUp(self):
+        self.fx = DraftFixture(self)
+
+    def test_claim_is_atomic_single_flight_and_dedup(self):
+        conn1 = local_draft._connect_write(self.fx.db_path)
+        conn2 = local_draft._connect_write(self.fx.db_path)
+        try:
+            local_draft._ensure_table(conn1)
+            claim = local_draft._claim_draft(conn1, issue=815, main_sha=self.fx.main_sha,
+                                             lease_seconds=600)
+            self.assertIsNotNone(claim)
+            token, orphans = claim
+            self.assertTrue(token)
+            self.assertEqual(orphans, [])
+            # Another process, different issue: the live slot is busy.
+            self.assertIsNone(local_draft._claim_draft(
+                conn2, issue=816, main_sha=self.fx.main_sha, lease_seconds=600))
+            # Another process, same issue+SHA: deduplicated.
+            self.assertIsNone(local_draft._claim_draft(
+                conn2, issue=815, main_sha=self.fx.main_sha, lease_seconds=600))
+            # A finalize from a foreign token must not touch the row.
+            local_draft._finalize(conn2, issue=815, main_sha=self.fx.main_sha, token="foreign",
+                                  outcome="error", changed=[], seconds=1.0, tests=(), diff_path=None)
+            row = conn1.execute(
+                "SELECT outcome FROM local_drafts WHERE issue = 815 AND main_sha = ?",
+                (self.fx.main_sha,),
+            ).fetchone()
+            self.assertEqual(row["outcome"], "running")
+            # The owner token finalizes.
+            local_draft._finalize(conn1, issue=815, main_sha=self.fx.main_sha, token=token,
+                                  outcome="no_diff", changed=[], seconds=1.0, tests=(), diff_path=None)
+            row = conn1.execute(
+                "SELECT outcome, claim_token FROM local_drafts WHERE issue = 815 AND main_sha = ?",
+                (self.fx.main_sha,),
+            ).fetchone()
+            self.assertEqual((row["outcome"], row["claim_token"]), ("no_diff", None))
+            # A finished row still dedups: never drafted twice.
+            self.assertIsNone(local_draft._claim_draft(
+                conn2, issue=815, main_sha=self.fx.main_sha, lease_seconds=600))
+        finally:
+            conn1.close()
+            conn2.close()
+
+
+class StartupFailureTests(unittest.TestCase):
+    """Fix (7): a startup failure releases the single-flight lock and aborts the
+    claim, so a subsequent attempt can start."""
+
+    def setUp(self):
+        self.fx = DraftFixture(self)
+        self.addCleanup(local_draft.wait_idle, 30)
+
+    def test_client_constructor_failure_releases_lock_and_claim(self):
+        with patch("modules.llama_cpp_client.LlamaCppClient", side_effect=RuntimeError("boom")):
+            started = local_draft.draft_next(
+                _candidate(830), self.fx.main_sha, self.fx.db_path, repo_root=self.fx.repo,
+                worker_factory=MagicMock(return_value=FakeWorker()),
+            )
+        self.assertFalse(started)
+        local_draft.wait_idle(30)
+        # No claim row left behind: the aborted claim does not block a retry.
+        self.assertEqual(self.fx.draft_rows(), [])
+        # The lock was released: the next attempt starts and finishes.
+        worker = FakeWorker(changes={"pkg/calc.py": "x = 1\n"})
+        factory = MagicMock(return_value=worker)
+        with patch("modules.llama_cpp_client.LlamaCppClient", FakeClient):
+            started = local_draft.draft_next(
+                _candidate(830), self.fx.main_sha, self.fx.db_path, repo_root=self.fx.repo,
+                client=FakeClient(), worker_factory=factory,
+            )
+        self.assertTrue(started)
+        local_draft.wait_idle(30)
+        rows = self.fx.draft_rows()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["issue"], 830)
+        self.assertNotEqual(rows[0]["outcome"], "running")
+
+
+class IsolationTests(unittest.TestCase):
+    """Fix (2): the draft worker runs behind the checkout guard, and the test
+    subprocess never inherits service credentials."""
+
+    def setUp(self):
+        self.fx = DraftFixture(self)
+        self.addCleanup(local_draft.wait_idle, 30)
+
+    def _draft(self, worker, number=815):
+        factory = MagicMock(return_value=worker)
+        with patch("modules.llama_cpp_client.LlamaCppClient", FakeClient):
+            started = local_draft.draft_next(
+                _candidate(number), self.fx.main_sha, self.fx.db_path, repo_root=self.fx.repo,
+                client=FakeClient(), worker_factory=factory,
+            )
+        self.assertTrue(started)
+        local_draft.wait_idle(30)
+
+    def test_draft_worker_runs_behind_checkout_guard(self):
+        worker = FakeWorker(changes={"pkg/calc.py": "x = 1\n"})
+        self._draft(worker)
+        # GuardedWorker appended the prompt hint naming the deployed checkout.
+        self.assertIn("off-limits", worker.last_task)
+        self.assertIn(self.fx.repo, worker.last_task)
+
+    def test_draft_test_env_scrubs_service_credentials(self):
+        with patch.dict(os.environ, {"AGENT_API_KEY": "super-secret-value",
+                                     "GITHUB_TOKEN": "ghp_abc", "NEXUS_TEST_SECRET_TOKEN": "x"}):
+            env = local_draft._draft_test_env(tempfile.mkdtemp())
+        self.assertNotEqual(env.get("AGENT_API_KEY"), "super-secret-value")
+        self.assertNotIn("GITHUB_TOKEN", env)
+        self.assertNotIn("NEXUS_TEST_SECRET_TOKEN", env)
+
+    def test_generated_tests_run_without_service_credentials(self):
+        """End to end: a generated test that fails when a secret leaks passes in
+        the draft's test subprocess even with the secret set in the service env."""
+        worker = FakeWorker(
+            changes={"pkg/calc.py": "x = 1\n", "tests/test_env.py": SECRET_CHECK_TEST},
+            tests=("tests.test_env.TestEnv.test_no_service_credentials",),
+        )
+        with patch.dict(os.environ, {"AGENT_API_KEY": "super-secret-value",
+                                     "NEXUS_TEST_SECRET_TOKEN": "leaked"}):
+            self._draft(worker)
+        rows = self.fx.draft_rows()
+        self.assertEqual(rows[0]["outcome"], "applied_tests_pass")
+
+
+class BudgetTests(unittest.TestCase):
+    """Fix (3): the budget derives from local_model_rates, and one deadline
+    covers the whole draft - a run that crosses it is recorded as too_slow."""
+
+    def setUp(self):
+        self.fx = DraftFixture(self)
+        self.addCleanup(local_draft.wait_idle, 30)
+
+    def test_budget_from_rates_env_and_default(self):
+        tmp = tempfile.mkdtemp()
+        rates = Path(tmp) / "rates.json"
+        rates.write_text(json.dumps(
+            {"models": {"default": {"generation_tokens_per_second": [40.0]}}}
+        ))
+        # 6*4096 tokens at 40 t/s = 614.4 s, inside [300, 1800].
+        self.assertAlmostEqual(local_draft.draft_seconds_budget(rates_path=str(rates)), 614.4)
+        rates.write_text(json.dumps(
+            {"models": {"default": {"generation_tokens_per_second": [1000.0]}}}
+        ))
+        self.assertAlmostEqual(local_draft.draft_seconds_budget(rates_path=str(rates)),
+                               local_draft.MIN_DRAFT_SECONDS)
+        # No measurable rate: the default.
+        self.assertEqual(local_draft.draft_seconds_budget(rates_path=str(Path(tmp) / "none.json")),
+                         local_draft.DEFAULT_DRAFT_SECONDS)
+        # The environment override wins.
+        with patch.dict(os.environ, {"NEXUS_LOCAL_DRAFT_SECONDS": "42"}):
+            self.assertEqual(local_draft.draft_seconds_budget(rates_path=str(rates)), 42.0)
+
+    def test_deadline_across_the_whole_draft_records_too_slow(self):
+        worker = FakeWorker(changes={"pkg/calc.py": "x = 1\n"}, sleep=3.0)
+        factory = MagicMock(return_value=worker)
+        with patch.dict(os.environ, {"NEXUS_LOCAL_DRAFT_SECONDS": "1"}), \
+                patch("modules.llama_cpp_client.LlamaCppClient", FakeClient):
+            started = local_draft.draft_next(
+                _candidate(840), self.fx.main_sha, self.fx.db_path, repo_root=self.fx.repo,
+                client=FakeClient(), worker_factory=factory,
+            )
+        self.assertTrue(started)
+        local_draft.wait_idle(30)
+        rows = self.fx.draft_rows()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["outcome"], "too_slow")
+        self.assertIsNone(rows[0]["diff_path"])
+
+
+class OutcomeClassificationTests(unittest.TestCase):
+    """Fix (4): a generated-test-only leftover is no_diff, not a failing patch;
+    a real failing implementation patch is kept as applied_tests_fail."""
+
+    def setUp(self):
+        self.fx = DraftFixture(self)
+        self.addCleanup(local_draft.wait_idle, 30)
+
+    def _draft(self, worker, number):
+        factory = MagicMock(return_value=worker)
+        with patch("modules.llama_cpp_client.LlamaCppClient", FakeClient):
+            self.assertTrue(local_draft.draft_next(
+                _candidate(number), self.fx.main_sha, self.fx.db_path, repo_root=self.fx.repo,
+                client=FakeClient(), worker_factory=factory,
+            ))
+        local_draft.wait_idle(30)
+
+    def test_generated_test_only_is_no_diff(self):
+        worker = FakeWorker(
+            changes={"tests/test_gen.py": PASSING_TEST},
+            tests=("tests.test_gen.TestOk.test_ok",),
+            generated_test_file="tests/test_gen.py",
+        )
+        self._draft(worker, 850)
+        row = self.fx.draft_rows()[0]
+        self.assertEqual(row["outcome"], "no_diff")
+        self.assertIsNone(row["diff_path"])
+        self.assertEqual(row["test_ids_json"], '["tests.test_gen.TestOk.test_ok"]')
+
+    def test_failing_implementation_patch_is_kept_as_applied_tests_fail(self):
+        worker = FakeWorker(
+            changes={"pkg/calc.py": "VERSION = 2\n\n\ndef add(a, b):\n    return 0\n",
+                     "tests/test_bad.py": FAILING_TEST},
+            tests=("tests.test_bad.TestBad.test_bad",),
+        )
+        self._draft(worker, 851)
+        row = self.fx.draft_rows()[0]
+        self.assertEqual(row["outcome"], "applied_tests_fail")
+        self.assertIsNotNone(row["diff_path"])
+        diff = Path(row["diff_path"]).read_text()
+        self.assertIn("pkg/calc.py", diff)  # the failing patch is preserved, not dropped
+
+    def test_worker_crash_marks_error_and_lock_is_released(self):
+        """A crash halfway leaves outcome error, cleans the worktree and frees
+        the single-flight lock for the next draft."""
+        crashed = FakeWorker(exception=RuntimeError("worker exploded"))
+        self._draft(crashed, 860)
+        rows = self.fx.draft_rows()
+        self.assertEqual(rows[0]["outcome"], "error")
+        branches = _git(self.fx.repo, "branch", "--list").splitlines()
+        self.assertEqual(branches, ["* main"])
+        # The next draft can start immediately after the crash.
+        self._draft(FakeWorker(changes={"pkg/calc.py": "x = 1\n"}), 861)
+        rows = self.fx.draft_rows()
+        self.assertEqual(len(rows), 2)
+        self.assertNotEqual(rows[-1]["outcome"], "running")
+
+
+class HandoverQueryTests(unittest.TestCase):
+    """Fix (6): eligible drafts are queried by issue (not a global newest-100
+    scan), missing diff artifacts are skipped, stored paths are resolved."""
+
+    def setUp(self):
+        self.fx = DraftFixture(self)
+        self.addCleanup(local_draft.wait_idle, 30)
+        diffs = local_draft.diffs_dir(self.fx.db_path)
+        diffs.mkdir(parents=True, exist_ok=True)
+        self.diff_path = str(diffs / "issue-815.diff")
+        Path(self.diff_path).write_text(
+            "diff --git a/pkg/calc.py b/pkg/calc.py\n--- a/pkg/calc.py\n+++ b/pkg/calc.py\n"
+            "@@ -1,3 +1,3 @@\n VERSION = 1\n+VERSION = 2\n\n",
+            encoding="utf-8",
+        )
+
+    def _insert(self, issue, outcome, *, diff_path=None, created_at=None, main_sha=None):
+        conn = sqlite3.connect(self.fx.db_path)
+        try:
+            conn.execute(
+                "INSERT INTO local_drafts (issue, main_sha, outcome, changed_files_json, seconds, "
+                "test_ids_json, diff_path, created_at, finished_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (issue, main_sha or self.fx.main_sha, outcome, '["pkg/calc.py"]', 5.0, "[]", diff_path,
+                 created_at or datetime.now(timezone.utc).isoformat(),
+                 datetime.now(timezone.utc).isoformat()),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def test_draft_found_beyond_100_unrelated_rows(self):
+        base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        for i in range(150):
+            self._insert(999, "no_diff", created_at=(base + timedelta(seconds=i)).isoformat(),
+                         main_sha=f"filler-sha-{i:040d}")
+        self._insert(815, "applied_tests_pass", diff_path=self.diff_path)
+        row = local_draft.draft_for_handover(815, self.fx.main_sha,
+                                             db_path=self.fx.db_path, repo_root=self.fx.repo)
+        self.assertIsNotNone(row)
+        self.assertEqual(row["issue"], 815)
+        self.assertEqual(row["outcome"], "applied_tests_pass")
+
+    def test_missing_diff_artifact_is_skipped(self):
+        self._insert(815, "applied_tests_pass", diff_path="/nonexistent/nope.diff")
+        row = local_draft.draft_for_handover(815, self.fx.main_sha,
+                                             db_path=self.fx.db_path, repo_root=self.fx.repo)
+        self.assertIsNone(row)
+        experiment = SimpleNamespace(
+            id="e815", source_type="issue", source_id="815",
+            goal="Implement GitHub Issue #815: calculator", base_commit_sha=self.fx.main_sha,
+        )
+        section = local_draft.handover_for_experiment(
+            experiment, db_path=self.fx.db_path, repo_root=self.fx.repo,
+        )
+        self.assertEqual(section, "")
+
+    def test_resolve_diff_path_makes_relative_paths_absolute(self):
+        with patch.object(Path, "cwd", return_value=Path(self.fx.root)):
+            resolved = local_draft._resolve_diff_path("rel.diff")
+        self.assertTrue(resolved.is_absolute())
+        self.assertEqual(resolved, (self.fx.root / "rel.diff").resolve())
+
+
+class PaidFallbackHandoverTests(unittest.TestCase):
+    """Fix (5): the local-to-paid fallback dispatch also carries the draft
+    section; the initially local start does not."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.repo_root = Path(self.tmp.name) / "repo"
+        self.repo_root.mkdir()
+        _git(str(self.repo_root), "init", "-q", "-b", "main")
+        _write(str(self.repo_root), "IDEAS.md", "# IDEAS\n")
+        _write(str(self.repo_root), "tests/__init__.py", "")
+        _write(str(self.repo_root), "tests/test_placeholder.py", PASSING_TEST)
+        _git(str(self.repo_root), "add", "-A")
+        _git(str(self.repo_root), "commit", "-q", "-m", "init")
+        self.main_sha = _git(str(self.repo_root), "rev-parse", "main")
+        self.db_path = str(Path(self.tmp.name) / "agent.db")
+        init_db(self.db_path)
+
+        from modules.experiment_service import ExperimentService
+
+        class FakeLocal:
+            provider = "local"
+            generated_tests: tuple[str, ...] = ()
+            generated_test_file = None
+            local_attempt_passed_generated_tests = None
+            likely_files_hint = ""
+            repo_facts_checked = False
+            repo_facts_block = ""
+
+            def __init__(self):
+                self.tasks: list[str] = []
+
+            def run(self, *, task, working_dir, **kwargs):
+                from modules.codex_worker import CodexResult
+                self.tasks.append(task)
+                return CodexResult(
+                    success=False, exit_code=1, stdout="", stderr="", runtime_ms=1,
+                    timed_out=False, stdout_truncated=False, stderr_truncated=False,
+                    thread_id=None, final_message=None, usage=None, task=task,
+                    working_dir=working_dir, sandbox="workspace-write",
+                    error="local_too_slow: measured rates cannot afford a useful patch",
+                    provider="local",
+                )
+
+        class FakePaid:
+            provider = "codex"
+
+            def __init__(self):
+                self.tasks: list[str] = []
+
+            def run(self, *, task, working_dir, **kwargs):
+                from modules.codex_worker import CodexResult
+                self.tasks.append(task)
+                _write(working_dir, "stub.py", '"""Stub implementation."""\n')
+                return CodexResult(
+                    success=True, exit_code=0, stdout="", stderr="", runtime_ms=1,
+                    timed_out=False, stdout_truncated=False, stderr_truncated=False,
+                    thread_id="t", final_message="done", usage={"input_tokens": 1},
+                    task=task, working_dir=working_dir, sandbox="workspace-write",
+                    error=None, provider="codex",
+                )
+
+        self.local_worker = FakeLocal()
+        self.paid_worker = FakePaid()
+        self.service = ExperimentService(
+            selection_worker=MagicMock(),
+            plan_worker_factory=lambda scratch_dir: MagicMock(),
+            worker_factory=lambda worktree_path: self.paid_worker,
+            local_worker_factory=lambda worktree_path: self.local_worker,
+            db_path=self.db_path,
+            repo_root=str(self.repo_root),
+            worktrees_root=str(Path(self.tmp.name) / "worktrees"),
+        )
+        self.addCleanup(self.service.close)
+        import sys
+        self.service.test_python_executable = sys.executable
+        # A usable draft for issue #815 on the current main.
+        diffs = local_draft.diffs_dir(self.db_path)
+        diffs.mkdir(parents=True, exist_ok=True)
+        diff_path = str(diffs / f"issue-815-{self.main_sha[:12]}.diff")
+        Path(diff_path).write_text(
+            "diff --git a/pkg/calc.py b/pkg/calc.py\n+patched-by-local-model\n",
+            encoding="utf-8",
+        )
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute(
+                "INSERT INTO local_drafts (issue, main_sha, outcome, changed_files_json, seconds, "
+                "test_ids_json, diff_path, created_at, finished_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (815, self.main_sha, "applied_tests_pass", '["pkg/calc.py"]', 10.0, "[]", diff_path,
+                 datetime.now(timezone.utc).isoformat(), datetime.now(timezone.utc).isoformat()),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def test_paid_fallback_task_carries_the_draft(self):
+        github = MagicMock()
+        github.experiment_base_sha.return_value = self.main_sha
+        github.checkpoint_experiment.return_value = SimpleNamespace(
+            branch_name="nexus/issue-815", checkpoint_sha="sha2",
+        )
+        github.wait_for_ci.return_value = SimpleNamespace(
+            status="unavailable", commit_sha="checkpoint-sha", conclusion=None,
+            run_id=None, url=None, reason="no matching workflow run",
+        )
+        experiment = self.service.create_experiment(
+            goal="Implement GitHub Issue #815: calculator", complexity="small",
+        )
+        result = self.service.run_experiment(experiment.id, github_work_tracking=github)
+
+        self.assertEqual(self.local_worker.tasks and len(self.local_worker.tasks), 1)
+        self.assertEqual(len(self.paid_worker.tasks), 1)
+        # The initially local start gets no draft section (it is not paid) ...
+        self.assertNotIn("Local draft (model-written, unverified)", self.local_worker.tasks[0])
+        # ... but the paid fallback dispatch does, with the diff inside.
+        fallback_task = self.paid_worker.tasks[0]
+        self.assertIn("Local draft (model-written, unverified)", fallback_task)
+        self.assertIn("applied_tests_pass", fallback_task)
+        self.assertIn("patched-by-local-model", fallback_task)
+        self.assertEqual(result.implementation_provider, "codex")
 
 
 if __name__ == "__main__":
