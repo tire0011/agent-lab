@@ -322,6 +322,96 @@ class HandoverTests(unittest.TestCase):
         self.assertEqual(section, "")
 
 
+class HandoverRecordingTests(unittest.TestCase):
+    """#1104: a paid start that got a draft handed over leaves a row behind."""
+
+    def setUp(self):
+        self.fx = DraftFixture(self)
+        self.addCleanup(local_draft.wait_idle, 30)
+
+    def _make_draft(self, number=815, sha=None):
+        worker = FakeWorker(
+            changes={"pkg/calc.py": "VERSION = 2\n\n\ndef add(a, b):\n    return a + b\n",
+                     "tests/test_draft_ok.py": PASSING_TEST},
+            tests=("tests.test_draft_ok.TestOk.test_ok",),
+        )
+        factory = MagicMock(return_value=worker)
+        with patch.object(local_draft, "_default_worker_factory", factory), \
+                patch("modules.llama_cpp_client.LlamaCppClient", FakeClient):
+            self.assertTrue(local_draft.draft_next(
+                _candidate(number), sha or self.fx.main_sha, self.fx.db_path, repo_root=self.fx.repo,
+                client=FakeClient(), worker_factory=factory,
+            ))
+        local_draft.wait_idle(30)
+        return worker
+
+    def _experiment(self, number=815, experiment_id="e1104"):
+        return SimpleNamespace(
+            id=experiment_id, source_type="issue", source_id=str(number),
+            goal=f"Implement GitHub Issue #{number}: calculator", base_commit_sha=None,
+        )
+
+    def _handover_rows(self):
+        with sqlite3.connect(self.fx.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            return [dict(row) for row in conn.execute("SELECT * FROM local_draft_handovers").fetchall()]
+
+    def test_applied_tests_pass_handover_writes_one_row(self):
+        self._make_draft()
+        section = local_draft.handover_for_experiment(
+            self._experiment(), db_path=self.fx.db_path, repo_root=self.fx.repo
+        )
+        self.assertIn("Local draft (model-written, unverified)", section)
+        rows = self._handover_rows()
+        self.assertEqual(len(rows), 1)
+        draft = self.fx.draft_rows()[0]
+        self.assertEqual(rows[0]["experiment_id"], "e1104")
+        self.assertEqual(rows[0]["issue"], 815)
+        self.assertEqual(rows[0]["draft_id"], draft["id"])
+        self.assertEqual(rows[0]["draft_outcome"], "applied_tests_pass")
+        self.assertEqual(rows[0]["main_sha"], self.fx.main_sha)
+        self.assertTrue(rows[0]["created_at"])
+
+    def test_no_qualifying_draft_writes_no_row(self):
+        # A no_diff draft never qualifies for a handover, so nothing is recorded.
+        with sqlite3.connect(self.fx.db_path) as conn:
+            conn.execute(
+                "INSERT INTO local_drafts (issue, main_sha, outcome, created_at) "
+                "VALUES (?, ?, 'no_diff', ?)",
+                (815, self.fx.main_sha, datetime.now(timezone.utc).isoformat()),
+            )
+        section = local_draft.handover_for_experiment(
+            self._experiment(), db_path=self.fx.db_path, repo_root=self.fx.repo
+        )
+        self.assertEqual(section, "")
+        self.assertEqual(self._handover_rows(), [])
+
+    def test_second_handover_for_same_experiment_writes_one_row(self):
+        self._make_draft()
+        experiment = self._experiment()
+        local_draft.handover_for_experiment(experiment, db_path=self.fx.db_path, repo_root=self.fx.repo)
+        local_draft.handover_for_experiment(experiment, db_path=self.fx.db_path, repo_root=self.fx.repo)
+        self.assertEqual(len(self._handover_rows()), 1)
+
+    def test_broken_database_still_returns_prompt_section_and_does_not_raise(self):
+        from modules.experiment_service.service_parts.implementation import _with_local_draft
+
+        self._make_draft()
+        with patch.object(
+            local_draft, "record_handover", side_effect=sqlite3.OperationalError("disk I/O error")
+        ):
+            prompt = _with_local_draft(
+                "implement it", self._experiment(), self.fx.db_path, self.fx.repo
+            )
+        self.assertIn("Local draft (model-written, unverified)", prompt)
+        # record_handover itself also swallows a broken database connection.
+        local_draft.record_handover(
+            str(self.fx.root / "no-such-dir" / "agent.db"),
+            self._experiment(),
+            {"id": 1, "outcome": "applied_tests_pass", "main_sha": self.fx.main_sha},
+        )
+
+
 class InitiativeTickTests(unittest.TestCase):
     """A budget_exhausted tick starts exactly one draft; a tick while it runs starts none."""
 
