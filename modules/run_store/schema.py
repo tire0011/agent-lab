@@ -417,6 +417,7 @@ def init_db(db_path: str = DEFAULT_DB_PATH) -> sqlite3.Connection:
     _migrate_router_tables(conn)
     _migrate_benchmark_runs(conn)
     _migrate_local_replays(conn)
+    _migrate_local_drafts(conn)
     _migrate_known_drift_tests(conn)
     _migrate_experiment_lessons(conn)
     _migrate_failure_triage(conn)
@@ -434,6 +435,44 @@ def init_db(db_path: str = DEFAULT_DB_PATH) -> sqlite3.Connection:
         conn.execute("BEGIN IMMEDIATE")
         _backfill_run_costs_once(conn)
     return conn
+
+
+def _migrate_local_drafts(conn: sqlite3.Connection) -> None:
+    """Create local_drafts (#815): one free local draft of an open issue per main SHA.
+
+    A ``budget_exhausted`` (or ``providers_cooling_down``) tick starts at most one
+    background local run (:mod:`modules.local_draft`); the row is written as
+    ``running`` first, so the same (issue, main_sha) is never drafted twice, and
+    updated to a terminal outcome when the run ends. ``outcome`` is one of
+    ``applied_tests_pass`` / ``applied_tests_fail`` (a patch was applied and the
+    generated tests passed/failed on it), ``edit_format`` (the model never produced
+    an applicable edit), ``too_slow`` (the local model was never called) or
+    ``no_diff`` (the run ended without any changed file); ``error`` marks a draft
+    whose setup failed. ``diff_path`` points at the stored unified diff (NULL for
+    ``no_diff``/``error``), ``test_ids_json`` at the generated test-first ids.
+    """
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS local_drafts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            issue INTEGER NOT NULL,
+            main_sha TEXT NOT NULL,
+            outcome TEXT NOT NULL DEFAULT 'running'
+                CHECK (outcome IN ('running', 'applied_tests_pass', 'applied_tests_fail',
+                                   'edit_format', 'too_slow', 'no_diff', 'error')),
+            changed_files_json TEXT NULL,
+            seconds REAL NOT NULL DEFAULT 0,
+            test_ids_json TEXT NULL,
+            diff_path TEXT NULL,
+            created_at TEXT NOT NULL,
+            finished_at TEXT NULL,
+            UNIQUE(issue, main_sha)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_local_drafts_created
+            ON local_drafts(created_at DESC, id DESC);
+        """
+    )
 
 
 def _migrate_known_drift_tests(conn: sqlite3.Connection) -> None:

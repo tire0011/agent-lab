@@ -97,6 +97,26 @@ def _take_model_written_tests(worker: Any, worktree_path: str) -> str:
     return model_written_tests_block(str(rel), content, tests)
 
 
+def _with_local_draft(prompt: str, experiment: Any, db_path: str, repo_root: Any) -> str:
+    """*prompt* with the ``Local draft (model-written, unverified)`` section (#815).
+
+    Only for paid starts: a draft made on a budget-exhausted tick is handed to
+    the paid coder so it fixes or finishes it instead of starting from zero.
+    Empty when the flag is off, the experiment has no issue, or no usable
+    draft exists for the current main.
+    """
+    from modules import local_draft
+
+    try:
+        section = local_draft.handover_for_experiment(
+            experiment, db_path=str(db_path), repo_root=str(repo_root)
+        )
+    except Exception as exc:  # noqa: BLE001 - the handover must never fail a run
+        logger.warning("experiment %s: local draft handover failed: %s", experiment.id, exc)
+        return prompt
+    return local_draft.with_local_draft(prompt, section)
+
+
 def _with_repo_facts(prompt: str, worktree_path: str, elog: Any) -> str:
     """*prompt* with the deterministic ``Repo facts:`` block of its goal (#735).
 
@@ -424,6 +444,11 @@ class ImplementationMixin:
             # #735: the paid coder gets the names its task gives checked against
             # the repo (the local worker runs the same check with its own client).
             implementation_prompt = _with_repo_facts(implementation_prompt, worktree_path, elog)
+            # #815: a free local draft of this issue (same main SHA, or one that
+            # rebases cleanly) rides along as an unverified starting point.
+            implementation_prompt = _with_local_draft(
+                implementation_prompt, experiment, self.db_path, self.repo_root
+            )
 
         stall_seconds, max_seconds = agent_watchdog_limits()
 

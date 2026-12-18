@@ -1645,6 +1645,38 @@ class NexusInitiativeService:
             return None
         return {provider: cooled[provider].isoformat() for provider in usable}
 
+    def _maybe_start_local_draft(self) -> None:
+        """#815: on a budget_exhausted / providers_cooling_down tick let the free
+        local model draft the top issue that has no draft for the current main.
+
+        Best effort: a failure here never fails the tick, and nothing is sent to
+        GitHub or counted against the budget.
+        """
+        try:
+            from modules import local_draft
+            from modules.gate_preflight import main_sha
+
+            if not local_draft.enabled():
+                return
+            sha = main_sha(self._preflight_repo())
+            if not sha:
+                return
+            for candidate in self._issue_candidates(record_skips=False):
+                if candidate.kind != KIND_ISSUE:
+                    continue
+                if local_draft.has_draft(int(candidate.ref), sha, self.db_path):
+                    continue
+                if local_draft.draft_next(
+                    candidate, sha, self.db_path, repo_root=str(self._preflight_repo())
+                ):
+                    logger.info(
+                        "initiative: started a free local draft for issue #%s on %s",
+                        candidate.ref, sha[:12],
+                    )
+                return
+        except Exception as exc:  # noqa: BLE001 - never fails the tick
+            logger.warning("initiative: local draft start failed: %s", exc)
+
     def _main_commit_time(self) -> datetime | None:
         """When origin/main last moved, from the local ref; ``None`` if unreadable."""
         if self._main_commit_date is None:
@@ -2377,6 +2409,7 @@ class NexusInitiativeService:
             # The local worker is not limited and keeps running its own work.
             earliest = min(cooling.values())
             logger.warning("initiative: all coding providers cooling down; earliest reset %s", earliest)
+            self._maybe_start_local_draft()  # #815: the free local model drafts the next issue
             return self._record(InitiativeDecision(
                 DECISION_PROVIDERS_COOLING_DOWN,
                 detail=json.dumps({"earliest_reset": earliest, "providers": cooling}, sort_keys=True),
@@ -2404,6 +2437,7 @@ class NexusInitiativeService:
                         self._idle_refill(tick_id)
                         extra_provider = None
             if not found:
+                self._maybe_start_local_draft()  # #815: free local draft while the budget is spent
                 return self._record(
                     InitiativeDecision(
                         "budget_exhausted",
