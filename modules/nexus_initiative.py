@@ -25,6 +25,7 @@ from modules import issue_approvals, issue_done_probe
 from modules.run_store import insert_activity
 from modules.run_store.schema import ACTIVITY_SCHEMA
 from modules import review_size_stats
+from modules import review_trend
 from modules.experiment_evaluation import summarize_error
 from modules.experiment_service import policy as goal_policy
 from modules.experiment_service.models import PIPELINE_CRASH_ERROR_PREFIX
@@ -136,6 +137,9 @@ DECISION_SPLIT = "split"
 _MAX_SPLIT_DEPTH = 2
 _SPLIT_MARKER = "<!-- nexus-split-depth: {depth} -->"
 _SPLIT_DEPTH_RE = re.compile(r"<!-- nexus-split-depth: (\d+) -->")
+# #827: the local 'simpler design' note shown to the planner next to a
+# trend-guarded issue, capped so one note cannot flood the planning prompt.
+_SPLIT_NOTE_CHARS = 600
 
 
 def _split_depth(body: str) -> int:
@@ -355,6 +359,10 @@ class NexusInitiativeService:
         reflection_timeout_seconds: float | None = None,
         lessons_sweep: Callable[..., Any] | None = None,
         reverification_launcher: Callable[[], None] | None = None,
+        # #827: (issue number, issue body, latest review findings) -> a short
+        # 'simpler design' note from the free local model, or None. Best
+        # effort: the split runs without the note when the call fails.
+        split_note_writer: Callable[[int, str, str], str | None] | None = None,
     ) -> None:
         self.db_path = str(db_path)
         self.experiment_service = experiment_service
@@ -372,6 +380,11 @@ class NexusInitiativeService:
         # Splitting a stuck or large issue into parts (#626).
         self._issue_creator = issue_creator
         self._issue_closer = issue_closer
+        # #827: the free local 'simpler design' note before a split, and the
+        # notes already written (keyed by issue and reason, so an unchanged
+        # issue is not asked again on every tick).
+        self._split_note_writer = split_note_writer
+        self._split_notes: dict[tuple[int, str], str] = {}
         # Open Nexus PRs whose issue is closed (split parts done, owner closed
         # it) are closed too, so finished work does not leave PRs behind.
         self._pr_lister = pr_lister
@@ -1193,6 +1206,8 @@ class NexusInitiativeService:
         entry = {"number": int(ref), "title": title, "last_reason": attempts["last_reason"]}
         if attempts.get("split_guard"):
             entry["split_guard"] = True
+        if attempts.get("trend_guard"):
+            entry["trend_guard"] = True
         self._exhausted_issues.append(entry)
         self._exhausted_bodies[int(ref)] = str(issue.get("body") or "")
         # Kept for the approval re-check before any split child is created.
@@ -1346,13 +1361,21 @@ class NexusInitiativeService:
         }
         # #821: two review-blocked attempts that were both large are not
         # retried a third time; the issue goes to the planner to be split.
+        # #827: the same stop when the review findings did not shrink from
+        # one attempt to the next - each fix gave the reviewer new edge
+        # cases, so a plain third paid attempt would very likely fail again.
         # This runs before the ordinary cap blocks the issue, so an older
         # third block that already filled the cap still gets the split reason;
         # active or successfully completed work keeps its plain block.
         for number, attempts in failed.items():
             if number in blocked:
                 continue
-            reason = self._split_guard_reason(attempts, review_blocked.get(number, set()))
+            blocked_ids = review_blocked.get(number, set())
+            reason = self._split_guard_reason(attempts, blocked_ids)
+            trend_guard = False
+            if reason is None:
+                reason = self._trend_guard_reason(number, blocked_ids)
+                trend_guard = reason is not None
             if reason is None:
                 continue
             exhausted[number] = {
@@ -1360,6 +1383,8 @@ class NexusInitiativeService:
                 "last_reason": reason,
                 "split_guard": True,
             }
+            if trend_guard:
+                exhausted[number]["trend_guard"] = True
         blocked.update(n for n, count in counted.items() if count >= limit[n])
         blocked.update(exhausted)
         crash_limited = {n: a for n, a in crashes.items() if len(a) >= _MAX_ISSUE_ATTEMPTS}
@@ -1411,6 +1436,22 @@ class NexusInitiativeService:
         if not review_size_stats.split_guard_applies(sizes, threshold):
             return None
         return review_size_stats.split_guard_reason(sizes, threshold)
+
+    def _trend_guard_reason(self, number: int, blocked_ids: set[str]) -> str | None:
+        """The split reason when the review findings did not shrink (#827).
+
+        *blocked_ids* are the experiments whose adoption the paid review
+        blocked, so a generic experiment error that quotes the review prefix
+        never counts. With fewer than two review-blocked attempts, or with
+        findings that shrank, the issue keeps its plain retry.
+        """
+        if len(blocked_ids) < review_trend.TREND_GUARD_ATTEMPTS:
+            return None
+        try:
+            counts = review_trend.finding_counts(self._conn, number)
+        except sqlite3.Error:
+            return None  # no link or adoption tables yet: nothing to judge by
+        return review_trend.split_reason(counts)
 
     def _loop_guarded_issues(self) -> dict[int, dict[str, Any]]:
         """Issues stopped by the loop guard (#753): ``issue -> detail``.
@@ -1921,6 +1962,7 @@ class NexusInitiativeService:
         if not issues and not (act and self._exhausted_issues and self._issue_creator is not None):
             return []
         self._planner_called = True
+        self._attach_split_notes()
         choice = self._planner.choose(
             [{"number": int(c.ref), "title": c.title, "body": c.payload.get("body", ""),
               "done_probe": c.payload.get("done_probe")} for c in issues],
@@ -1945,6 +1987,41 @@ class NexusInitiativeService:
         if choice.proposal_title and self._proposal_slot_free():
             chosen.payload["proposal"] = {"title": choice.proposal_title, "body": choice.proposal_body}
         return [chosen]
+
+    def _attach_split_notes(self) -> None:
+        """#827: a free local 'simpler design' note for trend-guarded splits.
+
+        Runs right before the planner is asked, so the note reaches the split
+        prompt as context. Best effort: a failed call leaves the entry without
+        a note and the split runs without it. Written notes are cached per
+        (issue, reason), so an unchanged issue is not asked again on the next
+        tick; a failed call is retried then.
+        """
+        writer = self._split_note_writer
+        if writer is None:
+            return
+        for entry in self._exhausted_issues:
+            if not entry.get("trend_guard"):
+                continue
+            number = int(entry["number"])
+            key = (number, str(entry.get("last_reason") or ""))
+            if key in self._split_notes:
+                entry["split_note"] = self._split_notes[key]
+                continue
+            try:
+                findings = review_trend.latest_review_summary(self._conn, number)
+            except sqlite3.Error:
+                findings = ""
+            try:
+                note = writer(number, self._exhausted_bodies.get(number, ""), findings)
+            except Exception:  # noqa: BLE001 - the split runs without the note
+                logger.warning("initiative: split note call failed for #%s", number, exc_info=True)
+                continue
+            note = " ".join(str(note or "").split())[:_SPLIT_NOTE_CHARS]
+            if not note:
+                continue
+            self._split_notes[key] = note
+            entry["split_note"] = note
 
     # ---- self-release of own proposals (#683) -------------------------------
 
@@ -2744,6 +2821,7 @@ class NexusInitiativeService:
                 DECISION_IDLE_REFILL, detail="asking the planner for the next step", tick_id=uuid.uuid4().hex,
             ))
             eu_candidates = self._eu_planner_input()
+            self._attach_split_notes()
             choice = self._planner.choose(
                 [],
                 recent=self._recent_experiments(),

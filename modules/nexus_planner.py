@@ -59,6 +59,7 @@ _EU_CANDIDATE_CHARS = 6000
 
 _BODY_CHARS = 600
 _REASON_CHARS = 300
+_SPLIT_NOTE_CHARS = 600
 _PROPOSAL_TITLE_CHARS = 120
 _PROPOSAL_BODY_CHARS = 3000
 # Ideas from stored reflections shown to the planner (#630).
@@ -141,13 +142,23 @@ def _exhausted_section(exhausted: list[dict[str, Any]] | None) -> str:
     """Issues Nexus stopped trying (#457): visible, but not a valid answer."""
     if not exhausted:
         return ""
-    lines = [
-        f"#{i['number']} {i['title']}"
-        # #821: two large review-blocked attempts; this one is marked for a split.
-        + (" [split required]" if i.get("split_guard") else "")
-        + f": {' '.join(str(i['last_reason']).split())[:_REASON_CHARS]}"
-        for i in exhausted
-    ]
+    lines = []
+    for i in exhausted:
+        line = (
+            f"#{i['number']} {i['title']}"
+            # #821: two large review-blocked attempts; this one is marked for a split.
+            + (" [split required]" if i.get("split_guard") else "")
+            + f": {' '.join(str(i['last_reason']).split())[:_REASON_CHARS]}"
+        )
+        # #827: the free local model's 'simpler design' note for a split whose
+        # review findings did not shrink; context for shaping the parts.
+        note = " ".join(str(i.get("split_note") or "").split())
+        if note:
+            line += (
+                "\n  Simpler-design note from the free local model (use it to shape the parts"
+                f" when you split this issue): {note[:_SPLIT_NOTE_CHARS]}"
+            )
+        lines.append(line)
     return (
         "\n\nISSUES OUT OF ATTEMPTS:\n\n"
         "You cannot pick these. Each shows the last failure. If that failure points "
