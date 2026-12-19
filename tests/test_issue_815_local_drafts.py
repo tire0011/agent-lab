@@ -75,6 +75,21 @@ def _result(success, *, error=None, timed_out=False, working_dir="/tmp"):
     )
 
 
+def _wait_until(predicate, timeout=30.0, interval=0.05):
+    """Poll *predicate* until it holds or *timeout* seconds elapse.
+
+    A draft thread creates its git worktree before it reaches the worker, so
+    on a loaded runner it can start seconds late. Asserting immediately turns
+    that scheduling delay into a flaky failure; wait for the thread instead.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(interval)
+    return bool(predicate())
+
+
 class FakeClient:
     model = "fake-local-model"
 
@@ -385,6 +400,15 @@ class InitiativeTickTests(unittest.TestCase):
                 patch("modules.llama_cpp_client.LlamaCppClient", FakeClient):
             first = svc.tick()
             self.assertEqual(first.decision, "budget_exhausted")
+            # The draft thread creates its git worktree before it reaches the
+            # worker, which can take a moment on a loaded runner. Wait (bounded)
+            # for the thread to arrive, inside the patch context: the thread
+            # reads the module-level worker factory when it runs, so exiting
+            # the context early would let it pick up the real factory.
+            self.assertTrue(
+                _wait_until(lambda: worker.run_calls >= 1),
+                "the draft thread never reached the worker",
+            )
             # The draft thread is running (blocked inside the worker): a second
             # tick while it runs must not start another draft.
             second = svc.tick()
