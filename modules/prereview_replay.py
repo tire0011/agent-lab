@@ -20,9 +20,11 @@ Nothing here calls a model or touches the network; the script
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from dataclasses import dataclass
+from pathlib import Path
 
 #: Byte cap of :func:`prompt` output. The home-GPU lane rejects payloads over
 #: 64 KiB of JSON and the local model's context is a few thousand tokens, so
@@ -181,3 +183,44 @@ def prompt(diff: str, issue_title: str) -> str:
     budget = cap - len(head.encode("utf-8")) - len(_TRUNCATED.encode("utf-8"))
     truncated = body.encode("utf-8")[: max(0, budget)].decode("utf-8", errors="ignore")
     return head + truncated + _TRUNCATED
+
+
+def load_completed(path: str | Path) -> dict[str, dict]:
+    """Read successful answers and explicit skips, ignoring torn writes and old errors."""
+    done = {}
+    try:
+        stream = Path(path).open("rb")
+    except FileNotFoundError:
+        return done
+    with stream:
+        for line in stream:
+            try:
+                record = json.loads(line)
+            except (ValueError, UnicodeError):
+                continue
+            if not isinstance(record, dict) or "error" in record:
+                continue
+            key = record.get("experiment_id")
+            if key and (record.get("skipped") is True or isinstance(record.get("answer"), str)):
+                done[str(key)] = record
+    return done
+
+
+def load_done_ids(path: str | Path) -> set[str]:
+    return set(load_completed(path))
+
+
+def append_case(path: str | Path, record: dict) -> None:
+    """Durably append one result, separating it from any interrupted last line."""
+    file_path = Path(path)
+    file_path.parent.mkdir(parents=True, exist_ok=True)
+    data = json.dumps(record, default=str).encode() + b"\n"
+    with file_path.open("a+b") as handle:
+        handle.seek(0, os.SEEK_END)
+        if handle.tell():
+            handle.seek(-1, os.SEEK_END)
+            if handle.read(1) != b"\n":
+                data = b"\n" + data
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())

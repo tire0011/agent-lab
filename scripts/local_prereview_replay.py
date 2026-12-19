@@ -3,7 +3,7 @@
 Usage::
 
     python scripts/local_prereview_replay.py --limit N [--via home-gpu|vm] [--dry-run] \
-        [--db PATH] [--repo-root PATH] [--mailbox-dir PATH]
+        [--db PATH] [--repo-root PATH] [--mailbox-dir PATH] [--out PATH]
 
 The script opens the run store read-only (``mode=ro``, never created, never
 written), takes the last ``--limit`` review-blocked experiments (adoption
@@ -19,6 +19,12 @@ It prints one JSON report: recall on the blocked diffs (share of paid findings
 the local answer caught), the false-alarm share on the clean diffs (any
 blocking claim at all), how many cases were skipped, and tok/s plus the host
 used. ``--dry-run`` only lists the cases and makes no model call.
+
+``--out PATH`` appends one JSON line per case as soon as it is measured, so
+an interrupted run keeps what it finished (suggested path:
+``state/prereview_replay/<date>.jsonl``). On the next run with the same
+``--out``, successful answers and explicit skips are skipped
+(counted under ``resumed``) and included in the report. Failed calls are retried.
 """
 
 from __future__ import annotations
@@ -203,6 +209,8 @@ def replay(
     repo_root: str,
     run_prompt: Callable[[str, dict[str, Any]], Any],
     dry_run: bool = False,
+    out_path: str | None = None,
+    done_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     """Run the replay and return the JSON report dict.
 
@@ -210,7 +218,11 @@ def replay(
     return an object with ``host`` and ``answer`` (optionally ``seconds`` and
     ``completion_tokens``). With *dry_run* no case is diffed or sent: the report
     only lists them.
+
+    Read completed results from *out_path* and score them alongside new ones.
+    An optional *done_ids* restricts which stored records are reused.
     """
+    stored = prereview.load_completed(out_path) if out_path and not dry_run else {}
     report: dict[str, Any] = {
         "dry_run": bool(dry_run),
         "blocked": {"cases": len(blocked), "skipped": 0, "answered": 0,
@@ -218,10 +230,13 @@ def replay(
         "clean": {"cases": len(clean), "skipped": 0, "answered": 0,
                   "false_alarms": 0, "false_alarm_share": None},
         "skipped": 0,
+        "resumed": 0,
         "calls": 0,
+        "total_seconds": 0.0,
         "errors": 0,
         "host": None,
         "tok_per_s": None,
+        "out_path": out_path,
         "cases": [],
     }
     if dry_run:
@@ -229,6 +244,7 @@ def replay(
             report["cases"].append({
                 "experiment_id": case.experiment_id, "issue": case.issue,
                 "blocked": case.blocked, "branch": case.branch, "base": case.base,
+                "resumed": case.experiment_id in (done_ids or ()),
             })
         return report
 
@@ -236,19 +252,22 @@ def replay(
     hosts: set[str] = set()
 
     def run_case(case: ReplayCase) -> None:
-        diff = rebuild_diff(repo_root, case.base, case.branch)
         entry: dict[str, Any] = {
             "experiment_id": case.experiment_id, "issue": case.issue,
             "blocked": case.blocked, "branch": case.branch, "base": case.base,
         }
+        previous = stored.get(case.experiment_id)
+        if previous and (done_ids is None or case.experiment_id in done_ids):
+            entry.update(previous, resumed=True)
+            report["resumed"] += 1
+            report["cases"].append(entry)
+            return
+        diff = rebuild_diff(repo_root, case.base, case.branch)
         report["cases"].append(entry)
         if diff is None:
             entry["skipped"] = True
-            report["skipped"] += 1
-            if case.blocked:
-                report["blocked"]["skipped"] += 1
-            else:
-                report["clean"]["skipped"] += 1
+            if out_path:
+                prereview.append_case(out_path, entry)
             return
         entry["diff_bytes"] = len(diff.encode("utf-8"))
         started = time.monotonic()
@@ -263,37 +282,57 @@ def replay(
         host = str(getattr(result, "host", "") or "")
         tok_s = _tok_per_s(answer, elapsed, result)
         report["calls"] += 1
-        if case.blocked:
-            report["blocked"]["answered"] += 1
-        else:
-            report["clean"]["answered"] += 1
-        if host:
-            hosts.add(host)
-        if tok_s is not None:
-            tok_rates.append(tok_s)
+        entry["seconds"] = elapsed
         entry["host"] = host
         entry["tok_per_s"] = tok_s
         entry["answer"] = answer[:2000]
+        score(case, entry, answer)
+        if out_path:
+            prereview.append_case(out_path, entry)
+
+    def score(case: ReplayCase, entry: dict, answer: str) -> None:
         if case.blocked:
             findings = prereview.paid_findings(case.reason)
             outcome = prereview.match(answer, findings)
-            report["blocked"]["findings"] += len(findings)
-            report["blocked"]["hits"] += len(outcome.hit_findings)
             entry["findings"] = len(findings)
             entry["hits"] = len(outcome.hit_findings)
             entry["hit_paths"] = sorted(outcome.hit_paths)
+            entry["missed_findings"] = [
+                f"{f.path}: {f.text}" for f in findings if f not in outcome.hit_findings
+            ]
         else:
             claims = prereview.local_claims(answer)
-            false_alarm = bool(claims)
-            if false_alarm:
-                report["clean"]["false_alarms"] += 1
-            entry["false_alarm"] = false_alarm
+            entry["false_alarm"] = bool(claims)
             entry["claims"] = [f"{f.path}: {f.text[:200]}" for f in claims]
 
-    for case in blocked:
+    for case in (*blocked, *clean):
         run_case(case)
-    for case in clean:
-        run_case(case)
+        entry = report["cases"][-1]
+        group = report["blocked" if case.blocked else "clean"]
+        if entry.get("skipped"):
+            report["skipped"] += 1
+            group["skipped"] += 1
+            continue
+        if "error" in entry:
+            continue
+        # Older checkpoints may contain just the answer or lack timing.
+        required = ("hits", "findings") if case.blocked else ("false_alarm",)
+        if any(key not in entry for key in required):
+            score(case, entry, entry["answer"])
+        group["answered"] += 1
+        if case.blocked:
+            group["hits"] += entry["hits"]
+            group["findings"] += entry["findings"]
+        else:
+            group["false_alarms"] += int(entry["false_alarm"])
+        if entry.get("host"):
+            hosts.add(entry["host"])
+        if entry.get("tok_per_s") is not None:
+            tok_rates.append(entry["tok_per_s"])
+        if entry.get("seconds") is None:
+            report["total_seconds"] = None
+        elif report["total_seconds"] is not None:
+            report["total_seconds"] += entry["seconds"]
 
     blocked_block = report["blocked"]
     findings = blocked_block["findings"]
@@ -355,6 +394,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mailbox-dir", default=_default_mailbox_dir(),
                         help="mailbox working copy for --via home-gpu "
                         "(default: AGENT_MAILBOX_REPO_PATH)")
+    parser.add_argument("--out", default=None, metavar="PATH",
+                        help="append one JSON line per case to this file as soon as "
+                        "it is measured; cases already in the file are skipped on "
+                        "the next run (suggested: state/prereview_replay/<date>.jsonl; "
+                        "default: disabled)")
     return parser
 
 
@@ -363,6 +407,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.limit < 1:
         print("error: --limit must be a positive integer", file=sys.stderr)
         return EXIT_ERROR
+    out_path = args.out or None
     try:
         blocked, clean = load_cases(args.db, args.limit)
         # --dry-run only lists the cases, so it needs no model call (and no
@@ -373,7 +418,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return EXIT_ERROR
     report = replay(blocked, clean, repo_root=args.repo_root,
                     run_prompt=ask or (lambda kind, payload: None),
-                    dry_run=args.dry_run)
+                    dry_run=args.dry_run,
+                    out_path=out_path)
     report["limit"] = args.limit
     report["via"] = args.via
     print(json.dumps(report, indent=2, default=str))
