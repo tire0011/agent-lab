@@ -832,6 +832,8 @@ def replay_hunks(
     worker_factory: Callable[[Any], Any] | None = None,
     test_runner: Callable[[str, list[str], float], lsr.MergedTestRun] | None = None,
     max_units: int | None = None,
+    on_unit_stored: Callable[[dict[str, Any]], None] | None = None,
+    retry_errors: bool = False,
     _global_lease: lsr.GlobalLease | None = None,
 ) -> dict[str, Any] | None:
     """Score the merged units of one experiment; at most *max_units* new ones.
@@ -839,7 +841,9 @@ def replay_hunks(
     Returns the experiment summary (run status and every stored unit row), or
     ``None`` when another replay holds the global lease. Raises ``ValueError``
     for an experiment that is unknown, not merged or not paid. Every later
-    failure is stored (as the run's or the unit's error).
+    failure is stored (as the run's or the unit's error). With *retry_errors*,
+    a later invocation retries only errored work. *on_unit_stored* receives a
+    unit after its result commits, and callback failures propagate.
     """
     variant = variant or lsr.prompt_variant()
     conn = lsr._connect(db_path)
@@ -853,10 +857,26 @@ def replay_hunks(
         lsr.cleanup_orphaned_worktree(repo_root, lease.orphaned_worktree)
         row, adoption = lsr._load(conn, experiment_id)
         existing = _run_row(conn, experiment_id, variant)
+        if retry_errors and existing is not None:
+            conn.execute("BEGIN IMMEDIATE")
+            failed = conn.execute(
+                "DELETE FROM local_replay_units "
+                "WHERE experiment_id=? AND prompt_variant=? AND host=? AND status=?",
+                (experiment_id, variant, HOST_VM, UNIT_ERROR),
+            ).rowcount
+            if failed or existing["status"] == RUN_ERROR:
+                conn.execute(
+                    "UPDATE local_replay_unit_runs SET status=?, error=NULL, finished_at=NULL "
+                    "WHERE experiment_id=? AND prompt_variant=?",
+                    (RUN_RUNNING, experiment_id, variant),
+                )
+            conn.execute("COMMIT")
+            existing = _run_row(conn, experiment_id, variant)
         if existing is not None and existing["status"] in FINISHED_RUN_STATUSES:
             return _summary(conn, experiment_id, variant, 0)
         _start_run(conn, experiment_id, variant)
         new: str | None = None
+        exporting = False
         try:
             base = str(row["base_commit_sha"]).strip()
             old, new = lsr.merged_range(repo_root, adoption["integrated_commit_sha"],
@@ -899,6 +919,14 @@ def replay_hunks(
                                        experiment_id, unit.file, unit.symbol, exc)
                         outcome = UnitOutcome(status=UNIT_ERROR, error=f"{type(exc).__name__}: {exc}")
                     _store_unit(conn, experiment_id, variant, unit, outcome)
+                    if on_unit_stored is not None:
+                        row = conn.execute(
+                            f"SELECT * FROM local_replay_units WHERE {_UNIT_KEY}",
+                            (experiment_id, unit.file, unit.symbol, variant, HOST_VM),
+                        ).fetchone()
+                        exporting = True
+                        on_unit_stored(_unit_dict(row))
+                        exporting = False
             finally:
                 if worktree is not None:
                     lsr.remove_worktree(repo_root, worktree)
@@ -907,6 +935,8 @@ def replay_hunks(
             if all(stored.get((u.file, u.symbol)) not in (None, UNIT_RUNNING) for u in units):
                 _finish_run(conn, experiment_id, variant, RUN_DONE, units=len(units), merged_commit=new)
         except Exception as exc:  # stored, so a broken case is not retried every tick
+            if exporting:
+                raise
             message = str(exc) if isinstance(exc, lsr.ReplayError) else f"{type(exc).__name__}: {exc}"
             logger.warning("hunk replay of %s failed: %s", experiment_id, message)
             _finish_run(conn, experiment_id, variant, RUN_ERROR, error=message, merged_commit=new)
