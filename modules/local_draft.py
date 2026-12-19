@@ -185,6 +185,12 @@ def _ensure_table(conn: sqlite3.Connection) -> None:
     _migrate_local_drafts(conn)
 
 
+def _ensure_handover_table(conn: sqlite3.Connection) -> None:
+    from modules.run_store.schema import _migrate_local_draft_handovers
+
+    _migrate_local_draft_handovers(conn)
+
+
 def diffs_dir(db_path: str) -> Path:
     """Where draft diffs live: next to the database, never inside the repo."""
     return Path(db_path).resolve().parent / DRAFTS_DIR_NAME
@@ -877,12 +883,50 @@ def with_local_draft(task: str, section: str | None) -> str:
     return f"{task}\n\n{section}" if section else task
 
 
+def record_handover(db_path: str, experiment: Any, row: dict[str, Any]) -> None:
+    """Record that *experiment* was handed the local draft *row* (#1102 part 1).
+
+    Idempotent on (experiment_id, draft_id): calling it twice for the same
+    experiment and draft writes one row. Any error is logged and swallowed -
+    a recording failure must never fail the run or suppress the prompt section.
+    """
+    try:
+        experiment_id = str(getattr(experiment, "id", "") or "")
+        if not experiment_id:
+            return
+        conn = _connect_write(db_path)
+        try:
+            _ensure_handover_table(conn)
+            conn.execute(
+                "INSERT OR IGNORE INTO local_draft_handovers "
+                "(experiment_id, issue, draft_id, draft_outcome, main_sha, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    experiment_id,
+                    int(row.get("issue") or 0),
+                    int(row.get("id") or 0),
+                    str(row.get("outcome") or ""),
+                    str(row.get("main_sha") or ""),
+                    _iso(_utcnow()),
+                ),
+            )
+        finally:
+            conn.close()
+    except Exception as exc:  # noqa: BLE001 - recording must never fail a run
+        logger.warning(
+            "local_draft: could not record handover for experiment %s: %s",
+            getattr(experiment, "id", "?"), exc,
+        )
+
+
 def handover_for_experiment(experiment: Any, *, db_path: str, repo_root: str | None = None) -> str:
     """The draft handover section for a paid experiment start; ``""`` when none.
 
     The issue comes from ``source_type == 'issue'`` / ``source_id`` (or a
     ``GitHub Issue #N`` mark in the goal); the main SHA from the local ``main``
-    ref, falling back to the experiment's base commit.
+    ref, falling back to the experiment's base commit. When a qualifying draft
+    is found, the handover is recorded in ``local_draft_handovers`` (#1102
+    part 1); a recording error is only logged and never fails the run.
     """
     if not enabled():
         return ""
@@ -912,4 +956,5 @@ def handover_for_experiment(experiment: Any, *, db_path: str, repo_root: str | N
     row = draft_for_handover(issue, main_sha, db_path=db_path, repo_root=root)
     if row is None:
         return ""
+    record_handover(db_path, experiment, row)
     return local_draft_section(row)
