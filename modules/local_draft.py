@@ -185,6 +185,55 @@ def _ensure_table(conn: sqlite3.Connection) -> None:
     _migrate_local_drafts(conn)
 
 
+def _ensure_handovers_table(conn: sqlite3.Connection) -> None:
+    from modules.run_store.schema import _migrate_local_draft_handovers
+
+    _migrate_local_draft_handovers(conn)
+
+
+def record_handover(db_path: str, experiment_id: str, issue: int, row: dict[str, Any]) -> bool:
+    """Record that experiment *experiment_id* got the local draft *row* (#1104).
+
+    Opens its own write connection and runs the ``INSERT OR IGNORE`` inside
+    ``with conn:``, so the row is committed on success and rolled back on
+    error - a connection opened afterwards must see it (the #1116 blocker was
+    a handover row that was never committed). Idempotent:
+    ``UNIQUE(experiment_id, draft_id)`` makes a repeated handover of the same
+    draft to the same experiment write nothing. Returns ``True`` when a row
+    was written; every sqlite error (missing directory, locked or corrupt
+    database) is logged and returns ``False`` - recording must never fail a
+    run. Not wired into :func:`handover_for_experiment` yet.
+    """
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = _connect_write(db_path)
+        _ensure_handovers_table(conn)
+        with conn:
+            cursor = conn.execute(
+                "INSERT OR IGNORE INTO local_draft_handovers "
+                "(experiment_id, issue, draft_id, draft_outcome, main_sha, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    str(experiment_id),
+                    int(issue),
+                    int(row["id"]),
+                    str(row.get("outcome") or ""),
+                    str(row.get("main_sha") or ""),
+                    _iso(_utcnow()),
+                ),
+            )
+        return cursor.rowcount > 0
+    except sqlite3.Error:
+        logger.warning(
+            "local_draft: failed to record handover of draft %s to experiment %s",
+            row.get("id") if isinstance(row, dict) else "?", experiment_id, exc_info=True,
+        )
+        return False
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 def diffs_dir(db_path: str) -> Path:
     """Where draft diffs live: next to the database, never inside the repo."""
     return Path(db_path).resolve().parent / DRAFTS_DIR_NAME
