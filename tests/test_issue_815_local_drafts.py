@@ -93,11 +93,15 @@ class FakeWorker:
         self.exception = exception
         self.generated_test_file = generated_test_file
         self.run_calls = 0
+        # Set when run() is entered, so a test can wait for the background
+        # draft thread to reach the worker instead of racing its startup.
+        self.entered = threading.Event()
         self.generated_tests: tuple[str, ...] = ()
         self.last_task = ""
 
     def run(self, *, task, working_dir, sandbox, experiment_logger=None, **_):
         self.run_calls += 1
+        self.entered.set()
         self.last_task = task
         if self.block is not None:
             self.block.wait(30)
@@ -385,6 +389,11 @@ class InitiativeTickTests(unittest.TestCase):
                 patch("modules.llama_cpp_client.LlamaCppClient", FakeClient):
             first = svc.tick()
             self.assertEqual(first.decision, "budget_exhausted")
+            # Wait until the draft thread is actually inside the worker
+            # (blocked on *block*): tick() only starts the thread, so asserting
+            # on worker state before it is entered races the thread startup.
+            self.assertTrue(worker.entered.wait(30),
+                            "draft thread never reached the worker")
             # The draft thread is running (blocked inside the worker): a second
             # tick while it runs must not start another draft.
             second = svc.tick()
