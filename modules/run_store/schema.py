@@ -418,6 +418,7 @@ def init_db(db_path: str = DEFAULT_DB_PATH) -> sqlite3.Connection:
     _migrate_benchmark_runs(conn)
     _migrate_local_replays(conn)
     _migrate_local_drafts(conn)
+    _migrate_local_draft_handovers(conn)
     _migrate_known_drift_tests(conn)
     _migrate_experiment_lessons(conn)
     _migrate_failure_triage(conn)
@@ -498,6 +499,36 @@ def _migrate_local_drafts(conn: sqlite3.Connection) -> None:
     ):
         if name not in existing:
             conn.execute(f"ALTER TABLE local_drafts ADD COLUMN {name} {decl}")
+    conn.commit()
+
+
+def _migrate_local_draft_handovers(conn: sqlite3.Connection) -> None:
+    """Create local_draft_handovers (#1102 part 1): which paid experiment got
+    which local draft handed over.
+
+    One row per (experiment_id, draft_id); the UNIQUE constraint makes
+    re-recording the same handover idempotent. ``draft_outcome`` is the
+    ``local_drafts.outcome`` of the handed-over draft (``applied_tests_pass``
+    / ``applied_tests_fail``), ``main_sha`` the main SHA the draft was made
+    on. Without this table a handover leaves no trace: after two weeks no one
+    can tell draft from no-draft experiments.
+    """
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS local_draft_handovers (
+            experiment_id TEXT NOT NULL,
+            issue INTEGER NOT NULL,
+            draft_id INTEGER NOT NULL,
+            draft_outcome TEXT NOT NULL,
+            main_sha TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            UNIQUE(experiment_id, draft_id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_local_draft_handovers_created
+            ON local_draft_handovers(created_at DESC);
+        """
+    )
     conn.commit()
 
 
