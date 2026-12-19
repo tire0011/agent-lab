@@ -173,17 +173,17 @@ class ResumeHelpersTest(unittest.TestCase):
             prereview.append_case(path, {"experiment_id": "exp-a", "answer": "NONE"})
             prereview.append_case(path, {"experiment_id": "exp-b", "skipped": True})
             prereview.append_case(path, {"experiment_id": "exp-c", "error": "boom"})
-            self.assertEqual({"exp-a", "exp-b", "exp-c"}, prereview.load_done_ids(path))
+            self.assertEqual({"exp-a", "exp-b"}, prereview.load_done_ids(path))
 
     def test_load_done_ids_ignores_malformed_lines(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "out.jsonl"
             path.write_text(
-                '{"experiment_id": "exp-a"}\n'
+                '{"experiment_id": "exp-a", "answer": "NONE"}\n'
                 'not json at all\n'
                 '\n'
                 '{"no_id": true}\n'
-                '{"experiment_id": "exp-b"}\n',
+                '{"experiment_id": "exp-b", "answer": "NONE"}\n',
                 encoding="utf-8",
             )
             self.assertEqual({"exp-a", "exp-b"}, prereview.load_done_ids(str(path)))
@@ -191,7 +191,7 @@ class ResumeHelpersTest(unittest.TestCase):
     def test_append_case_creates_parent_dirs(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = str(Path(tmp) / "nested" / "dir" / "out.jsonl")
-            prereview.append_case(path, {"experiment_id": "exp-a"})
+            prereview.append_case(path, {"experiment_id": "exp-a", "answer": "NONE"})
             self.assertTrue(Path(path).is_file())
             self.assertEqual({"exp-a"}, prereview.load_done_ids(path))
 
@@ -453,7 +453,57 @@ class ReplayScriptTest(unittest.TestCase):
         self.assertEqual(0, report_second["calls"])
         self.assertEqual(0, len(calls_second))
         self.assertEqual(4, report_second["resumed"])
-        self.assertEqual(0, report_second["skipped"])
+        for key in ("blocked", "clean", "skipped", "host", "tok_per_s", "total_seconds"):
+            self.assertEqual(report_first[key], report_second[key], key)
+        self.assertGreater(report_second["total_seconds"], 0)
+        answered = next(c for c in report_second["cases"] if c["experiment_id"] == "exp-b1")
+        self.assertEqual(2, len(answered["missed_findings"]))
+        self.assertEqual(4, len(Path(out_path).read_text().splitlines()))
+
+    def test_timeout_and_legacy_error_are_retried(self):
+        path = Path(self.tmp.name) / "results.jsonl"
+        groups = replay_cli.load_cases(self.db, 2)
+        fake = self._fake_run_prompt([])
+
+        def flaky(kind, payload):
+            if "#901" in payload["prompt"]:
+                raise TimeoutError()
+            return fake(kind, payload)
+
+        first = replay_cli.replay(*groups, repo_root=self.repo, run_prompt=flaky, out_path=str(path))
+        self.assertEqual(1, first["errors"])
+        self.assertEqual(3, len(path.read_text().splitlines()))
+        failed = next(case for case in first["cases"] if "error" in case)
+        prereview.append_case(path, failed)
+        calls = []
+        report = replay_cli.replay(*groups, repo_root=self.repo,
+                                   run_prompt=self._fake_run_prompt(calls), out_path=str(path))
+        self.assertEqual(1, len(calls))
+        self.assertEqual(0.5, report["clean"]["false_alarm_share"])
+        self.assertEqual(1 / 3, report["blocked"]["recall"])
+
+    def test_interrupt_and_torn_tail_preserve_completed_answers(self):
+        path = Path(self.tmp.name) / "results.jsonl"
+        groups = replay_cli.load_cases(self.db, 2)
+        calls = []
+        fake = self._fake_run_prompt(calls)
+
+        def interrupt(kind, payload):
+            if calls:
+                raise KeyboardInterrupt
+            return fake(kind, payload)
+
+        with self.assertRaises(KeyboardInterrupt):
+            replay_cli.replay(*groups, repo_root=self.repo, run_prompt=interrupt, out_path=str(path))
+        with path.open("ab") as stream:
+            stream.write(b'null\n{"experiment_id":"torn')
+        report = replay_cli.replay(*groups, repo_root=self.repo, run_prompt=fake, out_path=str(path))
+        self.assertEqual(2, report["calls"])
+        self.assertEqual(1 / 3, report["blocked"]["recall"])
+        self.assertEqual(0.5, report["clean"]["false_alarm_share"])
+        again = replay_cli.replay(*groups, repo_root=self.repo, run_prompt=fake, out_path=str(path))
+        self.assertEqual(3, len(calls))
+        self.assertEqual(report["total_seconds"], again["total_seconds"])
 
     def test_resume_partial_progress(self):
         """A resumed run only sends the cases not yet in the output file."""
@@ -519,8 +569,6 @@ class MeasurementDocRefsTest(unittest.TestCase):
         from modules.measurement_refs import missing_refs
 
         doc_path = ROOT / "docs" / "measurements" / "1076_prereview.md"
-        if not doc_path.is_file():
-            self.skipTest("docs/measurements/1076_prereview.md not written yet")
         missing = missing_refs(doc_path.read_text(encoding="utf-8"), ROOT)
         self.assertEqual([], missing)
 

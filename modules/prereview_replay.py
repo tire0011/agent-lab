@@ -185,41 +185,42 @@ def prompt(diff: str, issue_title: str) -> str:
     return head + truncated + _TRUNCATED
 
 
-def load_done_ids(path: str | Path) -> set[str]:
-    """The ``experiment_id`` values already stored in a JSONL output file.
-
-    Used to resume an interrupted replay: cases whose id is already in the
-    file are skipped instead of being sent to the model again. A missing
-    file means nothing is done yet; malformed lines are ignored.
-    """
-    done: set[str] = set()
-    file_path = Path(path)
-    if not file_path.is_file():
-        return done
+def load_completed(path: str | Path) -> dict[str, dict]:
+    """Read successful answers and explicit skips, ignoring torn writes and old errors."""
+    done = {}
     try:
-        for line in file_path.read_text(encoding="utf-8", errors="replace").splitlines():
-            line = line.strip()
-            if not line:
-                continue
+        stream = Path(path).open("rb")
+    except FileNotFoundError:
+        return done
+    with stream:
+        for line in stream:
             try:
                 record = json.loads(line)
-            except (json.JSONDecodeError, ValueError):
+            except (ValueError, UnicodeError):
                 continue
-            experiment_id = record.get("experiment_id")
-            if experiment_id:
-                done.add(str(experiment_id))
-    except OSError:
-        pass
+            if not isinstance(record, dict) or "error" in record:
+                continue
+            key = record.get("experiment_id")
+            if key and (record.get("skipped") is True or isinstance(record.get("answer"), str)):
+                done[str(key)] = record
     return done
 
 
-def append_case(path: str | Path, record: dict) -> None:
-    """Append one case *record* as a JSON line to the output file.
+def load_done_ids(path: str | Path) -> set[str]:
+    return set(load_completed(path))
 
-    The parent directory is created when missing. Each call opens, appends
-    and closes so a crash between cases never loses a finished record.
-    """
+
+def append_case(path: str | Path, record: dict) -> None:
+    """Durably append one result, separating it from any interrupted last line."""
     file_path = Path(path)
     file_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(file_path, "a", encoding="utf-8") as handle:
-        handle.write(json.dumps(record, default=str) + "\n")
+    data = json.dumps(record, default=str).encode() + b"\n"
+    with file_path.open("a+b") as handle:
+        handle.seek(0, os.SEEK_END)
+        if handle.tell():
+            handle.seek(-1, os.SEEK_END)
+            if handle.read(1) != b"\n":
+                data = b"\n" + data
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
