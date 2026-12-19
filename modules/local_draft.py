@@ -202,7 +202,8 @@ def record_handover(db_path: str, experiment_id: str, issue: int, row: dict[str,
     draft to the same experiment write nothing. Returns ``True`` when a row
     was written; every sqlite error (missing directory, locked or corrupt
     database) is logged and returns ``False`` - recording must never fail a
-    run. Not wired into :func:`handover_for_experiment` yet.
+    run. Called by :func:`handover_for_experiment` for every non-empty
+    section (#1104 part b).
     """
     conn: sqlite3.Connection | None = None
     try:
@@ -931,7 +932,10 @@ def handover_for_experiment(experiment: Any, *, db_path: str, repo_root: str | N
 
     The issue comes from ``source_type == 'issue'`` / ``source_id`` (or a
     ``GitHub Issue #N`` mark in the goal); the main SHA from the local ``main``
-    ref, falling back to the experiment's base commit.
+    ref, falling back to the experiment's base commit. When a usable draft row
+    exists and its section is non-empty, the handover is recorded via
+    :func:`record_handover` (#1104 part b); a recording failure is logged and
+    swallowed so the section is returned in every case.
     """
     if not enabled():
         return ""
@@ -961,4 +965,15 @@ def handover_for_experiment(experiment: Any, *, db_path: str, repo_root: str | N
     row = draft_for_handover(issue, main_sha, db_path=db_path, repo_root=root)
     if row is None:
         return ""
-    return local_draft_section(row)
+    section = local_draft_section(row)
+    if section:
+        try:
+            record_handover(
+                db_path, str(getattr(experiment, "id", "") or ""), issue, row,
+            )
+        except Exception:  # noqa: BLE001 - recording must never fail the run (#1104)
+            logger.warning(
+                "local_draft: failed to record handover of draft %s to experiment %s",
+                row.get("id"), getattr(experiment, "id", "?"), exc_info=True,
+            )
+    return section

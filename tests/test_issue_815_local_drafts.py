@@ -250,8 +250,8 @@ class HandoverTests(unittest.TestCase):
         self.fx = DraftFixture(self)
         self.addCleanup(local_draft.wait_idle, 30)
 
-    def _make_draft(self, number=815, sha=None):
-        worker = FakeWorker(
+    def _make_draft(self, number=815, sha=None, worker=None):
+        worker = worker or FakeWorker(
             changes={"pkg/calc.py": "VERSION = 2\n\n\ndef add(a, b):\n    return a + b\n",
                      "tests/test_draft_ok.py": PASSING_TEST},
             tests=("tests.test_draft_ok.TestOk.test_ok",),
@@ -271,6 +271,13 @@ class HandoverTests(unittest.TestCase):
             id="e815", source_type="issue", source_id=str(number),
             goal=f"Implement GitHub Issue #{number}: calculator", base_commit_sha=base_sha,
         )
+
+    def _handover_rows(self):
+        # A brand-new connection, like any later reader of the run store (#1116).
+        with sqlite3.connect(self.fx.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            return [dict(row) for row in conn.execute(
+                "SELECT * FROM local_draft_handovers").fetchall()]
 
     def test_draft_lands_in_paid_start_handover(self):
         self._make_draft()
@@ -324,6 +331,55 @@ class HandoverTests(unittest.TestCase):
                 self._experiment(), db_path=self.fx.db_path, repo_root=self.fx.repo
             )
         self.assertEqual(section, "")
+
+    def test_applied_tests_pass_handover_records_one_row(self):
+        """#1118 (part b of #1104): the chosen draft is recorded, visible on a
+        fresh connection."""
+        self._make_draft()
+        section = local_draft.handover_for_experiment(
+            self._experiment(), db_path=self.fx.db_path, repo_root=self.fx.repo
+        )
+        self.assertTrue(section)
+        rows = self._handover_rows()
+        self.assertEqual(len(rows), 1)
+        draft = self.fx.draft_rows()[0]
+        self.assertEqual(rows[0]["experiment_id"], "e815")
+        self.assertEqual(rows[0]["issue"], 815)
+        self.assertEqual(rows[0]["draft_id"], draft["id"])
+        self.assertEqual(rows[0]["draft_outcome"], "applied_tests_pass")
+        self.assertEqual(rows[0]["main_sha"], self.fx.main_sha)
+
+    def test_no_diff_draft_gives_empty_section_and_no_row(self):
+        self._make_draft(worker=FakeWorker())  # no changes -> outcome no_diff
+        self.assertEqual(self.fx.draft_rows()[0]["outcome"], "no_diff")
+        section = local_draft.handover_for_experiment(
+            self._experiment(), db_path=self.fx.db_path, repo_root=self.fx.repo
+        )
+        self.assertEqual(section, "")
+        self.assertEqual(self._handover_rows(), [])
+
+    def test_repeated_handover_for_same_experiment_keeps_one_row(self):
+        self._make_draft()
+        first = local_draft.handover_for_experiment(
+            self._experiment(), db_path=self.fx.db_path, repo_root=self.fx.repo
+        )
+        second = local_draft.handover_for_experiment(
+            self._experiment(), db_path=self.fx.db_path, repo_root=self.fx.repo
+        )
+        self.assertTrue(first)
+        self.assertEqual(second, first)
+        self.assertEqual(len(self._handover_rows()), 1)
+
+    def test_record_handover_failure_still_returns_the_section(self):
+        self._make_draft()
+        with patch.object(local_draft, "record_handover",
+                          side_effect=RuntimeError("boom")):
+            section = local_draft.handover_for_experiment(
+                self._experiment(), db_path=self.fx.db_path, repo_root=self.fx.repo
+            )
+        self.assertIn("Local draft (model-written, unverified)", section)
+        self.assertIn("applied_tests_pass", section)
+        self.assertEqual(self._handover_rows(), [])
 
 
 class HandoverRecordingTests(unittest.TestCase):
