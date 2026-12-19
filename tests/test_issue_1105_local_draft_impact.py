@@ -16,10 +16,12 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
+from fractions import Fraction
 from pathlib import Path
 
 os.environ.setdefault("AGENT_API_KEY", "test-key")
@@ -31,6 +33,8 @@ from modules.local_draft_impact import (  # noqa: E402
     VERDICT_DISABLE,
     VERDICT_INSUFFICIENT,
     VERDICT_KEEP,
+    ArmStats,
+    _verdict,
     measure,
 )
 from modules.run_store import init_db  # noqa: E402
@@ -172,6 +176,22 @@ class ImpactFixture:
         )
         self.conn.commit()
 
+    def break_table(self, name: str) -> None:
+        """Replace a table with a same-named table lacking the queried columns.
+
+        Simulates a drifted/corrupt schema: the table EXISTS (so the
+        missing-table handling must not apply) but every query against it
+        fails with ``sqlite3.OperationalError``.
+        """
+        self.conn.execute(f"DROP TABLE IF EXISTS {name}")
+        self.conn.execute(f"CREATE TABLE {name} (unexpected_column TEXT)")
+        self.conn.commit()
+
+    def drop_table(self, name: str) -> None:
+        """Drop a table entirely (the missing-table path)."""
+        self.conn.execute(f"DROP TABLE IF EXISTS {name}")
+        self.conn.commit()
+
 
 def _fill_arm(
     fx: ImpactFixture,
@@ -251,6 +271,48 @@ class VerdictTests(unittest.TestCase):
             (report.draft.attempt_merge_share - report.no_draft.attempt_merge_share) * 100,
             5.0,
         )
+
+    def test_exactly_plus_15_points_attempt_merge_share_gives_keep(self):
+        # The #1109 review blocker: 12/20 vs 9/20 is EXACTLY +15 points, but
+        # the float share difference computes as 14.999999999999996 and the
+        # old float comparison disabled the drafts. The verdict must compare
+        # the raw counts exactly, so the inclusive boundary keeps.
+        self.assertLess((12 / 20 - 9 / 20) * 100.0, 15.0)  # documents the trap
+        _fill_arm(self.fx, "draft", 100, 20, handover=True, merged_count=12,
+                  implementing_seconds=600.0)
+        _fill_arm(self.fx, "nodraft", 200, 20, handover=False, merged_count=9,
+                  implementing_seconds=600.0)
+        report = measure(self.fx.conn, SINCE, UNTIL)
+        self.assertAlmostEqual(report.draft.attempt_merge_share, 0.6)
+        self.assertAlmostEqual(report.no_draft.attempt_merge_share, 0.45)
+        self.assertEqual(report.verdict, VERDICT_KEEP)
+
+    def test_exactly_minus_25_percent_seconds_gives_keep(self):
+        # Equal attempt merge shares (3/5 both), so only the seconds rule can
+        # fire: 450s vs 600s is EXACTLY 25% lower -> the inclusive boundary
+        # keeps.
+        _fill_arm(self.fx, "draft", 100, 5, handover=True, merged_count=3,
+                  implementing_seconds=450.0)
+        _fill_arm(self.fx, "nodraft", 200, 5, handover=False, merged_count=3,
+                  implementing_seconds=600.0)
+        report = measure(self.fx.conn, SINCE, UNTIL)
+        self.assertAlmostEqual(
+            report.draft.median_implementing_to_verifying_seconds, 450.0
+        )
+        self.assertAlmostEqual(
+            report.no_draft.median_implementing_to_verifying_seconds, 600.0
+        )
+        self.assertEqual(report.verdict, VERDICT_KEEP)
+
+    def test_shallower_than_25_percent_seconds_gives_disable(self):
+        # Equal attempt merge shares; 460s vs 600s is only ~23.3% lower, just
+        # above the inclusive -25% boundary -> disable.
+        _fill_arm(self.fx, "draft", 100, 5, handover=True, merged_count=3,
+                  implementing_seconds=460.0)
+        _fill_arm(self.fx, "nodraft", 200, 5, handover=False, merged_count=3,
+                  implementing_seconds=600.0)
+        report = measure(self.fx.conn, SINCE, UNTIL)
+        self.assertEqual(report.verdict, VERDICT_DISABLE)
 
     def test_four_in_one_arm_gives_insufficient(self):
         # 4 vs 6 with a +100 point merge-share skew: insufficient is checked
@@ -534,6 +596,22 @@ class PurityTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             measure(self.fx.conn, SINCE, "not-a-timestamp")
 
+    def test_failed_measure_leaves_connection_untouched_and_repeats(self):
+        # A measure that fails halfway (here: a broken existing table) must
+        # not write anything, must not perturb the caller's connection, and
+        # must fail identically when run again - a pure read-only function
+        # has no partial state to clean up or roll back.
+        _fill_arm(self.fx, "draft", 100, 5, handover=True, merged_count=4)
+        _fill_arm(self.fx, "nodraft", 200, 5, handover=False, merged_count=3)
+        self.fx.break_table("local_draft_handovers")
+        changes_before = self.fx.conn.total_changes
+        for _ in range(2):  # runs twice, fails twice, the same way
+            with self.assertRaises(sqlite3.Error):
+                measure(self.fx.conn, SINCE, UNTIL)
+            self.assertEqual(self.fx.conn.total_changes, changes_before)
+        # The connection is still usable for other work afterwards.
+        self.assertEqual(self.fx.conn.execute("SELECT 1").fetchone()[0], 1)
+
     def test_datetime_window_bounds_are_accepted(self):
         _fill_arm(self.fx, "draft", 100, 5, handover=True, merged_count=4)
         _fill_arm(self.fx, "nodraft", 200, 5, handover=False, merged_count=3)
@@ -546,6 +624,147 @@ class PurityTests(unittest.TestCase):
         self.assertEqual(report.no_draft.n, 5)
         self.assertEqual(report.since, SINCE)
         self.assertEqual(report.until, UNTIL)
+
+
+class ExactVerdictArithmeticTests(unittest.TestCase):
+    """Direct _verdict checks with float-hostile values (the #1109 blocker).
+
+    These pin that both keep rules are evaluated in EXACT arithmetic: the
+    merge-share difference by integer cross-multiplication of the raw
+    counts, the seconds ratio by exact rational arithmetic on the stored
+    medians - so an exact threshold is never misjudged by float rounding.
+    """
+
+    def _arm(self, n: int, merged: int, median: float | None) -> ArmStats:
+        return ArmStats(
+            n=n,
+            retries=0,
+            median_implementing_to_verifying_seconds=median,
+            first_try_count=n,
+            first_try_merged=merged,
+            first_try_merge_share=(merged / n if n else None),
+            attempt_merged=merged,
+            attempt_merge_share=(merged / n if n else None),
+        )
+
+    def test_merge_share_boundary_uses_raw_counts_not_float_shares(self):
+        # 12/20 vs 9/20 is exactly +15 points; the float share difference
+        # computes as 14.999999999999996, so a float comparison disables.
+        self.assertLess((12 / 20 - 9 / 20) * 100.0, 15.0)
+        verdict = _verdict(self._arm(20, 12, 600.0), self._arm(20, 9, 600.0))
+        self.assertEqual(verdict, VERDICT_KEEP)
+        # One merge fewer in the draft arm is only +10 points -> disable.
+        verdict = _verdict(self._arm(20, 11, 600.0), self._arm(20, 9, 600.0))
+        self.assertEqual(verdict, VERDICT_DISABLE)
+
+    def test_seconds_comparison_is_exact_rational_not_float(self):
+        # Float-hostile medians: in exact rational arithmetic the draft
+        # median is NOT 25% lower (Fraction(D) > Fraction(N) * 3/4), but the
+        # float product N * 0.75 rounds so that D <= N * 0.75 holds - the old
+        # float comparison kept the drafts here. Exact arithmetic disables.
+        draft_median = 167408.054194209
+        no_draft_median = 223210.73892561198
+        self.assertGreater(
+            Fraction(draft_median), Fraction(no_draft_median) * Fraction(3, 4)
+        )
+        self.assertLessEqual(draft_median, no_draft_median * 0.75)  # the float trap
+        verdict = _verdict(
+            self._arm(5, 3, draft_median), self._arm(5, 3, no_draft_median)
+        )
+        self.assertEqual(verdict, VERDICT_DISABLE)
+
+    def test_seconds_boundary_is_inclusive_in_exact_arithmetic(self):
+        # Exactly 25% lower keeps; just above the boundary disables (the
+        # attempt merge shares are equal, so only the seconds rule decides).
+        self.assertEqual(
+            _verdict(self._arm(5, 3, 450.0), self._arm(5, 3, 600.0)),
+            VERDICT_KEEP,
+        )
+        self.assertEqual(
+            _verdict(self._arm(5, 3, 460.0), self._arm(5, 3, 600.0)),
+            VERDICT_DISABLE,
+        )
+
+
+class DatabaseErrorTests(unittest.TestCase):
+    """Failure paths (the #1109 review blocker).
+
+    An EXISTING table that fails to query must raise, not silently
+    substitute empty results (a failed handover query would put every
+    experiment in no_draft, a failed adoption query would turn every merge
+    into a failure, a failed activity query would remove a qualifying timing
+    improvement). Only a MISSING optional table counts as empty.
+    """
+
+    def setUp(self):
+        self.fx = ImpactFixture(self)
+
+    def _fill_both_arms(self):
+        _fill_arm(self.fx, "draft", 100, 5, handover=True, merged_count=4)
+        _fill_arm(self.fx, "nodraft", 200, 5, handover=False, merged_count=3)
+
+    def test_broken_handovers_table_raises(self):
+        self._fill_both_arms()
+        self.fx.break_table("local_draft_handovers")
+        with self.assertRaises(sqlite3.Error):
+            measure(self.fx.conn, SINCE, UNTIL)
+
+    def test_broken_adoptions_table_raises(self):
+        self._fill_both_arms()
+        self.fx.break_table("experiment_adoptions")
+        with self.assertRaises(sqlite3.Error):
+            measure(self.fx.conn, SINCE, UNTIL)
+
+    def test_broken_activity_log_table_raises(self):
+        self._fill_both_arms()
+        self.fx.break_table("activity_log")
+        with self.assertRaises(sqlite3.Error):
+            measure(self.fx.conn, SINCE, UNTIL)
+
+    def test_broken_local_drafts_table_raises(self):
+        self._fill_both_arms()
+        self.fx.break_table("local_drafts")
+        with self.assertRaises(sqlite3.Error):
+            measure(self.fx.conn, SINCE, UNTIL)
+
+    def test_broken_link_table_raises(self):
+        # The link tables are optional, but one that EXISTS with a drifted
+        # schema must raise rather than misresolve every experiment's issue.
+        self._fill_both_arms()
+        self.fx.break_table("github_experiment_links")
+        with self.assertRaises(sqlite3.Error):
+            measure(self.fx.conn, SINCE, UNTIL)
+
+    def test_missing_optional_tables_count_as_empty(self):
+        # The explicit missing-table handling is preserved: dropping the
+        # optional tables entirely must NOT raise.
+        self._fill_both_arms()
+        for table in (
+            "local_draft_handovers",
+            "experiment_adoptions",
+            "activity_log",
+            "local_drafts",
+            "github_experiment_links",
+            "github_work_links",
+        ):
+            self.fx.drop_table(table)
+        report = measure(self.fx.conn, SINCE, UNTIL)
+        # No handover rows -> every experiment lands in no_draft.
+        self.assertEqual(report.draft.n, 0)
+        self.assertEqual(report.no_draft.n, 10)
+        # No adoptions -> nothing merged; no activity_log -> no medians.
+        self.assertEqual(report.no_draft.attempt_merged, 0)
+        self.assertIsNone(report.no_draft.median_implementing_to_verifying_seconds)
+        # No local_drafts -> no finished drafts.
+        self.assertEqual(report.finished_drafts, 0)
+        self.assertIsNone(report.applied_tests_pass_share)
+        self.assertEqual(report.verdict, VERDICT_INSUFFICIENT)
+
+    def test_missing_experiments_table_raises(self):
+        self._fill_both_arms()
+        self.fx.drop_table("experiments")
+        with self.assertRaises(sqlite3.Error):
+            measure(self.fx.conn, SINCE, UNTIL)
 
 
 if __name__ == "__main__":

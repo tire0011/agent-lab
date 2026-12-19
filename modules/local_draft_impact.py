@@ -48,7 +48,16 @@ Everything is read-only and pure: only SELECTs, no writes, no commits, and
 the caller's connection is never modified (row access by name happens on
 throwaway cursors), so calling it twice returns the same report. Missing
 optional tables (links, handovers, adoptions, activity_log, local_drafts)
-count as empty; a missing/broken ``experiments`` table raises.
+count as empty. A table that EXISTS but cannot be queried (drifted schema,
+corruption) raises, as does a missing/broken ``experiments`` table:
+silently substituting empty results would produce a valid-looking but
+wrong verdict (a failed handover query would put every experiment in
+no_draft, a failed adoption query would turn every merge into a failure).
+
+Both verdict rules are evaluated in exact arithmetic so a data set sitting
+exactly on a keep threshold is never misjudged by float rounding: the
+merge-share difference is compared by integer cross-multiplication of the
+raw counts, and the seconds ratio by exact rational arithmetic.
 """
 
 from __future__ import annotations
@@ -57,6 +66,7 @@ import re
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from fractions import Fraction
 from typing import Any, Iterable
 
 # Verdict thresholds (the rule from #815).
@@ -194,17 +204,17 @@ def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
 def _load_issue_links(conn: sqlite3.Connection) -> dict[str, int]:
     """Batch-load ``experiment_id -> issue_number`` from the GitHub link tables.
 
-    Missing/broken tables yield an empty map; resolution then falls back to
-    ``source_type``/``source_id`` and the goal text (see :func:`_issue_number`).
+    A MISSING table contributes no rows; resolution then falls back to
+    ``source_type``/``source_id`` and the goal text (see
+    :func:`_issue_number`). An existing table that fails to query raises:
+    silently substituting an empty map would misresolve every issue and
+    corrupt the first-try scan.
     """
     links: dict[str, int] = {}
     for table in ("github_experiment_links", "github_work_links"):
         if not _table_exists(conn, table):
             continue
-        try:
-            rows = _rows(conn, f"SELECT experiment_id, issue_number FROM {table}")
-        except sqlite3.Error:
-            continue
+        rows = _rows(conn, f"SELECT experiment_id, issue_number FROM {table}")
         for row in rows:
             experiment_id, issue_number = row["experiment_id"], row["issue_number"]
             if not experiment_id or not issue_number:
@@ -276,37 +286,42 @@ def _first_try_ids(
 
 
 def _handover_experiment_ids(conn: sqlite3.Connection) -> set[str]:
-    """Ids of experiments that have at least one ``local_draft_handovers`` row."""
+    """Ids of experiments that have at least one ``local_draft_handovers`` row.
+
+    A missing table means no handovers were ever recorded. An existing
+    table that fails to query raises: silently substituting an empty set
+    would put every experiment in the no_draft arm and invert the
+    measurement.
+    """
     if not _table_exists(conn, "local_draft_handovers"):
         return set()
-    try:
-        return {
-            str(row["experiment_id"])
-            for row in _rows(
-                conn, "SELECT DISTINCT experiment_id FROM local_draft_handovers"
-            )
-            if row["experiment_id"]
-        }
-    except sqlite3.Error:
-        return set()
+    return {
+        str(row["experiment_id"])
+        for row in _rows(
+            conn, "SELECT DISTINCT experiment_id FROM local_draft_handovers"
+        )
+        if row["experiment_id"]
+    }
 
 
 def _merged_experiment_ids(conn: sqlite3.Connection) -> set[str]:
-    """Ids of experiments whose adoption row is ``adopted`` (merged)."""
+    """Ids of experiments whose adoption row is ``adopted`` (merged).
+
+    A missing table means no adoptions were ever recorded. An existing
+    table that fails to query raises: silently substituting an empty set
+    would turn every merge into a failure and skew both merge shares.
+    """
     if not _table_exists(conn, "experiment_adoptions"):
         return set()
-    try:
-        return {
-            str(row["experiment_id"])
-            for row in _rows(
-                conn,
-                "SELECT experiment_id FROM experiment_adoptions WHERE status = ?",
-                (MERGED_ADOPTION_STATUS,),
-            )
-            if row["experiment_id"]
-        }
-    except sqlite3.Error:
-        return set()
+    return {
+        str(row["experiment_id"])
+        for row in _rows(
+            conn,
+            "SELECT experiment_id FROM experiment_adoptions WHERE status = ?",
+            (MERGED_ADOPTION_STATUS,),
+        )
+        if row["experiment_id"]
+    }
 
 
 def _implementing_to_verifying_seconds(
@@ -321,20 +336,21 @@ def _implementing_to_verifying_seconds(
     (or with unparseable timestamps) are absent from the result. Rows are
     ordered by their PARSED timestamp (unparseable ones last), not by the
     raw text, so mixed timestamp formats cannot invert the order.
+
+    A missing ``activity_log`` table means no transitions were recorded. An
+    existing table that fails to query raises: silently substituting an
+    empty map would remove a qualifying timing improvement from the verdict.
     """
     if not experiment_ids or not _table_exists(conn, "activity_log"):
         return {}
-    try:
-        rows = _rows(
-            conn,
-            """
-            SELECT id, entity_id, timestamp, to_status FROM activity_log
-            WHERE entity_type = 'experiment'
-              AND to_status IN ('implementing', 'verifying')
-            """,
-        )
-    except sqlite3.Error:
-        return {}
+    rows = _rows(
+        conn,
+        """
+        SELECT id, entity_id, timestamp, to_status FROM activity_log
+        WHERE entity_type = 'experiment'
+          AND to_status IN ('implementing', 'verifying')
+        """,
+    )
     far_future = datetime.max.replace(tzinfo=timezone.utc)
 
     def _order(row: sqlite3.Row) -> tuple[datetime, int]:
@@ -409,21 +425,19 @@ def _draft_outcome_share(conn: sqlite3.Connection) -> tuple[float | None, int, i
     Finished means any terminal outcome - anything but ``running``. The share
     spans ALL finished ``local_drafts`` rows; the measurement window does not
     apply to drafts (#1105: "across all drafts"). Returns ``(None, 0, 0)``
-    when the table is missing or no draft has finished.
+    when the table is missing or no draft has finished. An existing table
+    that fails to query raises rather than silently reporting zero drafts.
     """
     if not _table_exists(conn, "local_drafts"):
         return None, 0, 0
-    try:
-        rows = _rows(
-            conn,
-            """
-            SELECT outcome, COUNT(*) AS n FROM local_drafts
-            WHERE outcome != 'running'
-            GROUP BY outcome
-            """,
-        )
-    except sqlite3.Error:
-        return None, 0, 0
+    rows = _rows(
+        conn,
+        """
+        SELECT outcome, COUNT(*) AS n FROM local_drafts
+        WHERE outcome != 'running'
+        GROUP BY outcome
+        """,
+    )
     finished = sum(int(row["n"]) for row in rows)
     passed = sum(int(row["n"]) for row in rows if str(row["outcome"]) == "applied_tests_pass")
     share = (passed / finished) if finished else None
@@ -437,27 +451,42 @@ def _verdict(draft: ArmStats, no_draft: ArmStats) -> str:
     included): that is what the paid budget actually bought. Small arms are
     checked first - with fewer than ``MIN_ARM_SIZE`` experiments in either
     arm no share is meaningful.
+
+    Both keep rules use EXACT arithmetic so a data set sitting exactly on a
+    threshold is never misjudged by float rounding (the #1109 review
+    blocker: 12/20 vs 9/20 merges is exactly +15 points, but the float
+    share difference computes as 14.999999999999996 and used to disable):
+
+    - the merge-share difference is compared by integer cross-multiplication
+      of the raw counts, ``100 * (d_merged * n_n - n_merged * d_n)`` against
+      ``KEEP_MERGE_SHARE_POINTS * d_n * n_n``;
+    - the seconds ratio is compared as exact rational arithmetic on the
+      stored medians via :class:`fractions.Fraction`, which represents each
+      float exactly, so the inclusive boundary holds precisely.
     """
     if draft.n < MIN_ARM_SIZE or no_draft.n < MIN_ARM_SIZE:
         return VERDICT_INSUFFICIENT
-    # Merge-share rule: draft arm at least KEEP_MERGE_SHARE_POINTS higher.
-    if (
-        draft.attempt_merge_share is not None
-        and no_draft.attempt_merge_share is not None
-        and (draft.attempt_merge_share - no_draft.attempt_merge_share) * 100.0
-        >= KEEP_MERGE_SHARE_POINTS
-    ):
+    # Merge-share rule, exact integer arithmetic (both arms have n > 0 here):
+    #   100 * (d_merged / d_n - n_merged / n_n) >= KEEP_MERGE_SHARE_POINTS
+    # <=> 100 * (d_merged * n_n - n_merged * d_n) >= POINTS * d_n * n_n.
+    # Fraction(KEEP_MERGE_SHARE_POINTS) is exact (15.0 -> 15).
+    diff_numerator = 100 * (
+        draft.attempt_merged * no_draft.n - no_draft.attempt_merged * draft.n
+    )
+    if diff_numerator >= Fraction(KEEP_MERGE_SHARE_POINTS) * draft.n * no_draft.n:
         return VERDICT_KEEP
-    # Seconds rule: draft arm median at least KEEP_SECONDS_PCT_LOWER % lower.
+    # Seconds rule, exact rational arithmetic on the stored medians:
+    #   draft_median <= no_draft_median * (1 - KEEP_SECONDS_PCT_LOWER / 100)
     if (
         draft.median_implementing_to_verifying_seconds is not None
         and no_draft.median_implementing_to_verifying_seconds is not None
         and no_draft.median_implementing_to_verifying_seconds > 0
-        and draft.median_implementing_to_verifying_seconds
-        <= no_draft.median_implementing_to_verifying_seconds
-        * (1.0 - KEEP_SECONDS_PCT_LOWER / 100.0)
     ):
-        return VERDICT_KEEP
+        factor = 1 - Fraction(KEEP_SECONDS_PCT_LOWER) / 100
+        if Fraction(draft.median_implementing_to_verifying_seconds) <= (
+            Fraction(no_draft.median_implementing_to_verifying_seconds) * factor
+        ):
+            return VERDICT_KEEP
     return VERDICT_DISABLE
 
 
