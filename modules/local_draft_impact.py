@@ -86,6 +86,11 @@ ISSUE_SOURCE_TYPES = ("issue", "github_issue")
 
 _GOAL_ISSUE_RE = re.compile(r"GitHub Issue #(\d+)")
 
+# Chunk size for IN-lists of bound parameters (#1124): SQLite allows 999
+# variables per statement before 3.32 and 32766 after, so 500 stays under
+# both limits on any build.
+_SQL_IN_CHUNK = 500
+
 VERDICT_KEEP = "keep"
 VERDICT_DISABLE = "disable"
 VERDICT_INSUFFICIENT = "insufficient"
@@ -329,13 +334,19 @@ def _implementing_to_verifying_seconds(
 ) -> dict[str, float]:
     """Map experiment id -> seconds from ``implementing`` to ``verifying``.
 
-    One scan of ``activity_log`` (filtered to the two relevant statuses)
-    instead of one query per experiment. For each experiment the first entry
-    that moved it to ``implementing`` and the first entry that moved it to
-    ``verifying`` after that decide; experiments without both transitions
-    (or with unparseable timestamps) are absent from the result. Rows are
-    ordered by their PARSED timestamp (unparseable ones last), not by the
-    raw text, so mixed timestamp formats cannot invert the order.
+    The ``activity_log`` scan is filtered SQL-side to the relevant
+    ``experiment_ids`` (#1124): one ``WHERE entity_id IN (...)`` query per
+    chunk of at most ``_SQL_IN_CHUNK`` ids keeps the bound-parameter count
+    under SQLite's limit, so measuring against the production run store
+    never loads unrelated history into memory (the ``idx_activity_log_entity``
+    index on ``(entity_type, entity_id)`` serves the filter). For each
+    experiment the first entry that moved it to ``implementing`` and the
+    first entry that moved it to ``verifying`` after that decide;
+    experiments without both transitions (or with unparseable timestamps)
+    are absent from the result. Rows are ordered by their PARSED timestamp
+    (unparseable ones last), not by the raw text, so mixed timestamp formats
+    cannot invert the order; chunking cannot change the per-experiment order
+    because the sort key is per row.
 
     A missing ``activity_log`` table means no transitions were recorded. An
     existing table that fails to query raises: silently substituting an
@@ -343,14 +354,23 @@ def _implementing_to_verifying_seconds(
     """
     if not experiment_ids or not _table_exists(conn, "activity_log"):
         return {}
-    rows = _rows(
-        conn,
-        """
-        SELECT id, entity_id, timestamp, to_status FROM activity_log
-        WHERE entity_type = 'experiment'
-          AND to_status IN ('implementing', 'verifying')
-        """,
-    )
+    ids = sorted(str(experiment_id) for experiment_id in experiment_ids)
+    rows: list[sqlite3.Row] = []
+    for start in range(0, len(ids), _SQL_IN_CHUNK):
+        chunk = ids[start : start + _SQL_IN_CHUNK]
+        placeholders = ",".join("?" for _ in chunk)
+        rows.extend(
+            _rows(
+                conn,
+                f"""
+                SELECT id, entity_id, timestamp, to_status FROM activity_log
+                WHERE entity_type = 'experiment'
+                  AND to_status IN ('implementing', 'verifying')
+                  AND entity_id IN ({placeholders})
+                """,
+                chunk,
+            )
+        )
     far_future = datetime.max.replace(tzinfo=timezone.utc)
 
     def _order(row: sqlite3.Row) -> tuple[datetime, int]:
@@ -360,7 +380,7 @@ def _implementing_to_verifying_seconds(
     seconds: dict[str, float] = {}
     for row in sorted(rows, key=_order):
         experiment_id = str(row["entity_id"])
-        if experiment_id not in experiment_ids or experiment_id in seconds:
+        if experiment_id in seconds:
             continue
         moment = _parse_moment(row["timestamp"])
         if moment is None:
