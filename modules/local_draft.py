@@ -956,5 +956,7 @@ def handover_for_experiment(experiment: Any, *, db_path: str, repo_root: str | N
     row = draft_for_handover(issue, main_sha, db_path=db_path, repo_root=root)
     if row is None:
         return ""
-    record_handover(db_path, experiment, row)
-    return local_draft_section(row)
+    section = local_draft_section(row)
+    if section:
+        record_handover(db_path, experiment, row)
+    return section
