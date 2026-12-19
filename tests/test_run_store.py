@@ -188,6 +188,33 @@ class RunStoreTests(unittest.TestCase):
         self.assertEqual(row[1], "list_directory")
         self.assertEqual(row[2], 1)
 
+    def test_init_db_creates_local_draft_handovers_and_is_idempotent(self):
+        # #1117: the handover table is part of init_db, and re-running the
+        # migration (a second init_db on the same file) must not error.
+        conn = self._init_db()
+        columns = {
+            row[1] for row in conn.execute("PRAGMA table_info(local_draft_handovers)")
+        }
+        self.assertEqual(
+            columns,
+            {"experiment_id", "issue", "draft_id", "draft_outcome", "main_sha", "created_at"},
+        )
+        conn.close()
+        second = self._init_db()
+        second.execute(
+            "INSERT OR IGNORE INTO local_draft_handovers "
+            "(experiment_id, issue, draft_id, draft_outcome, main_sha, created_at) "
+            "VALUES ('e1', 1117, 7, 'applied_tests_pass', 'abc', '2026-12-19T00:00:00+00:00')"
+        )
+        second.execute(
+            "INSERT OR IGNORE INTO local_draft_handovers "
+            "(experiment_id, issue, draft_id, draft_outcome, main_sha, created_at) "
+            "VALUES ('e1', 1117, 7, 'applied_tests_pass', 'abc', '2026-12-19T00:00:00+00:00')"
+        )
+        second.commit()
+        count = second.execute("SELECT COUNT(*) FROM local_draft_handovers").fetchone()[0]
+        self.assertEqual(count, 1)
+
     def test_init_db_uses_external_default_path_from_env(self):
         with tempfile.TemporaryDirectory() as tmp:
             custom_db = Path(tmp) / "external" / "agent.db"

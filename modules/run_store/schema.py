@@ -418,6 +418,7 @@ def init_db(db_path: str = DEFAULT_DB_PATH) -> sqlite3.Connection:
     _migrate_benchmark_runs(conn)
     _migrate_local_replays(conn)
     _migrate_local_drafts(conn)
+    _migrate_local_draft_handovers(conn)
     _migrate_known_drift_tests(conn)
     _migrate_experiment_lessons(conn)
     _migrate_failure_triage(conn)
@@ -498,6 +499,34 @@ def _migrate_local_drafts(conn: sqlite3.Connection) -> None:
     ):
         if name not in existing:
             conn.execute(f"ALTER TABLE local_drafts ADD COLUMN {name} {decl}")
+    conn.commit()
+
+
+def _migrate_local_draft_handovers(conn: sqlite3.Connection) -> None:
+    """Create local_draft_handovers (#1104): which paid experiment got which draft.
+
+    When a paid experiment start receives a ``Local draft`` handover section
+    (:func:`modules.local_draft.handover_for_experiment`), one row here records
+    it, so draft vs no-draft experiments can be told apart weeks later.
+    ``draft_outcome`` is the handed-over draft's outcome and ``main_sha`` the
+    draft's main SHA. ``UNIQUE(experiment_id, draft_id)`` plus the ``INSERT OR
+    IGNORE`` in :func:`modules.local_draft.record_handover` make handing the
+    same draft to the same experiment twice a no-op. The migration is
+    idempotent and safe to run repeatedly.
+    """
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS local_draft_handovers (
+            experiment_id TEXT,
+            issue INTEGER,
+            draft_id INTEGER,
+            draft_outcome TEXT,
+            main_sha TEXT,
+            created_at TEXT,
+            UNIQUE(experiment_id, draft_id)
+        );
+        """
+    )
     conn.commit()
 
 

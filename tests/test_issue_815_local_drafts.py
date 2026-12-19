@@ -326,6 +326,99 @@ class HandoverTests(unittest.TestCase):
         self.assertEqual(section, "")
 
 
+class HandoverRecordingTests(unittest.TestCase):
+    """#1117 (part a of #1104): record_handover commits through its own connection.
+
+    These tests use only a temporary SQLite file - no git repo, no worker
+    thread, no network. The commit-visibility test reads through a NEW
+    ``sqlite3.connect`` because the #1116 blocker was a row that was never
+    committed and therefore invisible to every later connection.
+    """
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="nexus-handovers-")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.db_path = str(self.root / "agent.db")
+        init_db(self.db_path).close()
+
+    def _row(self, draft_id=7, outcome="applied_tests_pass", main_sha="abc123"):
+        return {"id": draft_id, "outcome": outcome, "main_sha": main_sha}
+
+    def _handover_rows(self, db_path=None):
+        # A brand-new connection, like any later reader of the run store.
+        with sqlite3.connect(db_path or self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            return [dict(row) for row in conn.execute(
+                "SELECT * FROM local_draft_handovers").fetchall()]
+
+    def test_fresh_connection_sees_exactly_one_committed_row(self):
+        self.assertTrue(local_draft.record_handover(
+            self.db_path, "exp-1117", 1117, self._row()))
+        rows = self._handover_rows()
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["experiment_id"], "exp-1117")
+        self.assertEqual(row["issue"], 1117)
+        self.assertEqual(row["draft_id"], 7)
+        self.assertEqual(row["draft_outcome"], "applied_tests_pass")
+        self.assertEqual(row["main_sha"], "abc123")
+        self.assertTrue(row["created_at"])
+
+    def test_second_call_for_same_experiment_and_draft_leaves_one_row(self):
+        self.assertTrue(local_draft.record_handover(
+            self.db_path, "exp-1", 815, self._row()))
+        # Same (experiment_id, draft_id): INSERT OR IGNORE writes nothing.
+        self.assertFalse(local_draft.record_handover(
+            self.db_path, "exp-1", 815, self._row()))
+        self.assertEqual(len(self._handover_rows()), 1)
+        # A different draft or a different experiment still records its own row.
+        self.assertTrue(local_draft.record_handover(
+            self.db_path, "exp-1", 815, self._row(draft_id=8)))
+        self.assertTrue(local_draft.record_handover(
+            self.db_path, "exp-2", 815, self._row()))
+        self.assertEqual(len(self._handover_rows()), 3)
+
+    def test_missing_directory_returns_false_and_does_not_raise(self):
+        missing = str(self.root / "no-such-dir" / "agent.db")
+        self.assertFalse(local_draft.record_handover(missing, "exp-1", 815, self._row()))
+
+    def test_corrupt_database_returns_false_and_does_not_raise(self):
+        corrupt = self.root / "corrupt.db"
+        corrupt.write_bytes(b"this is not a sqlite database" * 20)
+        self.assertFalse(local_draft.record_handover(str(corrupt), "exp-1", 815, self._row()))
+
+    def test_locked_database_returns_false_and_does_not_raise(self):
+        blocker = sqlite3.connect(self.db_path)
+        self.addCleanup(blocker.close)
+        blocker.execute("BEGIN IMMEDIATE")
+        blocker.execute(
+            "INSERT INTO local_draft_handovers (experiment_id) VALUES ('blocker')")
+        # Shrink the busy timeout so the test does not wait out the default 30s.
+        with patch.object(local_draft, "_BUSY_TIMEOUT_MS", 50):
+            self.assertFalse(local_draft.record_handover(
+                self.db_path, "exp-1", 815, self._row()))
+        blocker.rollback()
+        # Once the lock is released, recording works again.
+        self.assertTrue(local_draft.record_handover(
+            self.db_path, "exp-1", 815, self._row()))
+        self.assertEqual(len(self._handover_rows()), 1)
+
+    def test_migration_runs_twice_without_error(self):
+        from modules.run_store.schema import _migrate_local_draft_handovers
+
+        conn = sqlite3.connect(self.db_path)
+        try:
+            _migrate_local_draft_handovers(conn)
+            _migrate_local_draft_handovers(conn)
+        finally:
+            conn.close()
+        # init_db ran the migration in setUp already; the table is still usable.
+        self.assertTrue(local_draft.record_handover(
+            self.db_path, "exp-1", 815, self._row()))
+        self.assertEqual(len(self._handover_rows()), 1)
+
+
 class InitiativeTickTests(unittest.TestCase):
     """A budget_exhausted tick starts exactly one draft; a tick while it runs starts none."""
 
