@@ -159,6 +159,57 @@ class PromptTest(unittest.TestCase):
             self.assertEqual(prereview.PROMPT_BYTE_CAP, prereview.prompt_byte_cap())
 
 
+class ResumeHelpersTest(unittest.TestCase):
+    """#1100: load_done_ids and append_case for resumable JSONL output."""
+
+    def test_load_done_ids_missing_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "nonexistent.jsonl")
+            self.assertEqual(set(), prereview.load_done_ids(path))
+
+    def test_load_done_ids_reads_stored_ids(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "out.jsonl")
+            prereview.append_case(path, {"experiment_id": "exp-a", "answer": "NONE"})
+            prereview.append_case(path, {"experiment_id": "exp-b", "skipped": True})
+            prereview.append_case(path, {"experiment_id": "exp-c", "error": "boom"})
+            self.assertEqual({"exp-a", "exp-b", "exp-c"}, prereview.load_done_ids(path))
+
+    def test_load_done_ids_ignores_malformed_lines(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "out.jsonl"
+            path.write_text(
+                '{"experiment_id": "exp-a"}\n'
+                'not json at all\n'
+                '\n'
+                '{"no_id": true}\n'
+                '{"experiment_id": "exp-b"}\n',
+                encoding="utf-8",
+            )
+            self.assertEqual({"exp-a", "exp-b"}, prereview.load_done_ids(str(path)))
+
+    def test_append_case_creates_parent_dirs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "nested" / "dir" / "out.jsonl")
+            prereview.append_case(path, {"experiment_id": "exp-a"})
+            self.assertTrue(Path(path).is_file())
+            self.assertEqual({"exp-a"}, prereview.load_done_ids(path))
+
+    def test_append_case_roundtrip_preserves_fields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "out.jsonl")
+            record = {
+                "experiment_id": "exp-x", "issue": "1076", "blocked": True,
+                "host": "home-gpu", "tok_per_s": 42.5, "answer": "NONE",
+                "findings": 3, "hits": 1, "hit_paths": ["modules/foo.py"],
+            }
+            prereview.append_case(path, record)
+            lines = Path(path).read_text(encoding="utf-8").strip().splitlines()
+            self.assertEqual(1, len(lines))
+            loaded = json.loads(lines[0])
+            self.assertEqual(record, loaded)
+
+
 def _git(repo, *args):
     return subprocess.run(
         ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
@@ -368,6 +419,110 @@ class ReplayScriptTest(unittest.TestCase):
         replay_cli.load_cases(self.db, 2)
         self.assertEqual(before, Path(self.db).read_bytes())
         self.assertEqual(mtime, os.stat(self.db).st_mtime_ns)
+
+    def test_resume_skips_already_stored_cases(self):
+        """#1100: a second run with the same --out file makes 0 model calls."""
+        out_path = str(Path(self.tmp.name) / "replay.jsonl")
+        blocked, clean = replay_cli.load_cases(self.db, 2)
+
+        # First run: all non-skipped cases are sent to the model and stored.
+        calls_first = []
+        report_first = replay_cli.replay(
+            blocked, clean, repo_root=self.repo,
+            run_prompt=self._fake_run_prompt(calls_first),
+            out_path=out_path,
+        )
+        self.assertEqual(3, report_first["calls"])
+        self.assertEqual(0, report_first["resumed"])
+        self.assertEqual(1, report_first["skipped"])  # exp-gone has no ref
+        self.assertTrue(Path(out_path).is_file())
+
+        # The output file has one line per non-resumed case (3 answered + 1 skipped).
+        stored_ids = prereview.load_done_ids(out_path)
+        self.assertEqual({"exp-b1", "exp-gone", "exp-c1", "exp-c2"}, stored_ids)
+
+        # Second run: every case is already stored, so 0 model calls are made.
+        calls_second = []
+        done_ids = prereview.load_done_ids(out_path)
+        report_second = replay_cli.replay(
+            blocked, clean, repo_root=self.repo,
+            run_prompt=self._fake_run_prompt(calls_second),
+            out_path=out_path,
+            done_ids=done_ids,
+        )
+        self.assertEqual(0, report_second["calls"])
+        self.assertEqual(0, len(calls_second))
+        self.assertEqual(4, report_second["resumed"])
+        self.assertEqual(0, report_second["skipped"])
+
+    def test_resume_partial_progress(self):
+        """A resumed run only sends the cases not yet in the output file."""
+        out_path = str(Path(self.tmp.name) / "replay.jsonl")
+        blocked, clean = replay_cli.load_cases(self.db, 2)
+
+        # Simulate an interrupted first run: only exp-b1 was stored.
+        prereview.append_case(out_path, {
+            "experiment_id": "exp-b1", "issue": "861", "blocked": True,
+            "host": "home-gpu", "answer": HIT_ANSWER_861,
+        })
+        done_ids = prereview.load_done_ids(out_path)
+        self.assertEqual({"exp-b1"}, done_ids)
+
+        calls = []
+        report = replay_cli.replay(
+            blocked, clean, repo_root=self.repo,
+            run_prompt=self._fake_run_prompt(calls),
+            out_path=out_path,
+            done_ids=done_ids,
+        )
+        # exp-b1 is resumed (no call); exp-gone is skipped (no ref, no call);
+        # exp-c1 and exp-c2 are sent to the model.
+        self.assertEqual(1, report["resumed"])
+        self.assertEqual(2, report["calls"])
+        self.assertEqual(2, len(calls))
+        self.assertEqual(1, report["skipped"])
+
+    def test_main_with_out_resumes_on_second_run(self):
+        """End-to-end: main() with --out skips stored cases on the second run."""
+        out_path = str(Path(self.tmp.name) / "replay.jsonl")
+        calls = []
+        original = replay_cli.run_prompt
+        replay_cli.run_prompt = self._fake_run_prompt(calls)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                code1 = replay_cli.main([
+                    "--limit", "2", "--db", self.db, "--repo-root", self.repo,
+                    "--via", "home-gpu", "--mailbox-dir", self.tmp.name,
+                    "--out", out_path,
+                ])
+            self.assertEqual(0, code1)
+            self.assertEqual(3, len(calls))
+
+            # Second run: all cases already stored, no new model calls.
+            calls.clear()
+            with contextlib.redirect_stdout(io.StringIO()):
+                code2 = replay_cli.main([
+                    "--limit", "2", "--db", self.db, "--repo-root", self.repo,
+                    "--via", "home-gpu", "--mailbox-dir", self.tmp.name,
+                    "--out", out_path,
+                ])
+            self.assertEqual(0, code2)
+            self.assertEqual(0, len(calls))
+        finally:
+            replay_cli.run_prompt = original
+
+
+class MeasurementDocRefsTest(unittest.TestCase):
+    """#1100/#1066: docs/measurements/1076_prereview.md cites only existing code."""
+
+    def test_measurement_doc_cites_only_existing_paths(self):
+        from modules.measurement_refs import missing_refs
+
+        doc_path = ROOT / "docs" / "measurements" / "1076_prereview.md"
+        if not doc_path.is_file():
+            self.skipTest("docs/measurements/1076_prereview.md not written yet")
+        missing = missing_refs(doc_path.read_text(encoding="utf-8"), ROOT)
+        self.assertEqual([], missing)
 
 
 if __name__ == "__main__":
