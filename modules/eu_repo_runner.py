@@ -93,6 +93,13 @@ class EuRepoRunner:
         if missing:
             exclude.write_text("\n".join([*lines, *missing]) + "\n")
 
+    def _dirty(self) -> bool:
+        return bool(self._git("status", "--porcelain", "--untracked-files=all",
+                              "--ignore-submodules=none").stdout)
+
+    def _head(self) -> str:
+        return self._git("rev-parse", "--verify", "HEAD^{commit}").stdout.strip()
+
     def run(self, number: int, title: str, body: str) -> EuStepResult:
         branch = f"nexus/agent-lab-{number}"
         try:
@@ -104,18 +111,22 @@ class EuRepoRunner:
                                     f"{_tail(getattr(result, 'error', None) or getattr(result, 'stderr', '') or 'no detail')}")
             # 2026-12-17: Codex committed, pushed and opened the PR itself, so a
             # clean tree alone is not "no change"; commits ahead of main count.
-            dirty = bool(self._git("status", "--porcelain").stdout.strip())
-            ahead = int(self._git("rev-list", "--count", "origin/main..HEAD").stdout.strip() or 0)
-            if not dirty and not ahead:
+            if self._dirty():
+                self._git("add", "-A")
+                self._git("commit", "-m", f"{title}\n\nNexus, step tire0011/agent-lab#{number}.")
+            elif not int(self._git("rev-list", "--count", "origin/main..HEAD").stdout):
                 return EuStepResult(False, f"The coding run made no change in {EU_RESEARCH_REPO}.")
+
+            candidate = self._head()
+            if self._dirty():
+                return EuStepResult(False, "Uncommitted changes before tests. Nothing pushed.")
             tests = self._run(test_command(), timeout=TEST_TIMEOUT_SECONDS)
             if tests.returncode != 0:
                 return EuStepResult(False, f"The change in {EU_RESEARCH_REPO} fails its tests, so nothing was "
                                     f"pushed:\n\n```\n{_tail(tests.stderr or tests.stdout)}\n```")
-            if dirty:
-                self._git("add", "-A")
-                self._git("commit", "-m", f"{title}\n\nNexus, step tire0011/agent-lab#{number}.")
-            self._git("push", "--force", "origin", f"HEAD:refs/heads/{branch}")
+            if self._head() != candidate or self._dirty():
+                return EuStepResult(False, "HEAD, index or working tree changed during tests. Nothing pushed.")
+            self._git("push", "--force", "origin", f"{candidate}:refs/heads/{branch}")
             pr = self._run([
                 "gh", "pr", "create", "--repo", EU_RESEARCH_REPO, "--base", "main", "--head", branch,
                 "--title", title[:120],
@@ -125,7 +136,8 @@ class EuRepoRunner:
             if pr.returncode != 0 and "already exists" not in (pr.stderr or ""):
                 return EuStepResult(False, f"Branch `{branch}` is pushed, but the pull request failed: {_tail(pr.stderr)}")
             url = pr.stdout.strip() if pr.returncode == 0 else f"branch `{branch}`"
-            merge = self._run(["gh", "pr", "merge", branch, "--repo", EU_RESEARCH_REPO, "--squash", "--delete-branch"])
+            merge = self._run(["gh", "pr", "merge", branch, "--repo", EU_RESEARCH_REPO,
+                               "--match-head-commit", candidate, "--squash", "--delete-branch"])
             if merge.returncode != 0:
                 return EuStepResult(False, f"Pull request {url} is open, but the merge failed: {_tail(merge.stderr)}")
             return EuStepResult(True, f"Merged into {EU_RESEARCH_REPO} after its tests passed: {url}")
