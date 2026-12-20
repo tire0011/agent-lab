@@ -101,6 +101,18 @@ DECISION_SKIPPED_ATTEMPTS_EXHAUSTED = "skipped_attempts_exhausted"
 _HOST_BLOCKER_COOLDOWN = timedelta(minutes=5)
 DECISION_HOST_BLOCKER = "host_blocker"
 
+# #1130: after this many identical host-blocker errors the dispatch stays
+# paused until a local git health check succeeds - the 5-minute cooldown
+# alone let 25 experiments fail on the same broken git on 2026-12-18.
+_HOST_BLOCKER_REPEAT_THRESHOLD = 2
+# How many recent host-blocker rows are inspected for identical failures.
+_HOST_BLOCKER_LOOKBACK = 20
+
+# #1130: after an idle decision, suppress paid/subscription planner calls for
+# this long when the task situation (the set of open issues) is unchanged.
+PLANNER_IDLE_SUPPRESSION = timedelta(minutes=30)
+_PLANNER_SUPPRESSION_SETTING = "nexus.planner_idle_suppression"
+
 # An issue the goal policy rejects is not sent (#408): the experiment would be
 # rejected before any work, at the cost of a tick and a budget slot.
 DECISION_SKIPPED_GOAL_POLICY = "skipped_goal_policy"
@@ -291,6 +303,18 @@ def _policy_hash() -> str:
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _host_blocker_signature(error: str) -> str:
+    """Normalize a host-blocker error for identical-failure counting (#1130).
+
+    Strips the prefix and collapses whitespace so the same underlying git
+    failure produces the same signature across attempts.
+    """
+    from modules.git_worktree_health import HOST_BLOCKER_ERROR_PREFIX
+
+    text = error[len(HOST_BLOCKER_ERROR_PREFIX):] if error.startswith(HOST_BLOCKER_ERROR_PREFIX) else error
+    return " ".join(text.split())[:300]
 
 
 def _parse_timestamp(value: Any) -> datetime | None:
@@ -1714,38 +1738,193 @@ class NexusInitiativeService:
             return None
         return {provider: cooled[provider].isoformat() for provider in usable}
 
+    def _git_health_check(self) -> bool:
+        """True when local git commands succeed on the preflight repo (#1130).
+
+        Runs read-only git commands that exercise the object database and the
+        worktree admin entries - the layers a broken host git breaks. Never
+        raises; a failed check means "not healthy".
+        """
+        import subprocess
+
+        repo = str(self._preflight_repo())
+        for argv in (["rev-parse", "--verify", "HEAD"], ["worktree", "list"]):
+            try:
+                proc = subprocess.run(
+                    ["git", *argv],
+                    cwd=repo, capture_output=True, text=True, timeout=15, check=False,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                logger.warning("initiative: git health check could not run: %s", exc)
+                return False
+            if proc.returncode != 0:
+                logger.warning(
+                    "initiative: git health check failed: git %s: %s",
+                    " ".join(argv), (proc.stderr or "").strip()[:200],
+                )
+                return False
+        return True
+
     def _host_blocked(self) -> str | None:
-        """Reason when a recent host blocker stops new experiment starts (#1115).
+        """Reason when a recent host blocker stops new experiment starts (#1115, #1130).
 
         A fetch that still fails after the worktree-admin heal marked the
         experiment failed with the host-blocker prefix. Starting new
         experiments while the host's git is broken would burn attempt after
         attempt (nine failures in 70 seconds on 2026-12-18), so the tick
         waits out a short cooldown instead.
+
+        #1130: two or more identical host-blocker errors mean the host git is
+        persistently broken, not briefly. Dispatch then stays paused until a
+        local git health check succeeds - the short cooldown alone let 25
+        experiments fail on the same broken git within three hours.
         """
         from modules.git_worktree_health import HOST_BLOCKER_ERROR_PREFIX
 
         try:
-            row = self._conn.execute(
+            rows = self._conn.execute(
                 "SELECT error, ended_at FROM experiments "
                 "WHERE status = 'failed' AND error LIKE ? "
-                "ORDER BY ended_at DESC LIMIT 1",
-                (f"{HOST_BLOCKER_ERROR_PREFIX}%",),
-            ).fetchone()
+                "ORDER BY ended_at DESC LIMIT ?",
+                (f"{HOST_BLOCKER_ERROR_PREFIX}%", _HOST_BLOCKER_LOOKBACK),
+            ).fetchall()
         except sqlite3.Error as exc:
             logger.warning("initiative: cannot read host blockers: %s", exc)
             return None
-        if row is None:
+        if not rows:
             return None
-        ended = _parse_timestamp(str(row["ended_at"] or ""))
-        if ended is None:
+
+        now = datetime.now(timezone.utc)
+
+        # The most recent blocker within the short cooldown always blocks (#1115).
+        latest_ended = _parse_timestamp(str(rows[0]["ended_at"] or ""))
+        if latest_ended is not None:
+            age = now - latest_ended
+            if age <= _HOST_BLOCKER_COOLDOWN:
+                return f"host blocker {age}: {str(rows[0]['error'] or '')[:200]}"
+
+        # #1130: count identical host-blocker errors in the lookback window.
+        signature_counts: dict[str, int] = {}
+        for row in rows:
+            signature = _host_blocker_signature(str(row["error"] or ""))
+            signature_counts[signature] = signature_counts.get(signature, 0) + 1
+        repeated = {
+            sig: count for sig, count in signature_counts.items()
+            if count >= _HOST_BLOCKER_REPEAT_THRESHOLD
+        }
+        if not repeated:
             return None
-        age = datetime.now(timezone.utc) - ended
-        if age > _HOST_BLOCKER_COOLDOWN:
+
+        # Repeated identical failures: resume only after a successful local
+        # git health check, so a persistently broken host cannot burn attempts.
+        # A crashed health check means "not healthy": keep dispatch paused.
+        try:
+            healthy = self._git_health_check()
+        except Exception as exc:  # noqa: BLE001 - a crashed check means not healthy
+            logger.warning("initiative: git health check crashed: %s", exc)
+            healthy = False
+        if healthy:
+            logger.info(
+                "initiative: git health check passed after %d identical host blocker(s); resuming dispatch",
+                max(repeated.values()),
+            )
             return None
+        worst = max(repeated.items(), key=lambda kv: kv[1])
         return (
-            f"host blocker {age}: {str(row['error'] or '')[:200]}"
+            f"host git persistently broken ({worst[1]} identical failures); "
+            f"dispatch paused until git health check passes: {worst[0][:200]}"
         )
+
+    def _current_open_issue_numbers(self) -> set[int]:
+        """The currently open issue numbers, for task-situation comparison (#1130).
+
+        Best effort: a failed lookup returns an empty set, which never matches
+        a stored signature and therefore never suppresses the planner.
+        """
+        if self._issue_lister is None:
+            return set()
+        try:
+            issues = self._issue_lister() or []
+        except Exception:  # noqa: BLE001 - a source outage must not stop the tick
+            return set()
+        return {
+            int(i["number"]) for i in issues
+            if isinstance(i, dict) and i.get("number") is not None
+        }
+
+    def _task_signature(self) -> str:
+        """A stable signature of the current task situation (#1130).
+
+        Built from the sorted open issue numbers plus the state of the
+        exhausted issues (their number, last reason, and guard flags). When
+        any of these change - a new or closed issue, a new review finding, a
+        revoked approval - the planner input has materially changed and the
+        paid/subscription planner must be asked again.
+        """
+        numbers = sorted(self._current_open_issue_numbers())
+        exhausted = sorted(
+            (
+                int(entry.get("number") or 0),
+                str(entry.get("last_reason") or ""),
+                bool(entry.get("split_guard")),
+                bool(entry.get("trend_guard")),
+            )
+            for entry in getattr(self, "_exhausted_issues", [])
+        )
+        raw = (
+            ",".join(str(n) for n in numbers)
+            + "|"
+            + json.dumps(exhausted, sort_keys=True)
+        )
+        return hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+    def _planner_suppressed(self) -> bool:
+        """True when the planner must not be called: idle recently, tasks unchanged (#1130).
+
+        After an idle decision the paid/subscription planner is not asked
+        again for ``PLANNER_IDLE_SUPPRESSION`` as long as the set of open
+        issues is the same. A new or closed issue changes the signature and
+        releases the planner immediately.
+        """
+        try:
+            row = self._conn.execute(
+                "SELECT value FROM service_settings WHERE key = ?",
+                (_PLANNER_SUPPRESSION_SETTING,),
+            ).fetchone()
+        except sqlite3.Error:
+            return False
+        if not row:
+            return False
+        try:
+            data = json.loads(str(row[0]))
+            idle_at = _parse_timestamp(data.get("idle_at"))
+            signature = str(data.get("signature") or "")
+        except (json.JSONDecodeError, TypeError, AttributeError):
+            return False
+        if idle_at is None or not signature:
+            return False
+        if _utcnow() - idle_at >= PLANNER_IDLE_SUPPRESSION:
+            return False
+        return self._task_signature() == signature
+
+    def _record_idle_suppression(self) -> None:
+        """Store the task signature when an idle decision is recorded (#1130).
+
+        Never raises: a failure to record must not fail the tick.
+        """
+        try:
+            signature = self._task_signature()
+            now = _utcnow().isoformat()
+            with self._conn:
+                self._conn.execute(
+                    "INSERT INTO service_settings (key, value, updated_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value, "
+                    "updated_at = excluded.updated_at",
+                    (_PLANNER_SUPPRESSION_SETTING,
+                     json.dumps({"signature": signature, "idle_at": now}), now),
+                )
+        except sqlite3.Error as exc:
+            logger.warning("initiative: could not record planner suppression: %s", exc)
 
     def _maybe_start_local_draft(self) -> None:
         """#815: on a budget_exhausted / providers_cooling_down tick let the free
@@ -2021,6 +2200,11 @@ class NexusInitiativeService:
         or large issue into parts (#626), even when nothing else is open.
         """
         if not issues and not (act and self._exhausted_issues and self._issue_creator is not None):
+            return []
+        # #1130: after an idle decision with an unchanged task situation, do
+        # not spend another paid/subscription planner call for 30 minutes.
+        if self._planner_suppressed():
+            logger.info("initiative: planner suppressed (idle within 30min, tasks unchanged)")
             return []
         self._planner_called = True
         self._attach_split_notes()
@@ -2886,6 +3070,11 @@ class NexusInitiativeService:
         """
         if self._planner is None or self._issue_creator is None:
             return
+        # #1130: after an idle decision with an unchanged task situation, do
+        # not spend another paid/subscription planner call for 30 minutes.
+        if self._planner_suppressed():
+            logger.info("initiative: idle-refill planner suppressed (idle within 30min, tasks unchanged)")
+            return
         try:
             last = self._conn.execute(
                 "SELECT MAX(created_at) FROM nexus_initiative_log WHERE decision = ?",
@@ -3097,6 +3286,11 @@ class NexusInitiativeService:
                     decision.detail,
                 ),
             )
+        # #1130: an idle decision starts the 30-minute planner suppression
+        # window; record the current task signature so an unchanged situation
+        # does not spend another paid/subscription planner call.
+        if decision.decision == "idle":
+            self._record_idle_suppression()
         return decision
 
     def history(self, limit: int = 20) -> list[dict[str, Any]]:

@@ -697,9 +697,29 @@ def _outlook(db_path: str, repo_root: str) -> None:
         _events.append(line)
 
 
+# The production database path, deliberately independent of AGENT_DB_PATH:
+# modules/run_store derives DEFAULT_DB_PATH from that variable, so a test that
+# overrides AGENT_DB_PATH to a temporary database would otherwise pass a guard
+# built on DEFAULT_DB_PATH and trigger a real weekly review (#1130 review).
+PRODUCTION_DB_PATH = "/var/lib/nexus/agent.db"
+
+
 def _weekly_review(db_path: str, repo_root: str) -> None:
     """Weekly open review by one of Nexus's AIs (owner rule). Never fails the tick."""
     try:
+        # Only a tick on the production database may start a review: it spends a
+        # real model call and opens an issue. A tick pointed at ``:memory:`` or any
+        # other database - a test, a measurement on a snapshot - must never trigger
+        # one. tests/conftest.py sets NEXUS_WEEKLY_REVIEW=0, but a direct
+        # ``python -m unittest`` run does not load conftest.py, and on a fresh
+        # database the review is always due (#1130).
+        #
+        # The guard sits inside the try block on purpose: a Path.resolve()
+        # failure (e.g. a symlink loop on the db path) must skip the optional
+        # review, not abort the tick (#1130 review).
+        if db_path == ":memory:" or Path(db_path).resolve() != Path(PRODUCTION_DB_PATH).resolve():
+            logger.info("weekly review skipped: %s is not the production database", db_path)
+            return
         from modules import weekly_review
 
         line = weekly_review.run(db_path, repo_root,
