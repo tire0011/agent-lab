@@ -17,3 +17,5 @@ state/experiment-logs/test-runs/
 state/requirements/*.json
 # A MagicMock used as a path turns into a real file named after it (#279).
 MagicMock/
+# Prereview replay probe output (#1120): measurement artifacts, never staged.
+state/prereview_replay/
