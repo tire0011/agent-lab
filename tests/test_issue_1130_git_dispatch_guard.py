@@ -8,6 +8,10 @@ another experiment into the same broken git.
 
 This test covers the #1130 guard: after two identical host-blocker errors,
 dispatch stays paused until a local git health check succeeds.
+
+#1143 follow-up: only failures within the repeat age window count toward the
+"identical failures" threshold, so ancient rows cannot keep the guard (and
+its health check) engaged forever.
 """
 
 from __future__ import annotations
@@ -123,6 +127,39 @@ class GitDispatchGuardTests(unittest.TestCase):
             reason = svc._host_blocked()
         self.assertIsNotNone(reason)
         self.assertIn("3 identical failures", reason)
+
+    # --- #1143: the repeat count is bounded by age ---------------------------
+
+    def test_ancient_identical_blockers_do_not_trigger_the_guard(self):
+        # #1143: identical failures older than the repeat window must not keep
+        # the guard engaged - otherwise a health check failing for an
+        # unrelated reason would pause dispatch indefinitely.
+        self._add_failed_experiment("e1", _SAME_ERROR, ended=_old_iso(60 * 3))
+        self._add_failed_experiment("e2", _SAME_ERROR, ended=_old_iso(60 * 2))
+        svc = self._service()
+        with patch.object(svc, "_git_health_check", return_value=False) as check:
+            reason = svc._host_blocked()
+        self.assertIsNone(reason)
+        check.assert_not_called()
+
+    def test_one_recent_plus_one_ancient_identical_does_not_trigger(self):
+        # Only failures inside the window count toward the repeat threshold.
+        self._add_failed_experiment("e1", _SAME_ERROR, ended=_old_iso(10))
+        self._add_failed_experiment("e2", _SAME_ERROR, ended=_old_iso(60 * 5))
+        svc = self._service()
+        with patch.object(svc, "_git_health_check", return_value=False) as check:
+            reason = svc._host_blocked()
+        self.assertIsNone(reason)
+        check.assert_not_called()
+
+    def test_unparseable_ended_at_does_not_count_toward_the_repeat(self):
+        self._add_failed_experiment("e1", _SAME_ERROR, ended="not-a-timestamp")
+        self._add_failed_experiment("e2", _SAME_ERROR, ended=_old_iso(10))
+        svc = self._service()
+        with patch.object(svc, "_git_health_check", return_value=False) as check:
+            reason = svc._host_blocked()
+        self.assertIsNone(reason)
+        check.assert_not_called()
 
     # --- tick integration ----------------------------------------------------
 

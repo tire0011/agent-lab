@@ -107,6 +107,12 @@ DECISION_HOST_BLOCKER = "host_blocker"
 _HOST_BLOCKER_REPEAT_THRESHOLD = 2
 # How many recent host-blocker rows are inspected for identical failures.
 _HOST_BLOCKER_LOOKBACK = 20
+# #1143: only identical failures this recent count as "persistent". Without an
+# age bound, ancient identical rows keep the guard engaged forever and force a
+# git health check on every tick - and a health check failing for an unrelated
+# reason would then pause dispatch indefinitely. If the host git is still
+# broken after the window, new attempts fail again and re-engage the guard.
+_HOST_BLOCKER_REPEAT_WINDOW = timedelta(hours=1)
 
 # #1130: after an idle decision, suppress paid/subscription planner calls for
 # this long when the task situation (the set of open issues) is unchanged.
@@ -473,6 +479,15 @@ class NexusInitiativeService:
         self._exhausted_trust: dict[int, bool] = {}
         self._planner_called = False
         self._current_tick_id: str | None = None
+        # #1143: whether the planner actually ran during the current tick. Only
+        # an idle outcome the planner really delivered may start or renew the
+        # suppression window; an idle recorded on a planner-suppressed tick (or
+        # before planning) is not a fresh verdict and must not renew it.
+        self._planner_ran_this_tick = False
+        # #1143: per-tick cache of the open issue numbers, so the suppression
+        # check and the suppression record do not each spend a GitHub
+        # issue-list call. Keyed by tick id; cleared at every tick start.
+        self._open_issue_numbers_cache: tuple[str, frozenset[int]] | None = None
         # #928: issues whose restart-interrupted experiment the tick resumed
         # before planning; no new experiment (paid start) for them this tick.
         self.resumed_issue_numbers: set[int] = set()
@@ -1778,6 +1793,10 @@ class NexusInitiativeService:
         persistently broken, not briefly. Dispatch then stays paused until a
         local git health check succeeds - the short cooldown alone let 25
         experiments fail on the same broken git within three hours.
+
+        #1143: only failures within ``_HOST_BLOCKER_REPEAT_WINDOW`` count, so
+        ancient identical rows cannot keep the guard (and its health check)
+        engaged forever.
         """
         from modules.git_worktree_health import HOST_BLOCKER_ERROR_PREFIX
 
@@ -1803,9 +1822,13 @@ class NexusInitiativeService:
             if age <= _HOST_BLOCKER_COOLDOWN:
                 return f"host blocker {age}: {str(rows[0]['error'] or '')[:200]}"
 
-        # #1130: count identical host-blocker errors in the lookback window.
+        # #1130: count identical host-blocker errors in the lookback window,
+        # #1143: but only failures recent enough to still describe the host.
         signature_counts: dict[str, int] = {}
         for row in rows:
+            ended = _parse_timestamp(str(row["ended_at"] or ""))
+            if ended is None or now - ended > _HOST_BLOCKER_REPEAT_WINDOW:
+                continue
             signature = _host_blocker_signature(str(row["error"] or ""))
             signature_counts[signature] = signature_counts.get(signature, 0) + 1
         repeated = {
@@ -1840,17 +1863,33 @@ class NexusInitiativeService:
 
         Best effort: a failed lookup returns an empty set, which never matches
         a stored signature and therefore never suppresses the planner.
+
+        #1143: within one tick the result is cached, so the suppression check
+        and the suppression record do not each spend a GitHub issue-list call.
+        A malformed entry is skipped, never raised (#1143).
         """
         if self._issue_lister is None:
             return set()
+        tick_id = self._current_tick_id
+        cached = self._open_issue_numbers_cache
+        if tick_id is not None and cached is not None and cached[0] == tick_id:
+            return set(cached[1])
         try:
             issues = self._issue_lister() or []
         except Exception:  # noqa: BLE001 - a source outage must not stop the tick
             return set()
-        return {
-            int(i["number"]) for i in issues
-            if isinstance(i, dict) and i.get("number") is not None
-        }
+        numbers: set[int] = set()
+        for entry in issues:
+            if not isinstance(entry, dict):
+                continue
+            try:
+                numbers.add(int(entry["number"]))
+            except (KeyError, TypeError, ValueError):
+                # #1143: a malformed entry must not raise through the tick.
+                continue
+        if tick_id is not None:
+            self._open_issue_numbers_cache = (tick_id, frozenset(numbers))
+        return numbers
 
     def _task_signature(self) -> str:
         """A stable signature of the current task situation (#1130).
@@ -1859,18 +1898,22 @@ class NexusInitiativeService:
         exhausted issues (their number, last reason, and guard flags). When
         any of these change - a new or closed issue, a new review finding, a
         revoked approval - the planner input has materially changed and the
-        paid/subscription planner must be asked again.
+        paid/subscription planner must be asked again. Never raises (#1143):
+        a malformed entry is skipped.
         """
         numbers = sorted(self._current_open_issue_numbers())
-        exhausted = sorted(
-            (
-                int(entry.get("number") or 0),
-                str(entry.get("last_reason") or ""),
-                bool(entry.get("split_guard")),
-                bool(entry.get("trend_guard")),
-            )
-            for entry in getattr(self, "_exhausted_issues", [])
-        )
+        exhausted = []
+        for entry in getattr(self, "_exhausted_issues", []):
+            try:
+                exhausted.append((
+                    int(entry.get("number") or 0),
+                    str(entry.get("last_reason") or ""),
+                    bool(entry.get("split_guard")),
+                    bool(entry.get("trend_guard")),
+                ))
+            except (AttributeError, TypeError, ValueError):
+                continue
+        exhausted.sort()
         raw = (
             ",".join(str(n) for n in numbers)
             + "|"
@@ -1905,7 +1948,11 @@ class NexusInitiativeService:
             return False
         if _utcnow() - idle_at >= PLANNER_IDLE_SUPPRESSION:
             return False
-        return self._task_signature() == signature
+        try:
+            return self._task_signature() == signature
+        except Exception:  # noqa: BLE001 - fail open: ask the planner (#1143)
+            logger.warning("initiative: cannot compute the task signature", exc_info=True)
+            return False
 
     def _record_idle_suppression(self) -> None:
         """Store the task signature when an idle decision is recorded (#1130).
@@ -1923,7 +1970,7 @@ class NexusInitiativeService:
                     (_PLANNER_SUPPRESSION_SETTING,
                      json.dumps({"signature": signature, "idle_at": now}), now),
                 )
-        except sqlite3.Error as exc:
+        except Exception as exc:  # noqa: BLE001 - never fails the tick (#1143)
             logger.warning("initiative: could not record planner suppression: %s", exc)
 
     def _maybe_start_local_draft(self) -> None:
@@ -2207,6 +2254,7 @@ class NexusInitiativeService:
             logger.info("initiative: planner suppressed (idle within 30min, tasks unchanged)")
             return []
         self._planner_called = True
+        self._planner_ran_this_tick = True
         self._attach_split_notes()
         choice = self._planner.choose(
             [{"number": int(c.ref), "title": c.title, "body": c.payload.get("body", ""),
@@ -2693,6 +2741,8 @@ class NexusInitiativeService:
         tick_id = uuid.uuid4().hex
         self._current_tick_id = tick_id
         self._planner_called = False
+        self._planner_ran_this_tick = False
+        self._open_issue_numbers_cache = None
         self._reflect_pending()
         self._phrase_pending_lessons()
         if self._paused():
@@ -3089,6 +3139,7 @@ class NexusInitiativeService:
             ))
             eu_candidates = self._eu_planner_input()
             self._attach_split_notes()
+            self._planner_ran_this_tick = True
             choice = self._planner.choose(
                 [],
                 recent=self._recent_experiments(),
@@ -3289,7 +3340,12 @@ class NexusInitiativeService:
         # #1130: an idle decision starts the 30-minute planner suppression
         # window; record the current task signature so an unchanged situation
         # does not spend another paid/subscription planner call.
-        if decision.decision == "idle":
+        # #1143: renew only when the planner actually ran this tick. An idle
+        # recorded on a planner-suppressed tick - or before planning, like the
+        # capability-resume probe - is not a fresh planner verdict; renewing
+        # there would keep the window alive on every tick and starve the
+        # planner (including the idle refill) indefinitely.
+        if decision.decision == "idle" and self._planner_ran_this_tick:
             self._record_idle_suppression()
         return decision
 
