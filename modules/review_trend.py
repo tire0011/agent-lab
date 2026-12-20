@@ -115,15 +115,24 @@ def effective_summary(reason: str, error: str) -> str:
     """The one stored summary of a review block that is counted and quoted.
 
     The adoption reason when it lists findings; else the experiment error when
-    that lists them; else whichever is nonempty (reason first). Counting
-    (:func:`finding_counts`) and the note input (:func:`latest_review_summary`)
-    both use this, so the local model always sees the findings that were
-    counted (#827 review).
+    that lists them; else whichever is nonempty (reason first). A reason whose
+    ``Blocking problems: `` header lists zero items does not outrank an error
+    that does list findings (#1114): an empty header says nothing, and the
+    error findings are the ones a reader would want counted and quoted.
+    Counting (:func:`finding_counts`) and the note input
+    (:func:`latest_review_summary`) both use this, so the local model always
+    sees the findings that were counted (#827 review).
     """
     reason, error = str(reason or ""), str(error or "")
-    if count_findings(reason) is not None:
+    reason_count = count_findings(reason)
+    error_count = count_findings(error)
+    if reason_count:
         return reason
-    if count_findings(error) is not None:
+    if error_count:
+        return error
+    if reason_count is not None:
+        return reason
+    if error_count is not None:
         return error
     return reason or error
 
