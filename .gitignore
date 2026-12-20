@@ -17,3 +17,6 @@ state/experiment-logs/test-runs/
 state/requirements/*.json
 # A MagicMock used as a path turns into a real file named after it (#279).
 MagicMock/
+# Pre-review probe output: per-case JSONL records are runtime measurement
+# data, never repository content (#1120).
+state/prereview_replay/
