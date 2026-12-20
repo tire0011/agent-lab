@@ -699,6 +699,15 @@ def _outlook(db_path: str, repo_root: str) -> None:
 
 def _weekly_review(db_path: str, repo_root: str) -> None:
     """Weekly open review by one of Nexus's AIs (owner rule). Never fails the tick."""
+    # Only a tick on the production database may start a review: it spends a
+    # real model call and opens an issue. A tick pointed at ``:memory:`` or any
+    # other database - a test, a measurement on a snapshot - must never trigger
+    # one. tests/conftest.py sets NEXUS_WEEKLY_REVIEW=0, but a direct
+    # ``python -m unittest`` run does not load conftest.py, and on a fresh
+    # database the review is always due (#1130).
+    if db_path == ":memory:" or Path(db_path).resolve() != Path(DEFAULT_DB_PATH).resolve():
+        logger.info("weekly review skipped: %s is not the production database", db_path)
+        return
     try:
         from modules import weekly_review
 

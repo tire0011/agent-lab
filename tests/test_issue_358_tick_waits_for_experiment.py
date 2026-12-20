@@ -2,10 +2,15 @@
 
 In the first autonomous cycle the oneshot tick exited right after dispatch;
 the experiment's daemon thread died with it and stayed ``queued``.
+
+#1130: every test here also sets NEXUS_WEEKLY_REVIEW=0 - a direct
+``python -m unittest`` run does not load tests/conftest.py, and the tick
+would otherwise reach the weekly review, which spends a real model call.
 """
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 import unittest
@@ -60,7 +65,8 @@ class TickWaitsTests(unittest.TestCase):
     def test_the_tick_returns_only_after_its_experiment_ended(self):
         service = _Service()
         with patch.object(nexus_tick, "_build_service", return_value=service), \
-                patch.object(nexus_tick, "_reconcile_stale_claims"):
+                patch.object(nexus_tick, "_reconcile_stale_claims"), \
+                patch.dict(os.environ, {"NEXUS_WEEKLY_REVIEW": "0"}):
             self.assertEqual(nexus_tick.main(["--db-path", ":memory:"]), 0)
         self.assertTrue(service.finished.is_set())
         self.assertTrue(service.closed)
@@ -70,7 +76,8 @@ class TickWaitsTests(unittest.TestCase):
         # rejected; the tick exited and left it implementing for 11 hours.
         service = _ChainingService()
         with patch.object(nexus_tick, "_build_service", return_value=service), \
-                patch.object(nexus_tick, "_reconcile_stale_claims"):
+                patch.object(nexus_tick, "_reconcile_stale_claims"), \
+                patch.dict(os.environ, {"NEXUS_WEEKLY_REVIEW": "0"}):
             nexus_tick.main(["--db-path", ":memory:"])
         self.assertTrue(service.finished.is_set())
 
@@ -79,7 +86,8 @@ class TickWaitsTests(unittest.TestCase):
         # the adoption in ``adopting``.
         service = _Service(prefix=ADOPTION_THREAD_PREFIX)
         with patch.object(nexus_tick, "_build_service", return_value=service), \
-                patch.object(nexus_tick, "_reconcile_stale_claims"):
+                patch.object(nexus_tick, "_reconcile_stale_claims"), \
+                patch.dict(os.environ, {"NEXUS_WEEKLY_REVIEW": "0"}):
             self.assertEqual(nexus_tick.main(["--db-path", ":memory:"]), 0)
         self.assertTrue(service.finished.is_set())
 
