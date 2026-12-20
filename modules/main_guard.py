@@ -99,12 +99,18 @@ def _guard_tip(
             return None
         runs = _gh_json(
             runner, repo_root,
-            f"repos/{{owner}}/{{repo}}/actions/workflows/{_WORKFLOW}/runs?head_sha={sha}&per_page=5",
+            f"repos/{{owner}}/{{repo}}/actions/workflows/{_WORKFLOW}/runs?branch=main&head_sha={sha}&per_page=5",
         ).get("workflow_runs") or []
     except (RuntimeError, KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError) as exc:
         logger.warning("main guard: lookup failed: %s", exc)
         return None
-    completed = [r for r in runs if r.get("head_sha") == sha and r.get("status") == "completed"]
+    # 2026-12-18: a red run on an experiment branch at main's sha
+    # (nexus/1109-...) reverted the good #1104; only runs on main count.
+    completed = [
+        r for r in runs
+        if r.get("head_sha") == sha and r.get("status") == "completed"
+        and str(r.get("head_branch") or "main") == "main"
+    ]
     failed = [r for r in completed if r.get("conclusion") == "failure"]
     if not failed:
         return None

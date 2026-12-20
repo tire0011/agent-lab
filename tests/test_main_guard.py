@@ -15,9 +15,10 @@ from modules.main_guard import guard_main
 
 
 class FakeRunner:
-    def __init__(self, message, conclusion="failure", fail_on=None, fetched_sha="abc123"):
+    def __init__(self, message, conclusion="failure", fail_on=None, fetched_sha="abc123", runs=None):
         self.message, self.conclusion, self.fail_on = message, conclusion, fail_on
         self.fetched_sha = fetched_sha
+        self.runs = runs
         self.calls = []
 
     def __call__(self, argv, **_kwargs):
@@ -28,7 +29,7 @@ class FakeRunner:
         elif argv[:2] == ["gh", "api"] and argv[2].endswith("commits/main"):
             out = json.dumps({"sha": "abc123", "commit": {"message": self.message}})
         elif argv[:2] == ["gh", "api"]:
-            out = json.dumps({"workflow_runs": [
+            out = json.dumps({"workflow_runs": self.runs or [
                 {"id": 42, "head_sha": "abc123", "status": "completed", "conclusion": self.conclusion}
             ]})
         if self.fail_on and argv[:2] == self.fail_on:
@@ -69,6 +70,27 @@ class MainGuardTests(unittest.TestCase):
         runner = FakeRunner(NEXUS, conclusion="success")
         self.assertIsNone(guard_main("/repo", runner=runner))
         self.assertFalse(runner.ran("git", "revert"))
+
+    def test_a_red_run_on_another_branch_at_the_same_sha_is_not_main_red(self):
+        # 2026-12-18: nexus/1109-... sat at main's sha 72b6303 and its run
+        # failed; the guard reverted the good #1104.
+        runner = FakeRunner(NEXUS, runs=[
+            {"id": 7, "head_sha": "abc123", "head_branch": "nexus/1109-part-a",
+             "status": "completed", "conclusion": "failure"},
+            {"id": 8, "head_sha": "abc123", "head_branch": "main",
+             "status": "completed", "conclusion": "success"},
+        ])
+        self.assertIsNone(guard_main("/repo", runner=runner))
+        self.assertFalse(runner.ran("git", "revert"))
+        [query] = [c[2] for c in runner.calls if c[:2] == ["gh", "api"] and "/runs?" in c[2]]
+        self.assertIn("branch=main", query)
+
+    def test_a_red_run_on_main_is_still_reverted(self):
+        runner = FakeRunner(NEXUS, runs=[
+            {"id": 8, "head_sha": "abc123", "head_branch": "main",
+             "status": "completed", "conclusion": "failure"},
+        ])
+        self.assertIn("Reverted Nexus merge abc123", guard_main("/repo", runner=runner))
 
     def test_a_human_commit_is_never_reverted(self):
         runner = FakeRunner("Human fix (#466)")
