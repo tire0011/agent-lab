@@ -1855,12 +1855,27 @@ class NexusInitiativeService:
     def _task_signature(self) -> str:
         """A stable signature of the current task situation (#1130).
 
-        Built from the sorted open issue numbers: when the set of open issues
-        is unchanged, asking the planner again would spend another paid or
-        subscription call on the same input.
+        Built from the sorted open issue numbers plus the state of the
+        exhausted issues (their number, last reason, and guard flags). When
+        any of these change - a new or closed issue, a new review finding, a
+        revoked approval - the planner input has materially changed and the
+        paid/subscription planner must be asked again.
         """
         numbers = sorted(self._current_open_issue_numbers())
-        raw = ",".join(str(n) for n in numbers)
+        exhausted = sorted(
+            (
+                int(entry.get("number") or 0),
+                str(entry.get("last_reason") or ""),
+                bool(entry.get("split_guard")),
+                bool(entry.get("trend_guard")),
+            )
+            for entry in getattr(self, "_exhausted_issues", [])
+        )
+        raw = (
+            ",".join(str(n) for n in numbers)
+            + "|"
+            + json.dumps(exhausted, sort_keys=True)
+        )
         return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
     def _planner_suppressed(self) -> bool:

@@ -125,6 +125,48 @@ class PlannerSuppressionTests(unittest.TestCase):
 
         self.assertFalse(svc._planner_suppressed())
 
+    def test_changed_exhausted_issues_release_the_planner(self):
+        # The task signature includes the exhausted issues' state (number,
+        # last_reason, guard flags). A new review finding or a revoked
+        # approval changes that state and must release the planner, otherwise
+        # the split-note writer and the planner never see the new findings
+        # (this broke tests/test_issue_827_review_trend.py in CI).
+        svc, planner = self._service([1, 2, 3])
+        svc._exhausted_issues = [
+            {"number": 1, "last_reason": "review findings did not shrink (5 -> 6)",
+             "split_guard": True, "trend_guard": True},
+        ]
+        signature = svc._task_signature()
+        self._store_suppression(signature, _now_iso())
+        self.assertTrue(svc._planner_suppressed())
+
+        # A new review finding changes last_reason.
+        svc._exhausted_issues = [
+            {"number": 1, "last_reason": "review findings did not shrink (5 -> 7)",
+             "split_guard": True, "trend_guard": True},
+        ]
+        self.assertFalse(svc._planner_suppressed())
+
+    def test_revoked_approval_releases_the_planner(self):
+        # A revoked approval clears the split_guard/trend_guard flags on the
+        # exhausted entry. The signature must change so the planner is asked
+        # again (without the stale split note).
+        svc, planner = self._service([1, 2, 3])
+        svc._exhausted_issues = [
+            {"number": 1, "last_reason": "review findings did not shrink (5 -> 6)",
+             "split_guard": True, "trend_guard": True},
+        ]
+        signature = svc._task_signature()
+        self._store_suppression(signature, _now_iso())
+        self.assertTrue(svc._planner_suppressed())
+
+        # Approval revoked: the guard flags are cleared.
+        svc._exhausted_issues = [
+            {"number": 1, "last_reason": "review findings did not shrink (5 -> 6)",
+             "split_guard": False, "trend_guard": False},
+        ]
+        self.assertFalse(svc._planner_suppressed())
+
     # --- cooldown expiry: planner is not suppressed --------------------------
 
     def test_expired_cooldown_releases_the_planner(self):
