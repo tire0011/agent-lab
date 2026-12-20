@@ -770,7 +770,10 @@ class ImplementationMixin:
 
         fetch_proc = fetch_with_heal(
             lambda: git("fetch", "--no-tags", "origin", "main"),
-            self.repo_root,
+            # The fetch runs inside the issue worktree; heal resolves the common
+            # git dir from there, so the worktree path is the right repo root
+            # (and the only one always available on this mixin).
+            worktree_path,
         )
         if fetch_proc.returncode != 0:
             return ""
