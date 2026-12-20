@@ -960,5 +960,118 @@ class JobLogRequestTests(unittest.TestCase):
         self.assertTrue(redirected.has_header("Authorization"))
 
 
+class GitFetchHealTests(unittest.TestCase):
+    """#1115: a stale .git/worktrees/* entry breaks every fetch; the service's
+    fetch sites heal the admin entries and retry once."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.repo = root / "repo"
+        self.origin = root / "origin.git"
+        self.repo.mkdir()
+        subprocess.run(["git", "init", "-b", "main"], cwd=self.repo, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Nexus Test"], cwd=self.repo, check=True)
+        subprocess.run(["git", "config", "user.email", "nexus@example.test"], cwd=self.repo, check=True)
+        (self.repo / "feature.py").write_text("before\n", encoding="utf-8")
+        subprocess.run(["git", "add", "feature.py"], cwd=self.repo, check=True)
+        subprocess.run(["git", "commit", "-m", "base"], cwd=self.repo, check=True, capture_output=True)
+        self.head = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=self.repo, check=True,
+            text=True, capture_output=True,
+        ).stdout.strip()
+        subprocess.run(["git", "init", "--bare", str(self.origin)], check=True, capture_output=True)
+        subprocess.run(["git", "remote", "add", "origin", str(self.origin)], cwd=self.repo, check=True)
+        subprocess.run(["git", "push", "origin", "main"], cwd=self.repo, check=True, capture_output=True)
+
+        self.fake = FakeGitHub()
+        self.fake.refs["main"] = self.head
+        self.service = GitHubWorkTrackingService(
+            db_path=str(root / "nexus.db"),
+            repo_root=str(self.repo),
+            repository="tire0011/agent-lab",
+            transport=self.fake,
+        )
+        self.addCleanup(self.service.close)
+
+    def _break_worktree_admin(self, name: str = "stale") -> None:
+        """Create a worktree admin entry whose HEAD points at a missing object."""
+        wt = Path(self.tmp.name) / name
+        subprocess.run(
+            ["git", "worktree", "add", "--detach", str(wt), "HEAD"],
+            cwd=self.repo, check=True, capture_output=True,
+        )
+        subprocess.run(["rm", "-rf", str(wt)], check=True)
+        git_dir = subprocess.run(
+            ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            cwd=self.repo, check=True, text=True, capture_output=True,
+        ).stdout.strip()
+        head_file = Path(git_dir) / "worktrees" / name / "HEAD"
+        head_file.write_text("0000000000000000000000000000000000000000\n", encoding="utf-8")
+
+    def test_git_fetch_heals_and_retries(self):
+        self._break_worktree_admin("stale")
+
+        # Sanity: a plain fetch fails with the production error.
+        proc = subprocess.run(
+            ["git", "fetch", "--no-tags", "origin", "main"],
+            cwd=self.repo, text=True, capture_output=True,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("bad object worktrees/", proc.stderr)
+
+        # The service's fetch helper heals and retries.
+        result = self.service._git_fetch(
+            ["fetch", "--no-tags", "origin", "main"], cwd=str(self.repo)
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_git_fetch_raises_host_blocker_when_retry_fails(self):
+        from modules.git_worktree_health import HOST_BLOCKER_ERROR_PREFIX, HostBlockerError
+
+        calls = []
+
+        def always_fail(args, *, cwd, env=None, check=True):
+            calls.append(args)
+            return subprocess.CompletedProcess(
+                ["git", *args], 1, "",
+                "fatal: bad object worktrees/stale/HEAD\n"
+                "error: origin did not send all necessary objects",
+            )
+
+        original = self.service._git
+        self.service._git = always_fail
+        try:
+            with self.assertRaises(HostBlockerError) as ctx:
+                self.service._git_fetch(
+                    ["fetch", "--no-tags", "origin", "main"], cwd=str(self.repo)
+                )
+            self.assertTrue(str(ctx.exception).startswith(HOST_BLOCKER_ERROR_PREFIX))
+            # Exactly two attempts: the original fetch and the retry.
+            self.assertEqual(len(calls), 2)
+        finally:
+            self.service._git = original
+
+    def test_git_fetch_passes_through_non_worktree_errors(self):
+        from modules.github_work_tracking import GitHubWorkTrackingError
+
+        def always_fail(args, *, cwd, env=None, check=True):
+            return subprocess.CompletedProcess(
+                ["git", *args], 1, "", "fatal: repository not found"
+            )
+
+        original = self.service._git
+        self.service._git = always_fail
+        try:
+            with self.assertRaises(GitHubWorkTrackingError) as ctx:
+                self.service._git_fetch(
+                    ["fetch", "--no-tags", "origin", "main"], cwd=str(self.repo)
+                )
+            self.assertNotIn("host blocker", str(ctx.exception))
+        finally:
+            self.service._git = original
+
+
 if __name__ == "__main__":
     unittest.main()

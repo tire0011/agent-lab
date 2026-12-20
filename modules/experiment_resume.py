@@ -11,6 +11,7 @@ from modules.experiment_service import (
     STATUS_VERIFYING,
 )
 from modules.experiment_service.git_utils import _run_git
+from modules.git_worktree_health import fetch_with_heal
 
 _VERIFICATION_RESUMABLE = {"verifying", "timed_out", "needs_review"}
 _UNSAFE_TO_GUESS = {"selecting", "implementing", "failed", "rejected"}
@@ -123,7 +124,11 @@ def _merge_current_main_for_resume(
         raise ExperimentNotRunnableError(message)
 
     original_head = git("rev-parse", "HEAD").stdout.strip()
-    if git("fetch", "--no-tags", "origin", "main").returncode != 0 or not original_head:
+    fetch_proc = fetch_with_heal(
+        lambda: git("fetch", "--no-tags", "origin", "main"),
+        worktree_path,
+    )
+    if fetch_proc.returncode != 0 or not original_head:
         refuse(
             f"experiment {experiment.id!r} cannot be resumed: fetching current main "
             "failed, so verification would not cover today's main"

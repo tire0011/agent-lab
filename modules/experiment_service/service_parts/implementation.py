@@ -45,6 +45,7 @@ from modules import handover_fact_check
 from modules.local_coding_worker import _goal_text, local_not_called_reason
 from modules.local_file_localizer import with_hint as with_likely_files_hint
 from modules.checkout_guard import GuardedWorker
+from modules.git_worktree_health import HostBlockerError, fetch_with_heal
 
 from ..git_utils import _run_git
 from ..models import (
@@ -216,6 +217,25 @@ class ImplementationMixin:
         _report_issue_progress(github_work_tracking, experiment_id, "implementing")
         try:
             result = self._run_pipeline(experiment_id, github_work_tracking=github_work_tracking)
+        except HostBlockerError as exc:
+            # A host-level git fault (#1115): the issue's code is not at fault.
+            # Recorded with the host-blocker prefix so the initiative does not
+            # count the attempt and stops starting new experiments.
+            elog.error(
+                "pipeline", "host_blocker",
+                "Host blocker in experiment pipeline; forcing status=failed",
+                exc=exc,
+            )
+            phase = _last_logged_phase(elog)
+            self._force_status(
+                experiment_id,
+                STATUS_FAILED,
+                ended_at=_utcnow_iso(),
+                error=str(exc),
+                failure_phase=phase,
+                failure_type=type(exc).__name__,
+            )
+            result = self.get_experiment(experiment_id)
         except Exception as exc:  # noqa: BLE001 - must never leave an active status
             elog.error(
                 "pipeline", "unhandled_exception",
@@ -748,7 +768,11 @@ class ImplementationMixin:
                 cwd=worktree_path, timeout=120, elog=elog, phase="implementation",
             )
 
-        if git("fetch", "--no-tags", "origin", "main").returncode != 0:
+        fetch_proc = fetch_with_heal(
+            lambda: git("fetch", "--no-tags", "origin", "main"),
+            self.repo_root,
+        )
+        if fetch_proc.returncode != 0:
             return ""
         if git("merge-base", "--is-ancestor", "FETCH_HEAD", "HEAD").returncode == 0:
             return ""
