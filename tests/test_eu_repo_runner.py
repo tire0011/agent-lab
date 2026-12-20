@@ -27,11 +27,16 @@ class FakeWorker:
 
 class FakeGit:
     def __init__(self, *, changed=True, tests_ok=True, ahead=0, pr_exists=False, merge_ok=True,
-                 move_head=False):
+                 move_head=False, test_artifacts=()):
         self.changed, self.tests_ok, self.calls = changed, tests_ok, []
         self.ahead, self.pr_exists, self.merge_ok = ahead, pr_exists, merge_ok
         self.head = "a" * 40
+        self.tree = "t" * 40
         self.move_head = move_head
+        # Untracked paths a test run hides from git status via exclude
+        # patterns; git ls-files --others still lists them (#1147).
+        self.test_artifacts = list(test_artifacts)
+        self.artifacts = []
 
     def __call__(self, argv, **kwargs):
         self.calls.append(argv)
@@ -43,13 +48,20 @@ class FakeGit:
         elif argv[:2] == ["git", "commit"]:
             self.changed = False
         elif argv[:2] == ["git", "rev-parse"]:
-            out = self.head
+            out = self.tree if any(a.endswith("^{tree}") for a in argv) else self.head
+        elif argv[:2] == ["git", "write-tree"]:
+            out = self.tree
+        elif argv[:2] == ["git", "diff"]:
+            pass  # --quiet: rc 0, index and worktree match the candidate
+        elif argv[:2] == ["git", "ls-files"]:
+            out = "".join(p + "\0" for p in self.artifacts)
         elif argv[:2] == ["git", "rev-list"]:
             out = f"{self.ahead}\n"
         elif "unittest" in argv:
             rc = 0 if self.tests_ok else 1
             if self.move_head:
                 self.head = "b" * 40
+            self.artifacts.extend(self.test_artifacts)
         elif argv[:3] == ["gh", "pr", "create"]:
             if self.pr_exists:
                 return subprocess.CompletedProcess(argv, 1, "", f"a pull request already exists: {PR_URL}")
@@ -143,6 +155,22 @@ class EuRepoRunnerTests(unittest.TestCase):
             self.assertFalse(self.last.merged)
             self.assertFalse(git.ran(["git", "push"]))
 
+    def test_artifacts_hidden_by_exclude_patterns_fail_the_run(self):
+        # 2026-12-20 (#1147): a test run can add patterns to .git/info/exclude
+        # (or a .gitignore) and then generate artifacts git status ignores.
+        git = FakeGit(test_artifacts=["generated/artifact.txt"])
+        text, _ = self._run(git)
+        self.assertFalse(self.last.merged)
+        self.assertIn("changed during tests", text)
+        self.assertFalse(git.ran(["git", "push"]))
+        self.assertFalse(git.ran(["gh"]))
+
+    def test_pycache_artifacts_during_tests_stay_tolerated(self):
+        # The runner's own __pycache__/*.pyc excludes must keep test runs green.
+        git = FakeGit(test_artifacts=["__pycache__/m.cpython-312.pyc", "pkg/__pycache__/m.pyc"])
+        text, _ = self._run(git)
+        self.assertTrue(self.last.merged, text)
+
     def test_existing_pr_head_mismatch_stops_merge(self):
         git = FakeGit(pr_exists=True, merge_ok=False)
         self._run(git)
@@ -212,6 +240,11 @@ class EuRepoRunnerTests(unittest.TestCase):
                 tested.append(git("rev-parse", "HEAD"))
                 if mutation == "generated":
                     generated.write_text("artifact")
+                elif mutation == "excluded":
+                    # #1147: hide the artifact from git status via .git/info/exclude
+                    exclude = repo / ".git" / "info" / "exclude"
+                    exclude.write_text(exclude.read_text() + "generated\n")
+                    generated.write_text("artifact")
                 elif mutation == "rewrite":
                     source.write_text("changed")
                 elif mutation == "index":
@@ -221,24 +254,32 @@ class EuRepoRunnerTests(unittest.TestCase):
                 elif mutation == "crash":
                     generated.write_text("partial")
                     raise OSError("test process crashed")
+                elif mutation == "pycache":
+                    cache = package / "__pycache__"
+                    cache.mkdir()
+                    (cache / "a.cpython-312.pyc").write_text("artifact")
             return remote(argv, **kwargs)
 
         worker = SimpleNamespace(run=work)
-        for mutation in ("generated", "rewrite", "index", "crash", "clean"):
+        for mutation in ("generated", "excluded", "rewrite", "index", "crash", "pycache", "clean"):
             with self.subTest(mutation=mutation):
                 before = len(tested)
+                calls = len(remote.calls)
                 text, _ = self._run(run, worker)
                 self.assertEqual(len(tested), before + 1, text)
                 sha = tested[-1]
                 self.assertEqual(git("ls-tree", "-rz", "--name-only", sha),
                                  str(source.relative_to(repo)) + "\0")
                 self.assertEqual(git("show", f"{sha}:{source.relative_to(repo)}"), "worker")
-                self.assertEqual(self.last.merged, mutation == "clean", text)
-                if mutation != "clean":
-                    self.assertFalse(remote.ran(["git", "push"]))
-                    self.assertFalse(remote.ran(["gh"]))
-        [push] = remote.ran(["git", "push"])
-        self.assertIn(f"{tested[-1]}:refs/heads/nexus/agent-lab-1088", push)
+                merged = mutation in ("pycache", "clean")
+                self.assertEqual(self.last.merged, merged, text)
+                pushed = [c for c in remote.calls[calls:] if c[:2] == ["git", "push"]]
+                self.assertEqual(bool(pushed), merged, text)
+                if not merged:
+                    self.assertFalse([c for c in remote.calls[calls:] if c[:2] == ["gh"]], text)
+        pushes = remote.ran(["git", "push"])
+        self.assertEqual(len(pushes), 2)  # the pycache and clean iterations merged
+        self.assertIn(f"{tested[-1]}:refs/heads/nexus/agent-lab-1088", pushes[-1])
 
 
 class EuStepDispatchTests(unittest.TestCase):

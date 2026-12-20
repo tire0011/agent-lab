@@ -11,6 +11,7 @@ from __future__ import annotations
 import shutil
 import subprocess
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any, Callable
 
@@ -41,6 +42,18 @@ class EuStepResult:
 
 def _tail(text: str) -> str:
     return (text or "").strip()[-_TAIL_CHARS:]
+
+
+def _is_local_ignore(path: str) -> bool:
+    """True when a worktree path matches the _LOCAL_IGNORES gitignore patterns."""
+    parts = path.split("/")
+    for pattern in _LOCAL_IGNORES:
+        if pattern.endswith("/"):
+            if pattern[:-1] in parts[:-1]:
+                return True
+        elif fnmatchcase(parts[-1], pattern):
+            return True
+    return False
 
 
 def task_prompt(number: int, title: str, body: str) -> str:
@@ -97,6 +110,25 @@ class EuRepoRunner:
         return bool(self._git("status", "--porcelain", "--untracked-files=all",
                               "--ignore-submodules=none").stdout)
 
+    def _clean_against(self, candidate: str) -> bool:
+        """True when index and worktree are identical to the candidate commit.
+
+        2026-12-20 (#1147): git status honors .gitignore and .git/info/exclude,
+        which a test run can edit to hide generated artifacts, so compare the
+        trees directly; only the _LOCAL_IGNORES excludes this runner writes
+        itself are tolerated.
+        """
+        tree = self._git("rev-parse", f"{candidate}^{{tree}}").stdout.strip()
+        if self._git("write-tree").stdout.strip() != tree:
+            return False
+        diff = self._run(["git", "diff", "--quiet", candidate, "--"])
+        if diff.returncode not in (0, 1):
+            raise RuntimeError(f"git diff failed: {_tail(diff.stderr)}")
+        if diff.returncode == 1:
+            return False
+        others = self._git("ls-files", "-z", "--others").stdout.split("\0")
+        return all(not path or _is_local_ignore(path) for path in others)
+
     def _head(self) -> str:
         return self._git("rev-parse", "--verify", "HEAD^{commit}").stdout.strip()
 
@@ -124,7 +156,7 @@ class EuRepoRunner:
             if tests.returncode != 0:
                 return EuStepResult(False, f"The change in {EU_RESEARCH_REPO} fails its tests, so nothing was "
                                     f"pushed:\n\n```\n{_tail(tests.stderr or tests.stdout)}\n```")
-            if self._head() != candidate or self._dirty():
+            if self._head() != candidate or not self._clean_against(candidate):
                 return EuStepResult(False, "HEAD, index or working tree changed during tests. Nothing pushed.")
             self._git("push", "--force", "origin", f"{candidate}:refs/heads/{branch}")
             pr = self._run([
