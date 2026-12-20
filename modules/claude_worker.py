@@ -51,7 +51,12 @@ import sys
 import time
 from typing import Any
 
-from modules.coding_provider import PROVIDER_CLAUDE as PROVIDER, _default_claude_bin
+from modules.coding_provider import (
+    PROVIDER_CLAUDE as PROVIDER,
+    _default_claude_bin,
+    is_provider_limit,
+    note_provider_limit,
+)
 from modules.worker_audit import audit_run
 from modules.coding_worker import (
     SANDBOX_MODES,
@@ -442,6 +447,13 @@ class ClaudeWorker:
                 live_usage=live_parser,
             )
 
+            # #1131: detect a usage limit in the output and persist the cooldown
+            # here, at the worker boundary. Callers like the weekly review invoke
+            # this worker directly and never reach the implementation service's
+            # own limit handling; on 2026-12-15/16 Claude was called 89 times
+            # after its weekly limit was already exhausted.
+            self._note_limit_from_result(result, experiment_logger, phase)
+
             # Preserve usage in the result while keeping ambiguous billing out of prices.
             audit.worker_result(
                 result, subscription=subscription is True and bool(
@@ -525,6 +537,48 @@ class ClaudeWorker:
                     "Claude response received and parsed as a JSON result object",
                     thread_id=result.thread_id or "",
                 )
+
+    def _note_limit_from_result(
+        self, result: WorkerResult, experiment_logger: Any | None, phase: str
+    ) -> None:
+        """Detect a usage limit in the run output and persist the cooldown (#1131).
+
+        The worker is the right place for this: every caller (implementation
+        service, weekly review, outlook, ...) benefits without each having to
+        remember to call ``note_provider_limit``. Best effort - a store error
+        must not turn the run into a pipeline crash.
+        """
+        if self._db_path is None:
+            return
+        # The limit message can appear in any output channel: the parsed result
+        # text, stderr, or the error field. Claude sometimes exits 0 while
+        # reporting the limit in the result message.
+        texts = [
+            result.error or "",
+            result.final_message or "",
+            result.stderr or "",
+            result.stdout or "",
+        ]
+        combined = "\n".join(t for t in texts if t)
+        if not is_provider_limit(combined):
+            return
+        try:
+            until = note_provider_limit(PROVIDER, combined, db_path=self._db_path)
+        except Exception as exc:  # noqa: BLE001 - best effort
+            if experiment_logger is not None:
+                experiment_logger.warning(
+                    phase, "provider_cooldown_failed",
+                    f"could not persist the cooldown of {PROVIDER}: "
+                    f"{type(exc).__name__}: {exc}",
+                    provider=PROVIDER,
+                )
+            return
+        if until is not None and experiment_logger is not None:
+            experiment_logger.warning(
+                phase, "provider_cooldown",
+                f"{PROVIDER} hit its usage limit; cooling down until {until.isoformat()}",
+                provider=PROVIDER,
+            )
 
     # ------------------------------------------------------------------
     # Command construction (no shell=True, no string composition)

@@ -113,6 +113,12 @@ _HOST_BLOCKER_LOOKBACK = 20
 # reason would then pause dispatch indefinitely. If the host git is still
 # broken after the window, new attempts fail again and re-engage the guard.
 _HOST_BLOCKER_REPEAT_WINDOW = timedelta(hours=1)
+# #1131: after repeated identical host-blocker errors, dispatch stays locked
+# for this long even when the git health check passes - the health check can
+# succeed while the underlying cause (e.g. a remote rejecting fetches) is
+# still broken, and the 2026-12-18 incident showed 25 experiments dying on
+# the same error within three hours.
+_HOST_BLOCKER_REPEAT_LOCK = timedelta(minutes=30)
 
 # #1130: after an idle decision, suppress paid/subscription planner calls for
 # this long when the task situation (the set of open issues) is unchanged.
@@ -1797,6 +1803,11 @@ class NexusInitiativeService:
         #1143: only failures within ``_HOST_BLOCKER_REPEAT_WINDOW`` count, so
         ancient identical rows cannot keep the guard (and its health check)
         engaged forever.
+
+        #1131: after repeated identical failures a mandatory
+        ``_HOST_BLOCKER_REPEAT_LOCK`` (30 minutes) applies even when the git
+        health check passes - the health check only exercises local git, not
+        the remote fetch path that actually broke.
         """
         from modules.git_worktree_health import HOST_BLOCKER_ERROR_PREFIX
 
@@ -1825,18 +1836,36 @@ class NexusInitiativeService:
         # #1130: count identical host-blocker errors in the lookback window,
         # #1143: but only failures recent enough to still describe the host.
         signature_counts: dict[str, int] = {}
+        signature_latest: dict[str, datetime] = {}
         for row in rows:
             ended = _parse_timestamp(str(row["ended_at"] or ""))
             if ended is None or now - ended > _HOST_BLOCKER_REPEAT_WINDOW:
                 continue
             signature = _host_blocker_signature(str(row["error"] or ""))
             signature_counts[signature] = signature_counts.get(signature, 0) + 1
+            if signature not in signature_latest or ended > signature_latest[signature]:
+                signature_latest[signature] = ended
         repeated = {
             sig: count for sig, count in signature_counts.items()
             if count >= _HOST_BLOCKER_REPEAT_THRESHOLD
         }
         if not repeated:
             return None
+
+        # #1131: even when the git health check passes, a mandatory lock after
+        # repeated identical failures gives the host time to recover - the
+        # health check exercises local git only, not the remote fetch path
+        # that actually broke on 2026-12-18.
+        worst_sig = max(repeated.items(), key=lambda kv: kv[1])[0]
+        latest_repeated = signature_latest.get(worst_sig)
+        if latest_repeated is not None:
+            lock_age = now - latest_repeated
+            if lock_age <= _HOST_BLOCKER_REPEAT_LOCK:
+                return (
+                    f"host git repeat lock ({repeated[worst_sig]} identical failures, "
+                    f"{lock_age} ago, locked for {_HOST_BLOCKER_REPEAT_LOCK}): "
+                    f"{worst_sig[:200]}"
+                )
 
         # Repeated identical failures: resume only after a successful local
         # git health check, so a persistently broken host cannot burn attempts.

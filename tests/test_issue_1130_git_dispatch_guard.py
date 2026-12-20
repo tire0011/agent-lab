@@ -12,6 +12,11 @@ dispatch stays paused until a local git health check succeeds.
 #1143 follow-up: only failures within the repeat age window count toward the
 "identical failures" threshold, so ancient rows cannot keep the guard (and
 its health check) engaged forever.
+
+#1131 follow-up: a mandatory 30-minute repeat lock applies after repeated
+identical failures even when the health check passes. Tests that exercise the
+health-check path therefore use timestamps outside the 30-minute lock window;
+tests for the lock itself live in test_issue_1131_watchreview_followup.py.
 """
 
 from __future__ import annotations
@@ -95,9 +100,11 @@ class GitDispatchGuardTests(unittest.TestCase):
     # --- two identical blockers: the #1130 guard -----------------------------
 
     def test_two_identical_blockers_pause_dispatch_when_git_unhealthy(self):
-        # Both blockers are old enough to be outside the 5-minute cooldown.
-        self._add_failed_experiment("e1", _SAME_ERROR, ended=_old_iso(10))
-        self._add_failed_experiment("e2", _SAME_ERROR, ended=_old_iso(9))
+        # Both blockers are old enough to be outside the 5-minute cooldown
+        # and outside the #1131 30-minute repeat lock, so the health check
+        # decides.
+        self._add_failed_experiment("e1", _SAME_ERROR, ended=_old_iso(31))
+        self._add_failed_experiment("e2", _SAME_ERROR, ended=_old_iso(30))
         svc = self._service()
         with patch.object(svc, "_git_health_check", return_value=False):
             reason = svc._host_blocked()
@@ -105,8 +112,9 @@ class GitDispatchGuardTests(unittest.TestCase):
         self.assertIn("persistently broken", reason)
 
     def test_two_identical_blockers_resume_when_git_healthy(self):
-        self._add_failed_experiment("e1", _SAME_ERROR, ended=_old_iso(10))
-        self._add_failed_experiment("e2", _SAME_ERROR, ended=_old_iso(9))
+        # Outside the #1131 30-minute repeat lock, so the health check decides.
+        self._add_failed_experiment("e1", _SAME_ERROR, ended=_old_iso(31))
+        self._add_failed_experiment("e2", _SAME_ERROR, ended=_old_iso(30))
         svc = self._service()
         with patch.object(svc, "_git_health_check", return_value=True):
             reason = svc._host_blocked()
@@ -120,8 +128,9 @@ class GitDispatchGuardTests(unittest.TestCase):
         self.assertIsNone(svc._host_blocked())
 
     def test_three_identical_blockers_pause_dispatch(self):
+        # Outside the #1131 30-minute repeat lock, so the health check decides.
         for i in range(3):
-            self._add_failed_experiment(f"e{i}", _SAME_ERROR, ended=_old_iso(10 - i))
+            self._add_failed_experiment(f"e{i}", _SAME_ERROR, ended=_old_iso(31 + i))
         svc = self._service()
         with patch.object(svc, "_git_health_check", return_value=False):
             reason = svc._host_blocked()
@@ -164,8 +173,9 @@ class GitDispatchGuardTests(unittest.TestCase):
     # --- tick integration ----------------------------------------------------
 
     def test_tick_stops_dispatch_when_git_persistently_broken(self):
-        self._add_failed_experiment("e1", _SAME_ERROR, ended=_old_iso(10))
-        self._add_failed_experiment("e2", _SAME_ERROR, ended=_old_iso(9))
+        # Outside the #1131 30-minute repeat lock, so the health check decides.
+        self._add_failed_experiment("e1", _SAME_ERROR, ended=_old_iso(31))
+        self._add_failed_experiment("e2", _SAME_ERROR, ended=_old_iso(30))
         svc = self._service(
             issue_lister=lambda: [
                 {"number": 1130, "title": "work", "body": "",
@@ -179,8 +189,9 @@ class GitDispatchGuardTests(unittest.TestCase):
         self.assertEqual(self.fx.controller.issues, [])
 
     def test_tick_proceeds_when_git_health_check_passes(self):
-        self._add_failed_experiment("e1", _SAME_ERROR, ended=_old_iso(10))
-        self._add_failed_experiment("e2", _SAME_ERROR, ended=_old_iso(9))
+        # Outside the #1131 30-minute repeat lock, so the health check decides.
+        self._add_failed_experiment("e1", _SAME_ERROR, ended=_old_iso(31))
+        self._add_failed_experiment("e2", _SAME_ERROR, ended=_old_iso(30))
         svc = self._service(
             issue_lister=lambda: [
                 {"number": 1130, "title": "work", "body": "",
@@ -196,8 +207,9 @@ class GitDispatchGuardTests(unittest.TestCase):
     def test_git_health_check_failure_to_run_means_not_healthy(self):
         # If the health check itself crashes (e.g. git binary missing), the
         # guard must treat this as "not healthy" and keep dispatch paused.
-        self._add_failed_experiment("e1", _SAME_ERROR, ended=_old_iso(10))
-        self._add_failed_experiment("e2", _SAME_ERROR, ended=_old_iso(9))
+        # Outside the #1131 30-minute repeat lock, so the health check decides.
+        self._add_failed_experiment("e1", _SAME_ERROR, ended=_old_iso(31))
+        self._add_failed_experiment("e2", _SAME_ERROR, ended=_old_iso(30))
         svc = self._service()
         with patch("subprocess.run", side_effect=OSError("git not found")):
             reason = svc._host_blocked()
@@ -206,8 +218,9 @@ class GitDispatchGuardTests(unittest.TestCase):
 
     def test_health_check_runs_twice_gives_same_result(self):
         # Double-run safety: calling _host_blocked() twice must be stable.
-        self._add_failed_experiment("e1", _SAME_ERROR, ended=_old_iso(10))
-        self._add_failed_experiment("e2", _SAME_ERROR, ended=_old_iso(9))
+        # Outside the #1131 30-minute repeat lock, so the health check decides.
+        self._add_failed_experiment("e1", _SAME_ERROR, ended=_old_iso(31))
+        self._add_failed_experiment("e2", _SAME_ERROR, ended=_old_iso(30))
         svc = self._service()
         with patch.object(svc, "_git_health_check", return_value=False):
             first = svc._host_blocked()
@@ -219,8 +232,9 @@ class GitDispatchGuardTests(unittest.TestCase):
     def test_interrupted_health_check_does_not_corrupt_state(self):
         # The guard is read-only: it must not write anything that a crash
         # could leave in an inconsistent state.
-        self._add_failed_experiment("e1", _SAME_ERROR, ended=_old_iso(10))
-        self._add_failed_experiment("e2", _SAME_ERROR, ended=_old_iso(9))
+        # Outside the #1131 30-minute repeat lock, so the health check decides.
+        self._add_failed_experiment("e1", _SAME_ERROR, ended=_old_iso(31))
+        self._add_failed_experiment("e2", _SAME_ERROR, ended=_old_iso(30))
         svc = self._service()
         with patch.object(svc, "_git_health_check", side_effect=RuntimeError("crash")):
             # A crash in the health check must not propagate.
