@@ -419,7 +419,11 @@ def _revert(runner: Runner, repo_root: str, sha: str, title: str = "") -> bool:
             logger.warning("main guard: gh pr list returned unreadable output")
             return False
         with tempfile.TemporaryDirectory(prefix="nexus-revert-") as scratch:
-            worktree = f"{scratch}/main"
+            # A unique worktree name (#1115): a fixed name like "main" made git
+            # number the admin directories (main, main1, ...), and an
+            # interrupted remove left a stale entry whose HEAD broke every
+            # later git fetch in the repo.
+            worktree = f"{scratch}/nexus-revert-{sha[:8]}"
             try:
                 if _fetched_tip(runner, repo_root) != sha:
                     logger.warning(
@@ -456,6 +460,9 @@ def _revert(runner: Runner, repo_root: str, sha: str, title: str = "") -> bool:
                 return ok
             finally:
                 _run(runner, ["git", "worktree", "remove", "--force", worktree], repo_root)
+                # Prune so an interrupted remove never leaves a stale admin
+                # entry whose HEAD breaks later fetches (#1115).
+                _run(runner, ["git", "worktree", "prune"], repo_root)
     except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
         # A raised runner error is an unsuccessful revert, same as a non-zero
         # exit status; the worktree cleanup above still runs.

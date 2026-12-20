@@ -95,6 +95,12 @@ _MAX_REVIEW_BLOCKED_ATTEMPTS = 3
 # stopped it (#467): those end with a newer commit on origin/main.
 DECISION_SKIPPED_ATTEMPTS_EXHAUSTED = "skipped_attempts_exhausted"
 
+# #1115: after a host blocker (a fetch that still fails after the worktree
+# heal) the tick starts no new experiments for this long, so a broken host
+# git cannot burn attempt after attempt within one tick storm.
+_HOST_BLOCKER_COOLDOWN = timedelta(minutes=5)
+DECISION_HOST_BLOCKER = "host_blocker"
+
 # An issue the goal policy rejects is not sent (#408): the experiment would be
 # rejected before any work, at the cost of a tick and a budget slot.
 DECISION_SKIPPED_GOAL_POLICY = "skipped_goal_policy"
@@ -211,6 +217,17 @@ def _is_integration_conflict(adoption_status: Any, adoption_reason: Any) -> bool
 def _is_pipeline_crash(status: Any, error: Any) -> bool:
     """A run Nexus's own pipeline crashed in: no coding work was judged (#467)."""
     return status == "failed" and str(error or "").startswith(PIPELINE_CRASH_ERROR_PREFIX)
+
+
+def _is_host_blocker(status: Any, error: Any) -> bool:
+    """A run blocked by a host-level git fault, not the issue's code (#1115).
+
+    A fetch that still fails after the worktree-admin heal is a host blocker:
+    the issue's attempt is not counted and the tick stops starting new work.
+    """
+    from modules.git_worktree_health import HOST_BLOCKER_ERROR_PREFIX
+
+    return status == "failed" and str(error or "").startswith(HOST_BLOCKER_ERROR_PREFIX)
 
 
 def _is_goal_policy_rejection(status: Any, error: Any) -> bool:
@@ -1323,6 +1340,12 @@ class NexusInitiativeService:
                         str(row["error"]),
                     )
                     continue
+                # A host blocker (#1115) is not an attempt either: the host's
+                # git was broken, the issue's code was never judged. Unlike a
+                # pipeline crash it is not counted towards the crash limit
+                # either - the tick-wide host-blocker check stops new starts.
+                if _is_host_blocker(row["status"], row["error"]):
+                    continue
                 # A review that blocked the merge (#396) fails the adoption of
                 # a succeeded experiment: that is a failed attempt too.
                 merge_stopped = self._merge_stopped(row)
@@ -1690,6 +1713,39 @@ class NexusInitiativeService:
         if not usable or any(provider not in cooled for provider in usable):
             return None
         return {provider: cooled[provider].isoformat() for provider in usable}
+
+    def _host_blocked(self) -> str | None:
+        """Reason when a recent host blocker stops new experiment starts (#1115).
+
+        A fetch that still fails after the worktree-admin heal marked the
+        experiment failed with the host-blocker prefix. Starting new
+        experiments while the host's git is broken would burn attempt after
+        attempt (nine failures in 70 seconds on 2026-12-18), so the tick
+        waits out a short cooldown instead.
+        """
+        from modules.git_worktree_health import HOST_BLOCKER_ERROR_PREFIX
+
+        try:
+            row = self._conn.execute(
+                "SELECT error, ended_at FROM experiments "
+                "WHERE status = 'failed' AND error LIKE ? "
+                "ORDER BY ended_at DESC LIMIT 1",
+                (f"{HOST_BLOCKER_ERROR_PREFIX}%",),
+            ).fetchone()
+        except sqlite3.Error as exc:
+            logger.warning("initiative: cannot read host blockers: %s", exc)
+            return None
+        if row is None:
+            return None
+        ended = _parse_timestamp(str(row["ended_at"] or ""))
+        if ended is None:
+            return None
+        age = datetime.now(timezone.utc) - ended
+        if age > _HOST_BLOCKER_COOLDOWN:
+            return None
+        return (
+            f"host blocker {age}: {str(row['error'] or '')[:200]}"
+        )
 
     def _maybe_start_local_draft(self) -> None:
         """#815: on a budget_exhausted / providers_cooling_down tick let the free
@@ -2501,6 +2557,17 @@ class NexusInitiativeService:
             return self._record(InitiativeDecision(
                 DECISION_PROVIDERS_COOLING_DOWN,
                 detail=json.dumps({"earliest_reset": earliest, "providers": cooling}, sort_keys=True),
+                tick_id=tick_id,
+            ))
+
+        host_blocked = self._host_blocked()
+        if host_blocked is not None:
+            # The host's git is broken (#1115): starting new experiments would
+            # fail the same way and burn attempts. Wait out the cooldown.
+            logger.warning("initiative: host blocker active; starting nothing: %s", host_blocked)
+            return self._record(InitiativeDecision(
+                DECISION_HOST_BLOCKER,
+                detail=host_blocked,
                 tick_id=tick_id,
             ))
 

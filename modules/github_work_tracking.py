@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from modules.git_worktree_health import fetch_with_heal
 from modules.redaction import redact_credentials
 from modules.run_store import DEFAULT_DB_PATH, _connect
 from modules.work_directives import WorkDirectives, parse_work_directives
@@ -761,7 +762,7 @@ class GitHubWorkTrackingService:
 
             # An explicit destination is essential: restricted fetch refspecs
             # otherwise update FETCH_HEAD but leave origin/main stale (#623).
-            self._git(
+            self._git_fetch(
                 [
                     "fetch", "--no-tags", "origin",
                     f"refs/heads/{self.target_branch}:refs/remotes/origin/{self.target_branch}",
@@ -972,7 +973,7 @@ class GitHubWorkTrackingService:
         """
         ref = self.ensure_for_experiment(experiment_id)
         remote_sha = self._remote_branch_sha(ref.branch_name)
-        self._git(
+        self._git_fetch(
             ["fetch", "--no-tags", "origin", f"refs/heads/{ref.branch_name}"],
             cwd=self.repo_root,
         )
@@ -1775,6 +1776,26 @@ class GitHubWorkTrackingService:
             check=False,
         )
         if check and proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip()[:2000]
+            raise GitHubWorkTrackingError(f"git {' '.join(args[:2])} failed: {detail}")
+        return proc
+
+    def _git_fetch(self, args: list[str], *, cwd: str) -> subprocess.CompletedProcess[str]:
+        """Fetch with worktree-admin heal + one retry (#1115).
+
+        A stale ``.git/worktrees/<name>`` entry (left behind by an interrupted
+        ``git worktree add``/``remove``) makes every fetch fail with
+        ``fatal: bad object worktrees/<name>/HEAD``. When stderr matches that
+        pattern, :func:`modules.git_worktree_health.heal` removes the broken
+        entries and the fetch is retried once. A fetch that still fails after
+        the repair raises :class:`HostBlockerError`, which the initiative does
+        not count as an issue attempt.
+        """
+        def run() -> subprocess.CompletedProcess[str]:
+            return self._git(args, cwd=cwd, check=False)
+
+        proc = fetch_with_heal(run, cwd)
+        if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout).strip()[:2000]
             raise GitHubWorkTrackingError(f"git {' '.join(args[:2])} failed: {detail}")
         return proc

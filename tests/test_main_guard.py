@@ -44,6 +44,33 @@ NEXUS = "Do something (#410)\n\nCloses #410\n\nNexus-Experiment: 58cb72de"
 
 
 class MainGuardTests(unittest.TestCase):
+    def test_revert_worktree_uses_unique_name_and_prunes(self):
+        # #1115: the revert worktree must not be named "main" (git would number
+        # the admin directories main, main1, ... and a stale entry breaks every
+        # later fetch). The finally must also prune.
+        runner = FakeRunner(NEXUS)
+        guard_main("/repo", runner=runner)
+        adds = [c for c in runner.calls if c[:3] == ["git", "worktree", "add"]]
+        self.assertEqual(len(adds), 1)
+        worktree_path = adds[0][4]
+        self.assertIn("nexus-revert-abc123", worktree_path)
+        self.assertTrue(runner.ran("git", "worktree", "prune"))
+
+    def test_raising_runner_leaves_no_worktree_admin_entry(self):
+        # #1115: when the runner raises mid-revert, the finally still removes
+        # the worktree and prunes, so no .git/worktrees/* entry is left behind.
+        class RaisingRunner(FakeRunner):
+            def __call__(self, argv, **kwargs):
+                if argv[:2] == ["git", "revert"]:
+                    raise RuntimeError("simulated crash")
+                return super().__call__(argv, **kwargs)
+
+        runner = RaisingRunner(NEXUS)
+        message = guard_main("/repo", runner=runner)
+        self.assertIn("automatic revert failed", message)
+        self.assertTrue(runner.ran("git", "worktree", "remove", "--force"))
+        self.assertTrue(runner.ran("git", "worktree", "prune"))
+
     def test_red_nexus_merge_is_reverted_and_its_issue_reopened(self):
         runner = FakeRunner(NEXUS)
         message = guard_main("/repo", runner=runner)
