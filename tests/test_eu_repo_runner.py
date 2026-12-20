@@ -26,9 +26,12 @@ class FakeWorker:
 
 
 class FakeGit:
-    def __init__(self, *, changed=True, tests_ok=True, ahead=0, pr_exists=False, merge_ok=True):
+    def __init__(self, *, changed=True, tests_ok=True, ahead=0, pr_exists=False, merge_ok=True,
+                 dirty_paths=None, test_created_paths=None):
         self.changed, self.tests_ok, self.calls = changed, tests_ok, []
         self.ahead, self.pr_exists, self.merge_ok = ahead, pr_exists, merge_ok
+        self.dirty_paths = dirty_paths or (["research_graph.py"] if changed else [])
+        self.test_created_paths = test_created_paths or []
 
     def __call__(self, argv, **kwargs):
         self.calls.append(argv)
@@ -36,11 +39,13 @@ class FakeGit:
         if argv[:2] == ["git", "clone"]:
             Path(argv[-1], ".git").mkdir(parents=True)
         elif argv[:3] == ["git", "status", "--porcelain"]:
-            out = " M research_graph.py\n" if self.changed else ""
+            out = "".join(f" M {p}\n" for p in self.dirty_paths)
         elif argv[:2] == ["git", "rev-list"]:
             out = f"{self.ahead}\n"
         elif "unittest" in argv:
             rc = 0 if self.tests_ok else 1
+            # Simulate the test run creating new files in the worktree.
+            self.dirty_paths.extend(self.test_created_paths)
         elif argv[:3] == ["gh", "pr", "create"]:
             if self.pr_exists:
                 return subprocess.CompletedProcess(argv, 1, "", f"a pull request already exists: {PR_URL}")
@@ -125,6 +130,27 @@ class EuRepoRunnerTests(unittest.TestCase):
         self.assertEqual(len(git.ran(["git", "push"])), 1)
         self.assertEqual(len(git.ran(["uv"])) + len([c for c in git.calls if "unittest" in c]), 1)
         self.assertIn("do not commit, push or open a pull request", worker.calls[0][0])
+
+    def test_files_created_during_the_test_run_are_not_committed(self):
+        # 2026-12-20 (#1132): `git add -A` after the test run swept up files the
+        # tests had created (ai-research-graph#84 committed ~100 __pycache__
+        # files this way). Only the paths dirty BEFORE the tests may be staged.
+        git = FakeGit(
+            dirty_paths=["research_graph.py", "new_module.py"],
+            test_created_paths=["__pycache__/research_graph.cpython-312.pyc", "tests/__pycache__/test_x.cpython-312.pyc"],
+        )
+        text, _ = self._run(git)
+        self.assertTrue(self.last.merged)
+        [add] = git.ran(["git", "add"])
+        # `git add -- <paths>` stages only the pre-existing dirty paths, not `-A`.
+        self.assertEqual(add[:3], ["git", "add", "--"])
+        staged = set(add[3:])
+        self.assertIn("research_graph.py", staged)
+        self.assertIn("new_module.py", staged)
+        self.assertNotIn("__pycache__/research_graph.cpython-312.pyc", staged)
+        self.assertNotIn("tests/__pycache__/test_x.cpython-312.pyc", staged)
+        # The blanket `git add -A` must not appear anywhere.
+        self.assertEqual(git.ran(["git", "add", "-A"]), [])
 
 
 class EuStepDispatchTests(unittest.TestCase):

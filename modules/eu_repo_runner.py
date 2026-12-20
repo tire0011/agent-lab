@@ -33,6 +33,23 @@ Runner = Callable[..., subprocess.CompletedProcess]
 _LOCAL_IGNORES = ("__pycache__/", "*.pyc")
 
 
+def _porcelain_paths(status_output: str) -> list[str]:
+    """Extract worktree paths from `git status --porcelain` output.
+
+    Handles plain entries ("XY path") and rename/copy entries
+    ("XY old -> new", where the worktree path is the one after the arrow).
+    """
+    paths: list[str] = []
+    for line in status_output.splitlines():
+        if len(line) < 4:
+            continue
+        path = line[3:]
+        if " -> " in path:
+            path = path.rsplit(" -> ", 1)[1]
+        paths.append(path)
+    return paths
+
+
 @dataclass(frozen=True)
 class EuStepResult:
     merged: bool
@@ -104,7 +121,12 @@ class EuRepoRunner:
                                     f"{_tail(getattr(result, 'error', None) or getattr(result, 'stderr', '') or 'no detail')}")
             # 2026-12-17: Codex committed, pushed and opened the PR itself, so a
             # clean tree alone is not "no change"; commits ahead of main count.
-            dirty = bool(self._git("status", "--porcelain").stdout.strip())
+            status = self._git("status", "--porcelain").stdout
+            dirty = bool(status.strip())
+            # 2026-12-20 (#1132): snapshot the dirty paths BEFORE the test run so
+            # that files the tests create (e.g. __pycache__, generated artifacts)
+            # are not swept into the commit by a blanket `git add -A`.
+            dirty_paths = _porcelain_paths(status) if dirty else []
             ahead = int(self._git("rev-list", "--count", "origin/main..HEAD").stdout.strip() or 0)
             if not dirty and not ahead:
                 return EuStepResult(False, f"The coding run made no change in {EU_RESEARCH_REPO}.")
@@ -113,7 +135,7 @@ class EuRepoRunner:
                 return EuStepResult(False, f"The change in {EU_RESEARCH_REPO} fails its tests, so nothing was "
                                     f"pushed:\n\n```\n{_tail(tests.stderr or tests.stdout)}\n```")
             if dirty:
-                self._git("add", "-A")
+                self._git("add", "--", *dirty_paths)
                 self._git("commit", "-m", f"{title}\n\nNexus, step tire0011/agent-lab#{number}.")
             self._git("push", "--force", "origin", f"HEAD:refs/heads/{branch}")
             pr = self._run([
