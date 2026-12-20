@@ -27,11 +27,11 @@ class FakeWorker:
 
 class FakeGit:
     def __init__(self, *, changed=True, tests_ok=True, ahead=0, pr_exists=False, merge_ok=True,
-                 dirty_paths=None, test_created_paths=None):
+                 move_head=False):
         self.changed, self.tests_ok, self.calls = changed, tests_ok, []
         self.ahead, self.pr_exists, self.merge_ok = ahead, pr_exists, merge_ok
-        self.dirty_paths = dirty_paths or (["research_graph.py"] if changed else [])
-        self.test_created_paths = test_created_paths or []
+        self.head = "a" * 40
+        self.move_head = move_head
 
     def __call__(self, argv, **kwargs):
         self.calls.append(argv)
@@ -39,13 +39,17 @@ class FakeGit:
         if argv[:2] == ["git", "clone"]:
             Path(argv[-1], ".git").mkdir(parents=True)
         elif argv[:3] == ["git", "status", "--porcelain"]:
-            out = "".join(f" M {p}\n" for p in self.dirty_paths)
+            out = " M file" if self.changed else ""
+        elif argv[:2] == ["git", "commit"]:
+            self.changed = False
+        elif argv[:2] == ["git", "rev-parse"]:
+            out = self.head
         elif argv[:2] == ["git", "rev-list"]:
             out = f"{self.ahead}\n"
         elif "unittest" in argv:
             rc = 0 if self.tests_ok else 1
-            # Simulate the test run creating new files in the worktree.
-            self.dirty_paths.extend(self.test_created_paths)
+            if self.move_head:
+                self.head = "b" * 40
         elif argv[:3] == ["gh", "pr", "create"]:
             if self.pr_exists:
                 return subprocess.CompletedProcess(argv, 1, "", f"a pull request already exists: {PR_URL}")
@@ -80,10 +84,11 @@ class EuRepoRunnerTests(unittest.TestCase):
         self.assertEqual(worker.calls[0][1], str(Path(self.root, "ai-research-graph")))
         self.assertIn("agent-lab #1088", worker.calls[0][0])
         [push] = git.ran(["git", "push"])
-        self.assertIn("HEAD:refs/heads/nexus/agent-lab-1088", push)
+        self.assertIn(f"{git.head}:refs/heads/nexus/agent-lab-1088", push)
         [pr] = git.ran(["gh", "pr", "create"])
         self.assertIn("tire0011/ai-research-graph", pr)
         [merge] = git.ran(["gh", "pr", "merge"])
+        self.assertEqual(merge[merge.index("--match-head-commit") + 1], git.head)
         self.assertIn("--squash", merge)
         self.assertIn("tire0011/ai-research-graph", merge)
 
@@ -131,26 +136,109 @@ class EuRepoRunnerTests(unittest.TestCase):
         self.assertEqual(len(git.ran(["uv"])) + len([c for c in git.calls if "unittest" in c]), 1)
         self.assertIn("do not commit, push or open a pull request", worker.calls[0][0])
 
-    def test_files_created_during_the_test_run_are_not_committed(self):
-        # 2026-12-20 (#1132): `git add -A` after the test run swept up files the
-        # tests had created (ai-research-graph#84 committed ~100 __pycache__
-        # files this way). Only the paths dirty BEFORE the tests may be staged.
-        git = FakeGit(
-            dirty_paths=["research_graph.py", "new_module.py"],
-            test_created_paths=["__pycache__/research_graph.cpython-312.pyc", "tests/__pycache__/test_x.cpython-312.pyc"],
-        )
-        text, _ = self._run(git)
-        self.assertTrue(self.last.merged)
-        [add] = git.ran(["git", "add"])
-        # `git add -- <paths>` stages only the pre-existing dirty paths, not `-A`.
-        self.assertEqual(add[:3], ["git", "add", "--"])
-        staged = set(add[3:])
-        self.assertIn("research_graph.py", staged)
-        self.assertIn("new_module.py", staged)
-        self.assertNotIn("__pycache__/research_graph.cpython-312.pyc", staged)
-        self.assertNotIn("tests/__pycache__/test_x.cpython-312.pyc", staged)
-        # The blanket `git add -A` must not appear anywhere.
-        self.assertEqual(git.ran(["git", "add", "-A"]), [])
+    def test_head_moved_during_tests(self):
+        for changed in (True, False):
+            git = FakeGit(changed=changed, ahead=1, move_head=True)
+            self._run(git)
+            self.assertFalse(self.last.merged)
+            self.assertFalse(git.ran(["git", "push"]))
+
+    def test_existing_pr_head_mismatch_stops_merge(self):
+        git = FakeGit(pr_exists=True, merge_ok=False)
+        self._run(git)
+        self.assertFalse(self.last.merged)
+        [merge] = git.ran(["gh", "pr", "merge"])
+        self.assertEqual(merge[merge.index("--match-head-commit") + 1], git.head)
+
+    def test_interrupted_steps_stop_before_next_action(self):
+        for step in ("commit", "unittest", "push", "create", "merge"):
+            with self.subTest(step=step):
+                git = FakeGit()
+
+                def interrupt(argv, **kwargs):
+                    if step in argv:
+                        raise subprocess.TimeoutExpired(argv, 30)
+                    return git(argv, **kwargs)
+
+                self._run(interrupt)
+                self.assertFalse(self.last.merged)
+                self.assertIn("timed out", self.last.text)
+                self.assertFalse(git.ran(["gh", "pr", "merge"]))
+                if step in ("commit", "unittest"):
+                    self.assertFalse(git.ran(["git", "push"]))
+                if step == "push":
+                    self.assertFalse(git.ran(["gh"]))
+
+    def test_real_git_candidate_and_retry_after_test_pollution(self):
+        repo = Path(self.root, "ai-research-graph")
+        repo.mkdir()
+
+        def git(*args, data=None):
+            return subprocess.run(["git", *args], cwd=repo, input=data, text=True,
+                                  capture_output=True, check=True).stdout.strip()
+
+        # Build local fixture objects directly, without invoking commit or hooks.
+        def snapshot():
+            tree = git("write-tree")
+            identity = "Fixture <fixture@example.org> 1700000000 +0000"
+            raw = f"tree {tree}\nauthor {identity}\ncommitter {identity}\n\nfixture\n"
+            sha = git("hash-object", "-w", "-t", "commit", "--stdin", data=raw)
+            git("update-ref", "HEAD", sha)
+            return sha
+
+        git("init")
+        (repo / "old").write_text("old")
+        git("add", "old")
+        git("update-ref", "refs/remotes/origin/main", snapshot())
+        package = repo / "new_package"
+        source = package / 'a -> "b"[1]'
+        generated = package / "generated"
+        remote = FakeGit()
+        tested = []
+
+        def work(*args, **kwargs):
+            git("rm", "old")
+            package.mkdir()
+            source.write_text("worker")
+            return SimpleNamespace(success=True)
+
+        def run(argv, **kwargs):
+            if argv[:2] == ["git", "commit"]:
+                snapshot()
+                return subprocess.CompletedProcess(argv, 0)
+            if argv[0] == "git" and argv[1] not in ("fetch", "push", "clone"):
+                return subprocess.run(argv, **kwargs)
+            if "unittest" in argv:
+                tested.append(git("rev-parse", "HEAD"))
+                if mutation == "generated":
+                    generated.write_text("artifact")
+                elif mutation == "rewrite":
+                    source.write_text("changed")
+                elif mutation == "index":
+                    source.write_text("staged")
+                    git("add", "-A")
+                    source.write_text("worker")
+                elif mutation == "crash":
+                    generated.write_text("partial")
+                    raise OSError("test process crashed")
+            return remote(argv, **kwargs)
+
+        worker = SimpleNamespace(run=work)
+        for mutation in ("generated", "rewrite", "index", "crash", "clean"):
+            with self.subTest(mutation=mutation):
+                before = len(tested)
+                text, _ = self._run(run, worker)
+                self.assertEqual(len(tested), before + 1, text)
+                sha = tested[-1]
+                self.assertEqual(git("ls-tree", "-rz", "--name-only", sha),
+                                 str(source.relative_to(repo)) + "\0")
+                self.assertEqual(git("show", f"{sha}:{source.relative_to(repo)}"), "worker")
+                self.assertEqual(self.last.merged, mutation == "clean", text)
+                if mutation != "clean":
+                    self.assertFalse(remote.ran(["git", "push"]))
+                    self.assertFalse(remote.ran(["gh"]))
+        [push] = remote.ran(["git", "push"])
+        self.assertIn(f"{tested[-1]}:refs/heads/nexus/agent-lab-1088", push)
 
 
 class EuStepDispatchTests(unittest.TestCase):
