@@ -20,12 +20,16 @@ deployed tick does not exit mid-draft; if the process is killed anyway,
 ``running`` row ``interrupted`` and removes its recorded worktree.
 
 Each run stores one row with the outcome (``applied_tests_pass`` /
-``applied_tests_fail`` / ``edit_format`` / ``too_slow`` / ``no_diff``), the
-changed files, the seconds it took, the generated test ids and the path of the
-stored unified diff. The seconds budget is derived from the measured rates in
-:mod:`modules.local_model_rates` (default 1800 s, ``NEXUS_LOCAL_DRAFT_SECONDS``
-overrides) and enforced as one deadline across the whole draft - worker and
-test run alike; a run that crosses it is recorded as ``too_slow``.
+``applied_tests_fail`` / ``edit_format`` / ``too_slow`` / ``not_called`` /
+``no_diff``), the changed files, the seconds it took, the generated test ids
+and the path of the stored unified diff. The seconds budget is derived from
+the measured rates in :mod:`modules.local_model_rates` (default 1800 s,
+``NEXUS_LOCAL_DRAFT_SECONDS`` overrides) and enforced as one deadline across
+the whole draft - worker and test run alike; a run that crosses it is recorded
+as ``too_slow``. An admission refusal that kept the local model from being
+called at all (``local_too_slow`` / ``context_too_small``) is recorded as
+``not_called`` with the refusal as the reason, so a slow GPU is distinguishable
+from an unreachable one (#1140).
 
 The draft worker runs behind the same protections as experiment workers:
 :class:`~modules.checkout_guard.GuardedWorker` (prompt hint plus before/after
@@ -43,7 +47,8 @@ result, so the paid coder fixes or finishes the draft instead of starting from
 zero.
 
 Drafts use a dedicated local client. The nullable reason distinguishes admission
-refusals from deadlines without changing the too_slow outcome (#1138).
+refusals (``not_called`` outcome) from deadlines (``too_slow`` outcome) without
+conflating the two (#1138, #1140).
 
 Everything is behind the flag ``NEXUS_LOCAL_DRAFTS`` (``0`` disables all of
 it).
@@ -97,6 +102,7 @@ OUTCOME_APPLIED_TESTS_PASS = "applied_tests_pass"
 OUTCOME_APPLIED_TESTS_FAIL = "applied_tests_fail"
 OUTCOME_EDIT_FORMAT = "edit_format"
 OUTCOME_TOO_SLOW = "too_slow"
+OUTCOME_NOT_CALLED = "not_called"
 OUTCOME_NO_DIFF = "no_diff"
 OUTCOME_ERROR = "error"
 # Only these outcomes are worth handing to a paid start: a draft that produced a
@@ -438,10 +444,11 @@ def _classify_outcome(result: Any, worker: Any, changed: list[str], *,
     count as an applied implementation: the worker installs its test-first file
     before coding and rolls back rejected patches, so an exhausted attempt can
     leave only the generated test behind - that is ``no_diff``, not a failing
-    patch. The reason is set only for ``too_slow``: ``deadline`` when the run
-    crossed its budget (or timed out), otherwise the admission refusal
-    (``local_too_slow`` / ``context_too_small``) that kept the local model from
-    being called at all (#1138).
+    patch. The reason is set for ``too_slow`` (``deadline`` when the run crossed
+    its budget or timed out) and for ``not_called`` (the admission refusal
+    ``local_too_slow`` / ``context_too_small`` that kept the local model from
+    being called at all, #1138/#1140): the two outcomes are distinct so the
+    weekly statistics can tell a slow GPU from an unreachable one.
     """
     from modules.local_coding_worker import local_not_called_reason
     from modules.no_changes_cause import EDIT_FORMAT, classify
@@ -464,7 +471,7 @@ def _classify_outcome(result: Any, worker: Any, changed: list[str], *,
         return OUTCOME_TOO_SLOW, tests, REASON_DEADLINE
     not_called = local_not_called_reason(error)
     if not_called:
-        return OUTCOME_TOO_SLOW, tests, not_called
+        return OUTCOME_NOT_CALLED, tests, not_called
     if error and classify(error, []) == EDIT_FORMAT:
         return OUTCOME_EDIT_FORMAT, tests, None
     if not implementation_changed:
