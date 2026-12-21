@@ -16,6 +16,9 @@ Review follow-ups for experiment 07da8eca, also covered here:
 - server termination must be confirmed: when a server survives terminate and
   kill, :class:`ServerCleanupError` aborts the run and no further server is
   launched;
+- a launcher that raises before returning a handle (#1162) is failed closed as
+  an unconfirmed cleanup: whether it spawned a server before raising is
+  unknown, so the run aborts and no further server is launched;
 - interruption, a halfway crash and running the probe twice leave consistent
   rows behind.
 """
@@ -477,7 +480,10 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual("a.gguf", stored[0]["model"])
         self.assertEqual("speed_only", stored[0]["status"])
 
-    def test_launcher_failure_on_one_model_does_not_stop_the_others(self):
+    def test_launcher_failure_before_returning_a_handle_aborts_the_run(self):
+        """#1162: a launcher that raised never returned a handle, so whether it
+        spawned a server before raising is unknown - fail closed, no further
+        launch, even when the launcher failed before spawning anything."""
         model_c = self.models_dir / "c.gguf"
         model_c.write_bytes(b"c" * 1024)
 
@@ -495,13 +501,56 @@ class ProbeTests(unittest.TestCase):
         flaky = FlakyLauncher(self.launcher)
         rows = self.run_probe(models=[self.model_a, self.model_b, model_c],
                               launcher=flaky)
-        self.assertEqual(["speed_only", "error", "speed_only"],
+        self.assertEqual(["speed_only", "error", "error"],
                          [row["status"] for row in rows])
         self.assertIn("exec failed", rows[1]["error"])
-        self.assertEqual(3, len(flaky.calls))
-        # Only the two servers that started exist, and both were stopped.
+        self.assertIn("before returning a handle", rows[1]["error"])
+        # The run aborted: the third model was never launched.
+        self.assertEqual(2, len(flaky.calls))
+        self.assertIn("not probed", rows[2]["error"])
+        by_model = {row["model"]: row for row in list_bakeoffs(10, db_path=self.db)}
+        self.assertTrue(by_model["b.gguf"]["details"]["cleanup_failed"])
+        self.assertTrue(by_model["c.gguf"]["details"]["aborted"])
+        # Only the first server was actually started, and it was stopped.
+        self.assertEqual(1, len(self.launcher.handles))
+        self.assertTrue(self.launcher.handles[0].stopped)
+
+    def test_launcher_that_spawns_then_raises_aborts_the_run(self):
+        """#1162: a launcher that spawned a server and then raised without
+        returning the handle must not let the run continue - the spawned server
+        cannot be stopped through probe_model, so no further server may start."""
+        model_c = self.models_dir / "c.gguf"
+        model_c.write_bytes(b"c" * 1024)
+
+        class LeakyLauncher:
+            def __init__(self, inner) -> None:
+                self.inner = inner
+                self.calls = 0
+
+            def __call__(self, argv, *, url):
+                self.calls += 1
+                handle = self.inner(argv, url=url)  # the server is now running
+                if self.calls == 2:
+                    raise RuntimeError("launcher crashed after spawning")
+                return handle
+
+        leaky = LeakyLauncher(self.launcher)
+        rows = self.run_probe(models=[self.model_a, self.model_b, model_c],
+                              launcher=leaky)
+        self.assertEqual(["speed_only", "error", "error"],
+                         [row["status"] for row in rows])
+        self.assertIn("launcher crashed after spawning", rows[1]["error"])
+        self.assertIn("before returning a handle", rows[1]["error"])
+        # The run aborted: the third model was never launched.
+        self.assertEqual(2, leaky.calls)
+        self.assertIn("not probed", rows[2]["error"])
+        by_model = {row["model"]: row for row in list_bakeoffs(10, db_path=self.db)}
+        self.assertTrue(by_model["b.gguf"]["details"]["cleanup_failed"])
+        self.assertTrue(by_model["c.gguf"]["details"]["aborted"])
+        # Both servers were spawned; only the returned handle could be stopped.
         self.assertEqual(2, len(self.launcher.handles))
-        self.assertTrue(all(handle.stopped for handle in self.launcher.handles))
+        self.assertTrue(self.launcher.handles[0].stopped)
+        self.assertFalse(self.launcher.handles[1].stopped)
 
     def test_running_twice_writes_two_complete_runs(self):
         self.run_probe(run_id="run-1")

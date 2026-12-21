@@ -39,7 +39,10 @@ and no verdicts, not a ``speed_only`` admission.
 Every server is terminated **and reaped** before the next model starts. When
 termination cannot be confirmed (:class:`ServerCleanupError`) the run aborts:
 every remaining model gets an ``error`` row and no further server is launched,
-so two servers can never overlap.
+so two servers can never overlap. The run also aborts when the launcher raises
+before returning a handle (#1162): whether it spawned a server before raising
+is then unknown, so the probe fails closed and treats it as an unconfirmed
+cleanup.
 
 The ``local_model_bakeoffs.status`` column has no CHECK constraint (neither in
 the #690 original nor now), so ``speed_only``/``skipped_memory`` need no
@@ -306,12 +309,14 @@ def probe_model(model_path: Path, *, ctx: int, threads: int, server_bin: str,
                 replay: dict[str, Any]) -> dict[str, Any]:
     """Measure one model on an isolated server; returns the row fields (no DB).
 
-    The server is always stopped and reaped again - also when the launcher or
-    the bench raises - before this returns, so the next model never overlaps
-    with it. A row with ``cleanup_failed=True`` means termination could not be
-    confirmed: the caller must launch no further server. Nothing is recorded
-    as a successful measurement unless the bench provably completed (zero
-    failed prompts) and produced usable rates.
+    The server is always stopped and reaped again - also when the bench
+    raises - before this returns, so the next model never overlaps with it.
+    A launcher that raises before returning a handle (#1162) leaves it unknown
+    whether it spawned a server first, so that is failed closed as
+    ``cleanup_failed=True`` too. A row with ``cleanup_failed=True`` means no
+    server may be assumed dead: the caller must launch no further server.
+    Nothing is recorded as a successful measurement unless the bench provably
+    completed (zero failed prompts) and produced usable rates.
     """
     row: dict[str, Any] = {"model": model_path.name}
     details: dict[str, Any] = {"model_path": str(model_path)}
@@ -358,7 +363,17 @@ def probe_model(model_path: Path, *, ctx: int, threads: int, server_bin: str,
         speed = bench_fn(url, seed=seed, timeout=bench_timeout)
     except Exception as exc:  # noqa: BLE001 - one failed model must not stop the others
         failure = f"{type(exc).__name__}: {exc}"
-        cleanup_failed = isinstance(exc, ServerCleanupError)
+        if handle is None and not isinstance(exc, ServerCleanupError):
+            # #1162: the launcher raised before returning a handle, so whether
+            # it spawned a server before raising is unknown. Fail closed: treat
+            # it as an unconfirmed cleanup, so the run aborts and no further
+            # server is started. (A bench failure is different: the handle
+            # exists and the finally block below stops the server.)
+            cleanup_failed = True
+            failure += ("; the launcher raised before returning a handle, so "
+                        "whether a server is still alive is unknown")
+        else:
+            cleanup_failed = isinstance(exc, ServerCleanupError)
     finally:
         if handle is not None:
             try:
