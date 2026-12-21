@@ -242,8 +242,16 @@ ABILITIES = {"codex": (True, True), "claude": (False, True), "mistral": (False, 
 
 def run(db_path: str, repo_root: str, open_issue: Callable[[str, str], None],
         now: datetime | None = None, runners: dict[str, Callable[[str, str], str]] | None = None) -> str | None:
-    """Once a week: one open review, reported as an issue. A notification line, or ``None``."""
+    """Once a week: one open review, reported as an issue. A notification line, or ``None``.
+
+    #1131: refuses ``:memory:`` databases outright - a review spends a real
+    model call and opens a GitHub issue, and an in-memory database has no
+    operating history to review. The tick wrapper guards too, but this entry
+    point must be safe when called directly.
+    """
     if not enabled():
+        return None
+    if db_path == ":memory:":
         return None
     now = now or datetime.now(timezone.utc)
     if not due(db_path, now):
@@ -259,10 +267,19 @@ def run(db_path: str, repo_root: str, open_issue: Callable[[str, str], None],
     start = (EXPLORERS.index(last_model) + 1) % len(EXPLORERS) if last_model in EXPLORERS else 0
     order = [EXPLORERS[(start + i) % len(EXPLORERS)] for i in range(len(EXPLORERS))] + ["azure"]
     pack = starter_pack(db_path, repo_root, now)
+    # #1131: skip reviewers whose provider is cooling down after a usage limit
+    # - calling them anyway burns the attempt and yields nothing (89 rejected
+    # Claude calls on 2026-12-15/16 after the weekly limit was exhausted).
+    from modules.coding_provider import provider_cooldowns
+
+    cooled = provider_cooldowns(db_path=db_path, now=now)
     errors = []
     for name in order:
         runner = runners.get(name)
         if runner is None:
+            continue
+        if name in cooled:
+            errors.append(f"{name}: cooling down until {cooled[name].isoformat()}")
             continue
         commands, files = ABILITIES[name]
         try:

@@ -381,6 +381,34 @@ def is_provider_limit(error: Any) -> bool:
     return bool(_LIMIT_RE.search(str(error or "")))
 
 
+# Text that may surround a bare limit notice without turning it into a
+# discussion of limits: reset-time phrases and punctuation (#1131).
+_LIMIT_RESET_PHRASE_RE = re.compile(
+    r"(?:resets?|try again|retry)\b[^\n]{0,80}", re.IGNORECASE
+)
+_LIMIT_NOTICE_FILLER_RE = re.compile(r"[\s·•|,;:.()\-–—\"'“”]+")
+
+
+def is_standalone_limit_notice(text: Any) -> bool:
+    """Whether *text* is nothing but a provider limit notice (#1131).
+
+    A genuine rejection is short and starts with the notice ("You've hit
+    your weekly limit · resets 12pm (UTC)"). A report that merely quotes
+    the notice - a review of issue #1131, whose text contains that very
+    line, is the practical case - keeps substantial other content and must
+    not count as a rejection. Used to keep limit detection from firing on
+    successful output that discusses limits.
+    """
+    text = str(text or "")
+    match = _LIMIT_RE.search(text)
+    if match is None or match.start() > 20:
+        return False
+    remainder = _LIMIT_RE.sub(" ", text)
+    remainder = _LIMIT_RESET_PHRASE_RE.sub(" ", remainder)
+    remainder = _LIMIT_NOTICE_FILLER_RE.sub("", remainder)
+    return len(remainder) <= 32
+
+
 def _duration(text: str) -> timedelta:
     total = timedelta()
     for amount, unit in _DURATION_PART_RE.findall(text):
