@@ -49,13 +49,17 @@ import os
 import subprocess
 import sys
 import time
+from dataclasses import replace
+from datetime import datetime
 from typing import Any
 
 from modules.coding_provider import (
     PROVIDER_CLAUDE as PROVIDER,
     _default_claude_bin,
     is_provider_limit,
+    is_standalone_limit_notice,
     note_provider_limit,
+    provider_cooldowns,
 )
 from modules.worker_audit import audit_run
 from modules.coding_worker import (
@@ -421,6 +425,35 @@ class ClaudeWorker:
                 audit.worker_result(result, price_usage=False)
                 return result
 
+            # #1131 review: a persisted cooldown must be enforced BEFORE any
+            # subprocess starts. Direct callers (outlook, nexus_reviewer,
+            # weekly review) invoke this worker without going through provider
+            # selection, so they could keep launching Claude during a confirmed
+            # limit cooldown (89 rejected calls on 2026-12-15/16). The worker
+            # itself refuses now; the failed result names the cooldown so
+            # callers recognize a provider overload and use their fallback.
+            cooldown_until = self._cooldown_until()
+            if cooldown_until is not None:
+                result = self._failed_result(
+                    task=task,
+                    working_dir=working_dir,
+                    sandbox=sandbox,
+                    error=(
+                        f"claude cooldown active until {cooldown_until.isoformat()} "
+                        f"(provider limit reached); call skipped"
+                    ),
+                )
+                audit.worker_result(result, price_usage=False)
+                if experiment_logger is not None:
+                    experiment_logger.warning(
+                        phase, "claude_call_cooldown_skipped",
+                        f"Claude call skipped: cooldown active until "
+                        f"{cooldown_until.isoformat()}",
+                        provider=PROVIDER,
+                        cooldown_until=cooldown_until.isoformat(),
+                    )
+                return result
+
             # A progress-watched run (#327) streams events so every step shows up.
             cmd = self._build_command(sandbox, output_schema, stream=stall_seconds is not None)
             cmd = worker_command(cmd)
@@ -447,12 +480,13 @@ class ClaudeWorker:
                 live_usage=live_parser,
             )
 
-            # #1131: detect a usage limit in the output and persist the cooldown
-            # here, at the worker boundary. Callers like the weekly review invoke
-            # this worker directly and never reach the implementation service's
-            # own limit handling; on 2026-12-15/16 Claude was called 89 times
-            # after its weekly limit was already exhausted.
-            self._note_limit_from_result(result, experiment_logger, phase)
+            # #1131: detect a confirmed usage-limit rejection in the output,
+            # persist the cooldown and convert the rejection into a failed
+            # result - here, at the worker boundary. Callers like the weekly
+            # review invoke this worker directly and never reach the
+            # implementation service's own limit handling; on 2026-12-15/16
+            # Claude was called 89 times after its weekly limit was exhausted.
+            result = self._enforce_limit(result, experiment_logger, phase)
 
             # Preserve usage in the result while keeping ambiguous billing out of prices.
             audit.worker_result(
@@ -538,47 +572,97 @@ class ClaudeWorker:
                     thread_id=result.thread_id or "",
                 )
 
-    def _note_limit_from_result(
+    def _cooldown_until(self) -> datetime | None:
+        """When this provider's persisted cooldown ends, or None.
+
+        Best effort: without a db_path there is no cooldown store, and an
+        unreadable store must not stop runs - ``provider_cooldowns`` already
+        swallows its sqlite errors, this guard catches the rest.
+        """
+        if self._db_path is None:
+            return None
+        try:
+            return provider_cooldowns(db_path=self._db_path).get(PROVIDER)
+        except Exception:  # noqa: BLE001 - best effort
+            return None
+
+    def _confirmed_limit_text(self, result: WorkerResult) -> str | None:
+        """The output text that confirms a provider limit rejection, or None.
+
+        #1131 review: the first version scanned error, final message, stderr
+        and stdout of every run with the broad limit regex - a successful
+        review quoting the weekly-limit line from issue #1131 would have
+        cooled Claude down on a false positive. Only two shapes count now:
+
+        1. a confirmed provider error: the run failed and the failure text
+           (the error field the CLI/worker declared, or a bare limit notice
+           in the failed run's stderr/stdout) matches the limit pattern;
+        2. a recognizable standalone rejection: the run succeeded (exit 0,
+           no error flag) but its final message is nothing but the limit
+           notice. Streamed tool output and quoted text never count.
+        """
+        if result.error and is_provider_limit(result.error):
+            return result.error
+        if not result.success:
+            # A failed run: its output is error text, not a report - but it
+            # must still be a bare notice, not a transcript quoting limits.
+            for text in (result.stderr, result.stdout):
+                if text and is_standalone_limit_notice(text):
+                    return text
+            return None
+        # A "successful" run: only a standalone rejection in the final
+        # message counts; stdout/stderr of a successful run are never
+        # scanned (streamed tool output can quote anything).
+        message = (result.final_message or "").strip()
+        if message and is_standalone_limit_notice(message):
+            return message
+        return None
+
+    def _enforce_limit(
         self, result: WorkerResult, experiment_logger: Any | None, phase: str
-    ) -> None:
-        """Detect a usage limit in the run output and persist the cooldown (#1131).
+    ) -> WorkerResult:
+        """Handle a confirmed limit rejection: cooldown plus failed result (#1131).
 
         The worker is the right place for this: every caller (implementation
         service, weekly review, outlook, ...) benefits without each having to
-        remember to call ``note_provider_limit``. Best effort - a store error
-        must not turn the run into a pipeline crash.
+        remember to call ``note_provider_limit``.
+
+        #1131 review: a genuine limit response with exit code 0 and no error
+        flag used to remain a *successful* WorkerResult after the cooldown
+        was recorded - the weekly review could publish the rejection as the
+        week's report and mark the week complete. A confirmed rejection is
+        therefore converted into a failed result, so fallback and retry
+        handling work. Best effort - a store error must not turn the run
+        into a pipeline crash, and the conversion happens either way.
         """
-        if self._db_path is None:
-            return
-        # The limit message can appear in any output channel: the parsed result
-        # text, stderr, or the error field. Claude sometimes exits 0 while
-        # reporting the limit in the result message.
-        texts = [
-            result.error or "",
-            result.final_message or "",
-            result.stderr or "",
-            result.stdout or "",
-        ]
-        combined = "\n".join(t for t in texts if t)
-        if not is_provider_limit(combined):
-            return
-        try:
-            until = note_provider_limit(PROVIDER, combined, db_path=self._db_path)
-        except Exception as exc:  # noqa: BLE001 - best effort
-            if experiment_logger is not None:
-                experiment_logger.warning(
-                    phase, "provider_cooldown_failed",
-                    f"could not persist the cooldown of {PROVIDER}: "
-                    f"{type(exc).__name__}: {exc}",
-                    provider=PROVIDER,
-                )
-            return
+        limit_text = self._confirmed_limit_text(result)
+        if limit_text is None:
+            return result
+        until = None
+        if self._db_path is not None:
+            try:
+                until = note_provider_limit(PROVIDER, limit_text, db_path=self._db_path)
+            except Exception as exc:  # noqa: BLE001 - best effort
+                if experiment_logger is not None:
+                    experiment_logger.warning(
+                        phase, "provider_cooldown_failed",
+                        f"could not persist the cooldown of {PROVIDER}: "
+                        f"{type(exc).__name__}: {exc}",
+                        provider=PROVIDER,
+                    )
+        if result.success:
+            result = replace(
+                result,
+                success=False,
+                error=f"{PROVIDER} limit rejection: {limit_text[:200]}",
+            )
         if until is not None and experiment_logger is not None:
             experiment_logger.warning(
                 phase, "provider_cooldown",
                 f"{PROVIDER} hit its usage limit; cooling down until {until.isoformat()}",
                 provider=PROVIDER,
             )
+        return result
 
     # ------------------------------------------------------------------
     # Command construction (no shell=True, no string composition)
