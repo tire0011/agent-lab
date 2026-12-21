@@ -34,6 +34,21 @@ def enabled() -> bool:
     return os.environ.get("NEXUS_WEEKLY_REVIEW", "1").strip().lower() not in {"0", "false", "off", "no"}
 
 
+def _is_in_memory(db_path: str) -> bool:
+    """Whether *db_path* names an in-memory SQLite database, in any spelling.
+
+    #1150: the guard must not stop at the exact ``:memory:`` string - a
+    uri-style DSN such as ``file::memory:?cache=shared`` names the same
+    in-memory database and would bypass a plain string comparison.
+    """
+    candidate = db_path.strip()
+    if candidate.startswith("file:"):
+        # URI filename: drop the scheme and any query so that
+        # ``file::memory:?cache=shared`` reduces to the bare ``:memory:`` name.
+        candidate = candidate[len("file:"):].split("?", 1)[0]
+    return candidate == ":memory:"
+
+
 def _connect(db_path: str) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path, timeout=30)
     conn.execute("CREATE TABLE IF NOT EXISTS service_settings (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT)")
@@ -244,14 +259,19 @@ def run(db_path: str, repo_root: str, open_issue: Callable[[str, str], None],
         now: datetime | None = None, runners: dict[str, Callable[[str, str], str]] | None = None) -> str | None:
     """Once a week: one open review, reported as an issue. A notification line, or ``None``.
 
-    #1131: refuses ``:memory:`` databases outright - a review spends a real
+    #1131: refuses in-memory databases outright - a review spends a real
     model call and opens a GitHub issue, and an in-memory database has no
     operating history to review. The tick wrapper guards too, but this entry
     point must be safe when called directly.
+
+    #1150: ``last_at`` is written only when a report was actually published.
+    A week in which every reviewer is skipped (cooldown), fails or returns an
+    empty report is not consumed - the next tick retries instead of waiting
+    another 7 days for a report that never happened.
     """
     if not enabled():
         return None
-    if db_path == ":memory:":
+    if _is_in_memory(db_path):
         return None
     now = now or datetime.now(timezone.utc)
     if not due(db_path, now):
@@ -259,8 +279,6 @@ def run(db_path: str, repo_root: str, open_issue: Callable[[str, str], None],
     runners = runners if runners is not None else default_runners(db_path)
     conn = _connect(db_path)
     try:
-        with conn:
-            _set(conn, LAST_AT, now.isoformat(), now)  # the week counts from this attempt
         last_model, last_report = _get(conn, LAST_MODEL), _get(conn, LAST_REPORT)
     finally:
         conn.close()
@@ -296,6 +314,10 @@ def run(db_path: str, repo_root: str, open_issue: Callable[[str, str], None],
         conn = _connect(db_path)
         try:
             with conn:
+                # #1150: the week counts only from a published report. An
+                # attempt whose reviewers are all skipped, fail or return
+                # empty writes nothing and is retried on the next tick.
+                _set(conn, LAST_AT, now.isoformat(), now)
                 _set(conn, LAST_MODEL, name, now)
                 _set(conn, LAST_REPORT, report[:6000], now)
         finally:

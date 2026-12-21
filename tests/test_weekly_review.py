@@ -76,14 +76,22 @@ class WeeklyReviewTests(unittest.TestCase):
         self.assertIn("LAST WEEK'S REPORT:\nBericht von codex", prompts["claude"])
         self.assertIn("read files", prompts["claude"])
 
-    def test_azure_stands_in_and_a_total_failure_is_reported_once(self):
+    def test_azure_stands_in_and_a_total_failure_does_not_consume_the_week(self):
         def down(prompt, root):
             raise RuntimeError("limit")
         line = self.run_review({"codex": down, "claude": down, "azure": lambda p, r: "Nur Startpaket"})
         self.assertIn("by azure", line)
+        # #1150: a week in which every reviewer fails is not consumed - the
+        # next attempt retries instead of waiting another 7 days.
         failed = self.run_review({"codex": down}, NOW + timedelta(days=7))
         self.assertIn("Weekly review failed: codex: limit", failed)
-        self.assertIsNone(self.run_review({"codex": down}, NOW + timedelta(days=7, hours=1)))
+        retry = self.run_review({"codex": down}, NOW + timedelta(days=7, hours=1))
+        self.assertIn("Weekly review failed: codex: limit", retry)
+        # A later success counts the week from its publication, not from the
+        # failed attempts.
+        ok = self.run_review({"codex": lambda p, r: "Bericht"}, NOW + timedelta(days=7, hours=2))
+        self.assertIn("by codex", ok)
+        self.assertIsNone(self.run_review({"codex": down}, NOW + timedelta(days=14, hours=1)))
 
     def test_switched_off_does_nothing(self):
         with mock.patch.dict(os.environ, {"NEXUS_WEEKLY_REVIEW": "0"}):
