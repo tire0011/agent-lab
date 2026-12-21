@@ -13,7 +13,9 @@ or the names passed with ``--models``) it:
 
 1. checks MemAvailable from ``/proc/meminfo`` against the file size plus 1 GiB
    and records ``skipped_memory`` without starting anything when there is not
-   enough room;
+   enough room - and fails closed with an ``error`` row, still starting
+   nothing, when MemAvailable cannot be determined at all (unreadable or
+   malformed ``meminfo``);
 2. starts one **isolated** ``llama-server`` for that model on a free loopback
    port (never 8080, never via ``nexus-llama-model`` or the production start
    script) with the same CTX/THREADS as ``/etc/agent-lab/llama.env`` (read
@@ -27,6 +29,17 @@ or the names passed with ``--models``) it:
    with the replay settings - and writes one ``local_model_bakeoffs`` row per
    model: ``status='speed_only'``, ``hunks_total=0``, the prompt/output tok/s
    and a ``details_json`` with both verdicts and the model file size.
+
+An incomplete benchmark is never recorded as a successful measurement:
+``bench_local_speed.bench`` aggregates its rates over the successful prompts
+only, so a report with a nonzero ``summary.all.failed`` count (or no usable
+failure count at all) yields an ``error`` row with the per-prompt diagnostics
+and no verdicts, not a ``speed_only`` admission.
+
+Every server is terminated **and reaped** before the next model starts. When
+termination cannot be confirmed (:class:`ServerCleanupError`) the run aborts:
+every remaining model gets an ``error`` row and no further server is launched,
+so two servers can never overlap.
 
 The ``local_model_bakeoffs.status`` column has no CHECK constraint (neither in
 the #690 original nor now), so ``speed_only``/``skipped_memory`` need no
@@ -128,6 +141,38 @@ def replay_settings() -> dict[str, Any]:
 # ---- isolated llama-server -------------------------------------------------
 
 
+class ServerCleanupError(RuntimeError):
+    """An isolated server could not be confirmed dead.
+
+    One-server-at-a-time depends on every server being reaped before the next
+    one starts, so this error aborts the run instead of risking an overlap.
+    """
+
+
+def _terminate_and_reap(proc: Any, *, what: str) -> None:
+    """Terminate *proc* and confirm it exited.
+
+    Raises :class:`ServerCleanupError` when the process is still alive after
+    terminate and kill; the caller must then start no further server.
+    """
+    if proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=10)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    proc.kill()
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired as exc:
+        raise ServerCleanupError(
+            f"{what} (pid {getattr(proc, 'pid', '?')}) did not exit within 10s of "
+            "terminate or 10s of kill; whether it is still alive is unknown, so "
+            "no further server may be started") from exc
+
+
 class ServerHandle:
     """A running isolated llama-server; :meth:`stop` always terminates it."""
 
@@ -135,18 +180,12 @@ class ServerHandle:
         self._process = process
 
     def stop(self) -> None:
-        proc = self._process
-        if proc.poll() is not None:
-            return
-        proc.terminate()
-        try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            try:
-                proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                pass
+        """Terminate the server and confirm it exited.
+
+        Raises :class:`ServerCleanupError` when termination cannot be
+        confirmed; the caller must then launch no further server.
+        """
+        _terminate_and_reap(self._process, what="isolated llama-server")
 
 
 def start_isolated_server(argv: list[str], *, url: str, ready_timeout: float = 180.0,
@@ -155,7 +194,8 @@ def start_isolated_server(argv: list[str], *, url: str, ready_timeout: float = 1
 
     The caller owns the returned handle and must :meth:`ServerHandle.stop` it.
     Raises when the server exits early or never becomes ready; the process is
-    killed first either way.
+    terminated and reaped first either way, and :class:`ServerCleanupError`
+    propagates when that cannot be confirmed.
     """
     proc = popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
@@ -173,14 +213,10 @@ def start_isolated_server(argv: list[str], *, url: str, ready_timeout: float = 1
                 time.sleep(0.5)
         raise TimeoutError(f"llama-server did not answer {url}/health within {ready_timeout:g}s")
     except BaseException:
-        try:
-            proc.kill()
-        except OSError:
-            pass
-        try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            pass
+        # The server never became ready (or the wait was interrupted):
+        # terminate and reap it before the error propagates, so the next model
+        # can never overlap with it.
+        _terminate_and_reap(proc, what="llama-server that never became ready")
         raise
 
 
@@ -270,73 +306,116 @@ def probe_model(model_path: Path, *, ctx: int, threads: int, server_bin: str,
                 replay: dict[str, Any]) -> dict[str, Any]:
     """Measure one model on an isolated server; returns the row fields (no DB).
 
-    The server is always stopped again - also when the launcher or the bench
-    raises - before this returns, so the next model never overlaps with it.
+    The server is always stopped and reaped again - also when the launcher or
+    the bench raises - before this returns, so the next model never overlaps
+    with it. A row with ``cleanup_failed=True`` means termination could not be
+    confirmed: the caller must launch no further server. Nothing is recorded
+    as a successful measurement unless the bench provably completed (zero
+    failed prompts) and produced usable rates.
     """
     row: dict[str, Any] = {"model": model_path.name}
     details: dict[str, Any] = {"model_path": str(model_path)}
+
+    def finish(status: str, error: str | None = None, **extra: Any) -> dict[str, Any]:
+        row.update(status=status, **extra)
+        if error:
+            row["error"] = error[:1000]
+        row["details"] = details
+        return row
+
     try:
         size = model_path.stat().st_size
     except OSError as exc:
-        row.update(status="error", error=f"model file unreadable: {exc}"[:1000])
-        row["details"] = details
-        return row
+        return finish("error", f"model file unreadable: {exc}")
     details["model_file_bytes"] = size
     available = mem_available_bytes(meminfo_path)
     details["mem_available_bytes"] = available
-    if available is not None and available < size + MEM_HEADROOM_BYTES:
+    if available is None:
+        # Fail closed: without a MemAvailable reading the memory guard cannot
+        # be evaluated, so the server is never started.
+        return finish("error",
+                      f"MemAvailable could not be determined from {meminfo_path}; "
+                      "the server was not started (fail closed)")
+    if available < size + MEM_HEADROOM_BYTES:
         details["required_bytes"] = size + MEM_HEADROOM_BYTES
-        row.update(status="skipped_memory",
-                   error=(f"MemAvailable {available} bytes does not cover the model "
-                          f"({size} bytes) plus 1 GiB headroom; the server was not started")[:1000])
-        row["details"] = details
-        return row
+        return finish("skipped_memory",
+                      f"MemAvailable {available} bytes does not cover the model "
+                      f"({size} bytes) plus 1 GiB headroom; the server was not started")
     port = port_picker()
     if port == LIVE_PORT or not 1 <= port <= 65535:
-        row.update(status="error",
-                   error=f"refusing port {port}: the live llama-server port {LIVE_PORT} "
-                         "is never used (#987)"[:1000])
-        row["details"] = details
-        return row
+        return finish("error",
+                      f"refusing port {port}: the live llama-server port {LIVE_PORT} "
+                      "is never used (#987)")
     url = f"http://127.0.0.1:{port}"
     argv = server_argv(server_bin, model_path, port=port, ctx=ctx, threads=threads)
     details.update(port=port, url=url, ctx=ctx, threads=threads, argv=argv)
     handle = None
+    speed: Any = None
+    failure: str | None = None
+    cleanup_failed = False
     try:
         handle = launcher(argv, url=url)
         speed = bench_fn(url, seed=seed, timeout=bench_timeout)
     except Exception as exc:  # noqa: BLE001 - one failed model must not stop the others
-        row.update(status="error", error=f"{type(exc).__name__}: {exc}"[:1000])
-        row["details"] = details
-        return row
+        failure = f"{type(exc).__name__}: {exc}"
+        cleanup_failed = isinstance(exc, ServerCleanupError)
     finally:
         if handle is not None:
-            handle.stop()
+            try:
+                handle.stop()
+            except ServerCleanupError as exc:
+                cleanup_failed = True
+                failure = (f"{failure}; " if failure else "") + f"server cleanup failed: {exc}"
+    if cleanup_failed:
+        # The server may still be alive: the caller must not start the next one.
+        details["cleanup_failed"] = True
+        return finish("error", failure or "server cleanup could not be confirmed",
+                      cleanup_failed=True)
+    if failure is not None:
+        return finish("error", failure)
+    if not isinstance(speed, dict):
+        return finish("error", f"benchmark returned no report ({type(speed).__name__})")
     summary = (speed.get("summary") or {}).get("all") or {}
-    prompt_tps = summary.get("prompt_tokens_per_second")
-    gen_tps = summary.get("output_tokens_per_second")
     details["speed"] = speed
     details["seed"] = seed
     details["bench_timeout_seconds"] = bench_timeout
     details["settings"] = {"local_draft": draft, "replay": replay}
+    prompt_tps = summary.get("prompt_tokens_per_second")
+    gen_tps = summary.get("output_tokens_per_second")
+    rates = {
+        "prompt_tokens_per_second": prompt_tps if _number(prompt_tps) else None,
+        "output_tokens_per_second": gen_tps if _number(gen_tps) else None,
+        "seconds": summary.get("wall_seconds") if _number(summary.get("wall_seconds")) else 0,
+    }
+    failed = summary.get("failed")
+    if not _number(failed):
+        # Without a failure count the bench cannot prove it measured every
+        # prompt, so its rates are not an admission measurement.
+        return finish("error",
+                      "benchmark summary has no usable failure count; the "
+                      "measurement cannot be proven complete", **rates)
+    if failed > 0:
+        # bench_local_speed aggregates rates over the successful prompts only;
+        # positive rates from a partial run must not read as an admission.
+        details["incomplete"] = True
+        details["bench_errors"] = [
+            {"name": result.get("name"), "error": result.get("error")}
+            for result in speed.get("results") or []
+            if isinstance(result, dict) and result.get("error")
+        ]
+        return finish("error",
+                      f"benchmark incomplete: {failed} of {summary.get('prompts')} prompts "
+                      "failed; the rates of the remaining prompts are not an "
+                      "admission measurement", **rates)
+    if not (_number(prompt_tps) and prompt_tps > 0 and _number(gen_tps) and gen_tps > 0):
+        return finish("error", "benchmark produced no usable prompt/output rate", **rates)
     details["verdicts"] = {
         "local_draft": admission_verdict(prompt_tps, gen_tps, timeout=draft["timeout"],
                                          max_output_tokens=draft["max_output_tokens"]),
         "replay": admission_verdict(prompt_tps, gen_tps, timeout=replay["timeout"],
                                     max_output_tokens=replay["max_output_tokens"]),
     }
-    row.update(
-        prompt_tokens_per_second=prompt_tps if _number(prompt_tps) else None,
-        output_tokens_per_second=gen_tps if _number(gen_tps) else None,
-        seconds=summary.get("wall_seconds") if _number(summary.get("wall_seconds")) else 0,
-    )
-    if not (_number(prompt_tps) and prompt_tps > 0 and _number(gen_tps) and gen_tps > 0):
-        row.update(status="error",
-                   error="benchmark produced no usable prompt/output rate"[:1000])
-    else:
-        row["status"] = "speed_only"
-    row["details"] = details
-    return row
+    return finish("speed_only", **rates)
 
 
 def run_probe(models: list[Path], *, db_path: str = DEFAULT_DB_PATH,
@@ -353,6 +432,10 @@ def run_probe(models: list[Path], *, db_path: str = DEFAULT_DB_PATH,
     *launcher*, *bench_fn* and *port_picker* are injectable so tests can run
     the whole flow without a real server. *draft*/*replay* default to
     :func:`draft_settings`/:func:`replay_settings`.
+
+    When a server cannot be confirmed stopped, or the probe of a model crashes
+    with a server possibly still alive, the run aborts: every remaining model
+    gets an ``error`` row and no further server is launched.
     """
     conf = read_llama_env(conf_path)
     ctx = _positive_int(conf, "CTX", DEFAULT_CTX)
@@ -365,14 +448,42 @@ def run_probe(models: list[Path], *, db_path: str = DEFAULT_DB_PATH,
     created_at = created_at or datetime.now(timezone.utc).isoformat()
     conn = init_db(db_path)
     rows: list[dict[str, Any]] = []
+    abort_reason: str | None = None
     try:
         for model_path in models:
-            measured = probe_model(
-                model_path, ctx=ctx, threads=threads, server_bin=server_bin,
-                launcher=launcher, bench_fn=bench_fn, port_picker=port_picker,
-                seed=seed, bench_timeout=bench_timeout, meminfo_path=meminfo_path,
-                draft=draft, replay=replay,
-            )
+            if abort_reason is not None:
+                # A previous server could not be confirmed dead (or its probe
+                # crashed): fail closed and start nothing further.
+                measured = {
+                    "model": model_path.name,
+                    "status": "error",
+                    "error": f"not probed: {abort_reason}"[:1000],
+                    "details": {"model_path": str(model_path), "aborted": True},
+                }
+            else:
+                try:
+                    measured = probe_model(
+                        model_path, ctx=ctx, threads=threads, server_bin=server_bin,
+                        launcher=launcher, bench_fn=bench_fn, port_picker=port_picker,
+                        seed=seed, bench_timeout=bench_timeout, meminfo_path=meminfo_path,
+                        draft=draft, replay=replay,
+                    )
+                except Exception as exc:  # noqa: BLE001 - fail closed, see below
+                    # An exception escaped probe_model, so the state of any
+                    # server it started is unknown: record the failure and
+                    # start no further server.
+                    abort_reason = (f"the probe of {model_path.name} crashed "
+                                    f"({type(exc).__name__}: {exc}); "
+                                    "no further server is started")
+                    measured = {
+                        "model": model_path.name,
+                        "status": "error",
+                        "error": f"probe crashed: {type(exc).__name__}: {exc}"[:1000],
+                        "details": {"model_path": str(model_path)},
+                    }
+                if measured.pop("cleanup_failed", False):
+                    abort_reason = (f"the isolated server for {model_path.name} could not "
+                                    "be confirmed stopped; no further server is started")
             details = measured.pop("details", None)
             row = {
                 "run_id": run_id,

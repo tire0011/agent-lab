@@ -6,6 +6,18 @@ with a fake server launcher and a fake bench: one ``speed_only`` row per model,
 ``skipped_memory`` without ever launching, the server always stopped (also when
 the bench raises), and the live port 8080 / ``nexus-llama-model`` never used.
 No real server is started.
+
+Review follow-ups for experiment 07da8eca, also covered here:
+
+- the memory guard fails closed: when MemAvailable cannot be determined the
+  server is never launched and the row is an ``error``;
+- an incomplete benchmark (nonzero ``summary.all.failed``, or no usable
+  failure count) is never recorded as a successful admission measurement;
+- server termination must be confirmed: when a server survives terminate and
+  kill, :class:`ServerCleanupError` aborts the run and no further server is
+  launched;
+- interruption, a halfway crash and running the probe twice leave consistent
+  rows behind.
 """
 
 from __future__ import annotations
@@ -13,6 +25,8 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import socket
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -90,6 +104,38 @@ class _FakeHandle:
         self.stopped = True
 
 
+class _UnstoppableHandle:
+    """A handle whose server survives terminate and kill (review finding 3)."""
+
+    def __init__(self) -> None:
+        self.stop_calls = 0
+
+    def stop(self) -> None:
+        self.stop_calls += 1
+        raise probe.ServerCleanupError("did not exit within 10s of kill")
+
+
+class _FakeProc:
+    """A subprocess stand-in that never exits, however often it is killed."""
+
+    def __init__(self) -> None:
+        self.terminated = 0
+        self.killed = 0
+        self.pid = 4242
+
+    def poll(self):
+        return None
+
+    def terminate(self) -> None:
+        self.terminated += 1
+
+    def kill(self) -> None:
+        self.killed += 1
+
+    def wait(self, timeout=None):
+        raise subprocess.TimeoutExpired(cmd="llama-server", timeout=timeout)
+
+
 class _FakeLauncher:
     """Records every argv/url it is called with; returns stoppable handles."""
 
@@ -139,17 +185,18 @@ class ProbeTests(unittest.TestCase):
         init_db(self.db).close()
         self.launcher = _FakeLauncher()
 
-    def run_probe(self, models=None, bench_fn=None, meminfo=None,
+    def run_probe(self, models=None, bench_fn=None, meminfo=None, launcher=None,
                  port_picker=lambda: 8123, **kwargs):
+        kwargs.setdefault("run_id", "test-run")
+        kwargs.setdefault("created_at", "2026-01-01T00:00:00+00:00")
         return probe.run_probe(
             models if models is not None else [self.model_a, self.model_b],
             db_path=self.db, conf_path=self.conf,
             meminfo_path=meminfo or self.meminfo,
-            server_bin="llama-server", launcher=self.launcher,
+            server_bin="llama-server", launcher=launcher or self.launcher,
             bench_fn=bench_fn or _fake_bench(40.0, 8.0),
             port_picker=port_picker,
             draft=DRAFT, replay=REPLAY,
-            run_id="test-run", created_at="2026-01-01T00:00:00+00:00",
             **kwargs,
         )
 
@@ -252,6 +299,221 @@ class ProbeTests(unittest.TestCase):
         empty.mkdir()
         self.assertEqual(2, probe.main(["--model-dir", str(empty),
                                         "--db-path", self.db]))
+
+    # ---- review follow-ups (experiment 07da8eca) ---------------------------
+
+    def test_unknown_memory_fails_closed_without_launching(self):
+        """MemAvailable unreadable/malformed/absent: error row, never launch."""
+        malformed = self.root / "meminfo-malformed"
+        malformed.write_text("MemTotal: 16000000 kB\nMemAvailable: lots kB\n")
+        no_available = self.root / "meminfo-no-available"
+        no_available.write_text("MemTotal: 16000000 kB\nMemFree: 100 kB\n")
+        cases = {
+            "missing": self.root / "does-not-exist",
+            "malformed": malformed,
+            "no_memavailable": no_available,
+        }
+        for name, path in cases.items():
+            with self.subTest(case=name):
+                launcher = _FakeLauncher()
+                rows = self.run_probe(meminfo=path, launcher=launcher,
+                                      run_id=f"test-mem-{name}")
+                self.assertEqual(["error", "error"], [row["status"] for row in rows])
+                for row in rows:
+                    self.assertIn("MemAvailable", row["error"])
+                    self.assertIn("fail closed", row["error"])
+                self.assertEqual([], launcher.calls)
+                stored = [r for r in list_bakeoffs(10, db_path=self.db)
+                          if r["run_id"] == f"test-mem-{name}"]
+                self.assertEqual(2, len(stored))
+                self.assertTrue(all(r["status"] == "error" for r in stored))
+                self.assertTrue(all(r["details"]["mem_available_bytes"] is None
+                                     for r in stored))
+
+    def test_partial_bench_failure_is_an_error_not_an_admission(self):
+        """Positive rates with failed prompts: error row, no verdicts."""
+        def partial(url, *, seed, timeout, **_kwargs):
+            return {
+                "url": url, "seed": seed,
+                "results": [
+                    {"name": "task-1", "kind": "issue"},
+                    {"name": "task-2", "kind": "issue", "error": "URLError: timed out"},
+                    {"name": "task-3", "kind": "edit", "error": "response without timings"},
+                ],
+                "summary": {
+                    "all": {"prompts": 3, "failed": 2,
+                            "prompt_tokens_per_second": 40.0,
+                            "output_tokens_per_second": 8.0,
+                            "wall_seconds": 12.5},
+                    "edit": {},
+                },
+            }
+
+        rows = self.run_probe(bench_fn=partial)
+        self.assertEqual(["error", "error"], [row["status"] for row in rows])
+        for row in rows:
+            self.assertIn("incomplete", row["error"])
+            # The measured rates are kept as diagnostics ...
+            self.assertEqual(40.0, row["prompt_tokens_per_second"])
+            self.assertEqual(8.0, row["output_tokens_per_second"])
+        stored = list_bakeoffs(10, db_path=self.db)
+        self.assertEqual(2, len(stored))
+        for row in stored:
+            self.assertEqual("error", row["status"])
+            details = row["details"]
+            # ... but no admission verdict is computed from a partial run.
+            self.assertNotIn("verdicts", details)
+            self.assertTrue(details["incomplete"])
+            self.assertEqual([{"name": "task-2", "error": "URLError: timed out"},
+                              {"name": "task-3", "error": "response without timings"}],
+                             details["bench_errors"])
+        # The servers still ran and were stopped.
+        self.assertEqual(2, len(self.launcher.calls))
+        self.assertTrue(all(handle.stopped for handle in self.launcher.handles))
+
+    def test_bench_without_a_failure_count_is_an_error(self):
+        def no_count(url, *, seed, timeout, **_kwargs):
+            return {
+                "url": url, "seed": seed,
+                "summary": {"all": {"prompt_tokens_per_second": 40.0,
+                                    "output_tokens_per_second": 8.0,
+                                    "wall_seconds": 1.0},
+                            "edit": {}},
+            }
+
+        rows = self.run_probe(bench_fn=no_count)
+        self.assertEqual(["error", "error"], [row["status"] for row in rows])
+        self.assertIn("failure count", rows[0]["error"])
+        for row in list_bakeoffs(10, db_path=self.db):
+            self.assertEqual("error", row["status"])
+            self.assertNotIn("verdicts", row["details"])
+
+    def test_server_handle_stop_raises_when_the_process_survives_kill(self):
+        proc = _FakeProc()
+        handle = probe.ServerHandle(proc)
+        with self.assertRaises(probe.ServerCleanupError):
+            handle.stop()
+        self.assertEqual(1, proc.terminated)
+        self.assertEqual(1, proc.killed)
+
+    def test_start_isolated_server_raises_cleanup_error_when_process_survives(self):
+        proc = _FakeProc()
+
+        def fake_popen(argv, **_kwargs):
+            return proc
+
+        # A loopback port that is closed right now, so /health never answers.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = int(sock.getsockname()[1])
+        with self.assertRaises(probe.ServerCleanupError):
+            probe.start_isolated_server(
+                ["llama-server", "--port", str(port)],
+                url=f"http://127.0.0.1:{port}", ready_timeout=0.05, popen=fake_popen)
+        self.assertEqual(1, proc.terminated)
+        self.assertEqual(1, proc.killed)
+
+    def test_unconfirmed_server_stop_aborts_the_run(self):
+        class Launcher:
+            def __init__(self) -> None:
+                self.calls: list[tuple[list[str], str]] = []
+                self.handles: list[_UnstoppableHandle] = []
+
+            def __call__(self, argv, *, url):
+                self.calls.append((list(argv), url))
+                handle = _UnstoppableHandle()
+                self.handles.append(handle)
+                return handle
+
+        launcher = Launcher()
+        rows = self.run_probe(launcher=launcher)
+        # The first model's server could not be confirmed dead: error row with
+        # the cleanup diagnostics, and the second model is never launched.
+        self.assertEqual(1, len(launcher.calls))
+        self.assertEqual(1, launcher.handles[0].stop_calls)
+        self.assertEqual(["error", "error"], [row["status"] for row in rows])
+        self.assertIn("cleanup", rows[0]["error"])
+        self.assertIn("not probed", rows[1]["error"])
+        by_model = {row["model"]: row for row in list_bakeoffs(10, db_path=self.db)}
+        self.assertTrue(by_model["a.gguf"]["details"]["cleanup_failed"])
+        self.assertTrue(by_model["b.gguf"]["details"]["aborted"])
+
+    def test_launcher_cleanup_failure_aborts_the_run(self):
+        """start_isolated_server itself failing to reap: no further launch."""
+        class CleanupFailLauncher:
+            def __init__(self) -> None:
+                self.calls: list[tuple[list[str], str]] = []
+
+            def __call__(self, argv, *, url):
+                self.calls.append((list(argv), url))
+                raise probe.ServerCleanupError(
+                    "llama-server that never became ready did not exit after kill")
+
+        launcher = CleanupFailLauncher()
+        rows = self.run_probe(launcher=launcher)
+        self.assertEqual(1, len(launcher.calls))
+        self.assertEqual(["error", "error"], [row["status"] for row in rows])
+        self.assertIn("not probed", rows[1]["error"])
+
+    # ---- interruption, halfway crash, rerun --------------------------------
+
+    def test_interrupt_stops_the_server_and_keeps_already_written_rows(self):
+        calls = {"n": 0}
+        good = _fake_bench(40.0, 8.0)
+
+        def interrupting(url, *, seed, timeout, **_kwargs):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise KeyboardInterrupt
+            return good(url, seed=seed, timeout=timeout)
+
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_probe(bench_fn=interrupting)
+        # Both launched servers were stopped, and the first model's row survived.
+        self.assertEqual(2, len(self.launcher.calls))
+        self.assertTrue(all(handle.stopped for handle in self.launcher.handles))
+        stored = list_bakeoffs(10, db_path=self.db)
+        self.assertEqual(1, len(stored))
+        self.assertEqual("a.gguf", stored[0]["model"])
+        self.assertEqual("speed_only", stored[0]["status"])
+
+    def test_launcher_failure_on_one_model_does_not_stop_the_others(self):
+        model_c = self.models_dir / "c.gguf"
+        model_c.write_bytes(b"c" * 1024)
+
+        class FlakyLauncher:
+            def __init__(self, inner) -> None:
+                self.inner = inner
+                self.calls: list[tuple[list[str], str]] = []
+
+            def __call__(self, argv, *, url):
+                self.calls.append((list(argv), url))
+                if len(self.calls) == 2:
+                    raise RuntimeError("exec failed")
+                return self.inner(argv, url=url)
+
+        flaky = FlakyLauncher(self.launcher)
+        rows = self.run_probe(models=[self.model_a, self.model_b, model_c],
+                              launcher=flaky)
+        self.assertEqual(["speed_only", "error", "speed_only"],
+                         [row["status"] for row in rows])
+        self.assertIn("exec failed", rows[1]["error"])
+        self.assertEqual(3, len(flaky.calls))
+        # Only the two servers that started exist, and both were stopped.
+        self.assertEqual(2, len(self.launcher.handles))
+        self.assertTrue(all(handle.stopped for handle in self.launcher.handles))
+
+    def test_running_twice_writes_two_complete_runs(self):
+        self.run_probe(run_id="run-1")
+        self.run_probe(run_id="run-2")
+        stored = list_bakeoffs(10, db_path=self.db)
+        self.assertEqual(4, len(stored))
+        self.assertEqual({"run-1", "run-2"}, {row["run_id"] for row in stored})
+        for row in stored:
+            self.assertEqual("speed_only", row["status"])
+        # Each run launched and stopped its own two servers.
+        self.assertEqual(4, len(self.launcher.calls))
+        self.assertTrue(all(handle.stopped for handle in self.launcher.handles))
 
 
 if __name__ == "__main__":
