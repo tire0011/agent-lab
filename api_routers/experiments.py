@@ -14,7 +14,15 @@ from models import (
     PublicExperimentSummary,
     ReflectionsResponse,
 )
-from modules import experiment_lessons, experiment_reflection, local_draft, local_shadow_replay, planner_shadow, review_size_stats
+from modules import (
+    experiment_lessons,
+    experiment_reflection,
+    local_draft,
+    local_shadow_replay,
+    measurement_health,
+    planner_shadow,
+    review_size_stats,
+)
 from modules.experiment_adoption_service import ExperimentAdoptionService
 from modules.experiment_service import ExperimentService
 
@@ -112,6 +120,20 @@ def _reflection_db_path(service: ExperimentService) -> str:
     return str(getattr(service, "db_path", api.DEFAULT_DB_PATH))
 
 
+def _reason_kind(reason: str | None) -> str:
+    """The ``reasons`` summary bucket of a stored draft reason (#1157).
+
+    ``local_too_slow`` / ``context_too_small`` for an admission refusal (with
+    or without its text after the kind), ``none`` when no reason is stored and
+    ``other`` for anything else (e.g. ``deadline``).
+    """
+    if not reason:
+        return "none"
+    from modules.local_coding_worker import local_not_called_reason
+
+    return local_not_called_reason(str(reason)) or "other"
+
+
 def _reflection_payload(stored: dict) -> ExperimentReflection:
     payload = dict(stored)
     if payload.get("error"):
@@ -206,11 +228,25 @@ def list_local_drafts(
     limit: int = Query(default=LOCAL_DRAFTS_DEFAULT_LIMIT, ge=LIMIT_MIN, le=LOCAL_DRAFTS_MAX_LIMIT),
     service: ExperimentService = Depends(get_experiment_service),
 ) -> LocalDraftsResponse:
-    """Free local drafts of open issues made on budget-exhausted ticks, newest first (#815)."""
+    """Free local drafts of open issues made on budget-exhausted ticks, newest first (#815).
+
+    Each row carries its stored ``reason`` (redacted like the planner_shadow
+    errors) plus the admission numbers parsed out of the refusal text, and
+    ``reasons`` counts the returned rows per reason kind (#1157).
+    """
     api.authorize(x_api_key)
     rows = local_draft.list_drafts(limit, db_path=_reflection_db_path(service))
-    drafts = [LocalDraft(**row) for row in rows]
-    return LocalDraftsResponse(count=len(drafts), drafts=drafts)
+    drafts = []
+    reasons: dict[str, int] = {}
+    for row in rows:
+        reason = row.get("reason")
+        row.update(measurement_health.parse_refusal_numbers(reason))
+        if reason:
+            row["reason"] = redaction.redact(str(reason))
+        drafts.append(LocalDraft(**row))
+        kind = _reason_kind(reason)
+        reasons[kind] = reasons.get(kind, 0) + 1
+    return LocalDraftsResponse(count=len(drafts), drafts=drafts, reasons=reasons)
 
 
 @router.get("/planner/shadow")
