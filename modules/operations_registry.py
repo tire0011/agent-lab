@@ -928,6 +928,7 @@ class OperationsRegistry:
             f"draft issue #{row['issue']} @ {str(row['main_sha'])[:12]}: {row['outcome']}, "
             f"{float(row['seconds'] or 0):.0f}s, {len(row.get('changed_files') or [])} file(s), "
             f"{len(row.get('test_ids') or [])} test(s)"
+            + (f", reason {row['reason']}" if row.get("reason") else "")
             + (f", diff {row['diff_path']}" if row.get("diff_path") else "")
             for row in rows
         ]

@@ -42,6 +42,9 @@ rebase is dropped and logged) - and returns a
 result, so the paid coder fixes or finishes the draft instead of starting from
 zero.
 
+Drafts use a dedicated local client. The nullable reason distinguishes admission
+refusals from deadlines without changing the too_slow outcome (#1138).
+
 Everything is behind the flag ``NEXUS_LOCAL_DRAFTS`` (``0`` disables all of
 it).
 """
@@ -99,6 +102,9 @@ OUTCOME_ERROR = "error"
 # Only these outcomes are worth handing to a paid start: a draft that produced a
 # diff and a test verdict the paid coder can build on.
 HANDOVER_OUTCOMES = (OUTCOME_APPLIED_TESTS_PASS, OUTCOME_APPLIED_TESTS_FAIL)
+
+# Why the local model never produced a draft (#1138), stored in ``reason``.
+REASON_DEADLINE = "deadline"
 
 # Process-local fast path on top of the database claim: never more than one
 # llama job from drafts in this process, even before the claim round-trip.
@@ -408,6 +414,8 @@ def _default_worker_factory(client: Any) -> Any:
     from modules.local_coding_worker import LocalCodingWorker
 
     return LocalCodingWorker(
+        # Reserve a compact patch in n_ctx instead of the usual 4096 tokens.
+        max_tokens=1024, patch_rounds=1,
         client=client, split_tasks=False, planner=_no_free_tier, test_first=True, samples=1,
     )
 
@@ -422,15 +430,18 @@ class _DraftLogger:
 
 
 def _classify_outcome(result: Any, worker: Any, changed: list[str], *,
-                      deadline_exceeded: bool = False) -> tuple[str, tuple[str, ...]]:
-    """Map a finished worker run to a terminal outcome and the test ids.
+                      deadline_exceeded: bool = False) -> tuple[str, tuple[str, ...], str | None]:
+    """Map a finished worker run to a terminal outcome, the test ids and the reason.
 
     An empty outcome means the test run decides between ``applied_tests_pass``
     and ``applied_tests_fail``. Only changes outside the generated test file
     count as an applied implementation: the worker installs its test-first file
     before coding and rolls back rejected patches, so an exhausted attempt can
     leave only the generated test behind - that is ``no_diff``, not a failing
-    patch.
+    patch. The reason is set only for ``too_slow``: ``deadline`` when the run
+    crossed its budget (or timed out), otherwise the admission refusal
+    (``local_too_slow`` / ``context_too_small``) that kept the local model from
+    being called at all (#1138).
     """
     from modules.local_coding_worker import local_not_called_reason
     from modules.no_changes_cause import EDIT_FORMAT, classify
@@ -442,13 +453,23 @@ def _classify_outcome(result: Any, worker: Any, changed: list[str], *,
     generated_file = getattr(worker, "generated_test_file", None)
     generated = {str(generated_file)} if generated_file else set()
     implementation_changed = [path for path in changed if path not in generated]
-    if deadline_exceeded or local_not_called_reason(error) or getattr(result, "timed_out", False):
-        return OUTCOME_TOO_SLOW, tests
+    # A patch call stopped early by llama.cpp is recorded on the sample
+    # even when the worker returns an ordinary failed result.
+    model_timeout = any(
+        sample.get("outcome") == "model_timeout"
+        for stats in getattr(worker, "last_sample_stats", ())
+        for sample in stats.samples
+    )
+    if deadline_exceeded or getattr(result, "timed_out", False) or model_timeout:
+        return OUTCOME_TOO_SLOW, tests, REASON_DEADLINE
+    not_called = local_not_called_reason(error)
+    if not_called:
+        return OUTCOME_TOO_SLOW, tests, not_called
     if error and classify(error, []) == EDIT_FORMAT:
-        return OUTCOME_EDIT_FORMAT, tests
+        return OUTCOME_EDIT_FORMAT, tests, None
     if not implementation_changed:
-        return OUTCOME_NO_DIFF, tests
-    return "", tests
+        return OUTCOME_NO_DIFF, tests, None
+    return "", tests, None
 
 
 # ---- atomic claim / single-flight ---------------------------------------------
@@ -625,15 +646,16 @@ def _set_worktree(conn: sqlite3.Connection, issue: int, main_sha: str, token: st
 
 def _finalize(conn: sqlite3.Connection, *, issue: int, main_sha: str, token: str,
               outcome: str, changed: list[str], seconds: float, tests: tuple[str, ...],
-              diff_path: str | None) -> None:
+              diff_path: str | None, reason: str | None = None) -> None:
     """Write the terminal outcome - only on the row this attempt owns."""
     conn.execute(
         "UPDATE local_drafts SET outcome = ?, changed_files_json = ?, seconds = ?, "
-        "test_ids_json = ?, diff_path = ?, finished_at = ?, claim_token = NULL, "
+        "test_ids_json = ?, diff_path = ?, reason = ?, "
+        "finished_at = ?, claim_token = NULL, "
         "lease_expires_at = NULL, worktree_path = NULL "
-        "WHERE issue = ? AND main_sha = ? AND claim_token = ?",
+        "WHERE issue = ? AND main_sha = ? AND claim_token = ? AND outcome = ?",
         (outcome, json.dumps(changed), seconds, json.dumps(list(tests)), diff_path,
-         _iso(_utcnow()), issue, main_sha, token),
+         reason, _iso(_utcnow()), issue, main_sha, token, OUTCOME_RUNNING),
     )
 
 
@@ -669,7 +691,7 @@ def _run_draft(*, issue: int, title: str, body: str, main_sha: str, db_path: str
         )
         changed = _changed_paths(worktree)
         remaining = deadline - time.monotonic()
-        outcome, tests = _classify_outcome(
+        outcome, tests, reason = _classify_outcome(
             result, worker, changed, deadline_exceeded=remaining <= 0,
         )
         diff_path: str | None = None
@@ -677,6 +699,7 @@ def _run_draft(*, issue: int, title: str, body: str, main_sha: str, db_path: str
             error, timed_out = _run_draft_tests(worktree, tests, remaining)
             if timed_out or deadline - time.monotonic() <= 0:
                 outcome = OUTCOME_TOO_SLOW
+                reason = REASON_DEADLINE
             else:
                 outcome = OUTCOME_APPLIED_TESTS_PASS if error is None else OUTCOME_APPLIED_TESTS_FAIL
         if outcome in HANDOVER_OUTCOMES:
@@ -690,7 +713,8 @@ def _run_draft(*, issue: int, title: str, body: str, main_sha: str, db_path: str
                 outcome = OUTCOME_NO_DIFF
         seconds = time.monotonic() - started
         _finalize(conn, issue=issue, main_sha=main_sha, token=claim_token, outcome=outcome,
-                  changed=changed, seconds=seconds, tests=tests, diff_path=diff_path)
+                  changed=changed, seconds=seconds, tests=tests, diff_path=diff_path,
+                  reason=reason)
         logger.info(
             "local_draft: issue #%s on %s ended %s in %.0fs (%d file(s), %d test(s))",
             issue, main_sha[:12], outcome, seconds, len(changed), len(tests),
@@ -749,11 +773,15 @@ def draft_next(candidate: Any, main_sha: str, db: Any, *, repo_root: str | None 
     started = False
     token: str | None = None
     try:
+        budget = draft_seconds_budget()
         if client is None:
             from modules.llama_cpp_client import LlamaCppClient
 
+            # At 3 tok/s admission budgets 40% of the client timeout for
+            # generation. 300s buys only 360 tokens. Give test generation
+            # and one patch up to 45% each, leaving room for verification.
             client = LlamaCppClient()
-        budget = draft_seconds_budget()
+            client.timeout = budget * 0.45
         conn = _connect_write(db_path)
         try:
             _ensure_table(conn)

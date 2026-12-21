@@ -472,6 +472,7 @@ def _migrate_local_drafts(conn: sqlite3.Connection) -> None:
             seconds REAL NOT NULL DEFAULT 0,
             test_ids_json TEXT NULL,
             diff_path TEXT NULL,
+            reason TEXT NULL,
             created_at TEXT NOT NULL,
             finished_at TEXT NULL,
             claim_token TEXT NULL,
@@ -487,9 +488,10 @@ def _migrate_local_drafts(conn: sqlite3.Connection) -> None:
             ON local_drafts(created_at DESC, id DESC);
         """
     )
-    # A database created by an earlier WIP of #815 may lack the claim columns.
+    # A database created by an earlier WIP of #815 may lack claim columns or the #1138 reason.
     existing = {row[1] for row in conn.execute("PRAGMA table_info(local_drafts)")}
     for name, decl in (
+        ("reason", "TEXT NULL"),
         ("claim_token", "TEXT NULL"),
         ("owner_host", "TEXT NULL"),
         ("owner_pid", "INTEGER NULL"),
