@@ -154,6 +154,41 @@ class Report:
         }
 
 
+# Outcomes that mean a draft produced a patch with a test verdict (#1138:
+# the share of drafts reaching applied_tests_* is the post-merge funnel
+# metric for whether local drafts ever produce something a paid start can
+# build on). Same tuple as modules/local_draft.HANDOVER_OUTCOMES, repeated
+# here so this module stays free of imports from the writer side.
+APPLIED_TESTS_OUTCOMES = ("applied_tests_pass", "applied_tests_fail")
+
+
+@dataclass(frozen=True)
+class DraftFunnelReport:
+    """Draft funnel for one time window (#1154): how many drafts reached
+    ``applied_tests_*`` and how many handovers were recorded."""
+
+    since: str
+    until: str
+    drafts_total: int
+    drafts_applied_tests: int
+    applied_tests_share: float | None
+    outcome_counts: dict[str, int]
+    handovers_total: int
+    handovers_in_window: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "since": self.since,
+            "until": self.until,
+            "drafts_total": self.drafts_total,
+            "drafts_applied_tests": self.drafts_applied_tests,
+            "applied_tests_share": self.applied_tests_share,
+            "outcome_counts": dict(self.outcome_counts),
+            "handovers_total": self.handovers_total,
+            "handovers_in_window": self.handovers_in_window,
+        }
+
+
 def _parse_moment(value: Any) -> datetime | None:
     """Parse *value* as an ISO timestamp; ``None`` when unparseable.
 
@@ -567,7 +602,89 @@ def measure(conn: sqlite3.Connection, since: Any, until: Any) -> Report:
     )
 
 
+def measure_draft_funnel(conn: sqlite3.Connection, since: Any, until: Any) -> DraftFunnelReport:
+    """Measure the draft funnel over the half-open window ``[since, until)`` (#1154).
+
+    *conn* is an open SQLite connection to the run store (a read-only
+    connection is fine). *since* and *until* are ISO timestamp strings or
+    :class:`datetime` objects (naive values count as UTC); the window applies
+    to ``created_at`` of ``local_drafts`` rows and ``local_draft_handovers``
+    rows.
+
+    Returns a :class:`DraftFunnelReport` with:
+
+    - ``drafts_total``: drafts created in the window (any outcome);
+    - ``drafts_applied_tests``: how many of them reached ``applied_tests_*``
+      (pass or fail - a patch with a test verdict);
+    - ``applied_tests_share``: ``drafts_applied_tests / drafts_total``,
+      ``None`` when no draft was created in the window;
+    - ``outcome_counts``: per-outcome draft counts in the window;
+    - ``handovers_total``: all ``local_draft_handovers`` rows (any time);
+    - ``handovers_in_window``: handover rows created in the window.
+
+    Pure and read-only: only SELECTs, no writes or commits, and the
+    connection is left exactly as it was found. Missing optional tables
+    (``local_drafts``, ``local_draft_handovers``) count as empty. A table
+    that EXISTS but cannot be queried (drifted schema, corruption) raises:
+    silently substituting empty results would produce a valid-looking but
+    wrong measurement.
+    """
+    since_moment = _window_bound(since, "since")
+    until_moment = _window_bound(until, "until")
+    since_iso = since_moment.isoformat()
+    until_iso = until_moment.isoformat()
+
+    outcome_counts: dict[str, int] = {}
+    drafts_total = 0
+    drafts_applied_tests = 0
+    if _table_exists(conn, "local_drafts"):
+        rows = _rows(
+            conn,
+            """
+            SELECT outcome, COUNT(*) AS n FROM local_drafts
+            WHERE created_at >= ? AND created_at < ?
+            GROUP BY outcome
+            """,
+            (since_iso, until_iso),
+        )
+        for row in rows:
+            outcome = str(row["outcome"])
+            count = int(row["n"])
+            outcome_counts[outcome] = count
+            drafts_total += count
+            if outcome in APPLIED_TESTS_OUTCOMES:
+                drafts_applied_tests += count
+
+    handovers_total = 0
+    handovers_in_window = 0
+    if _table_exists(conn, "local_draft_handovers"):
+        row = _rows(conn, "SELECT COUNT(*) AS n FROM local_draft_handovers")[0]
+        handovers_total = int(row["n"])
+        row = _rows(
+            conn,
+            """
+            SELECT COUNT(*) AS n FROM local_draft_handovers
+            WHERE created_at >= ? AND created_at < ?
+            """,
+            (since_iso, until_iso),
+        )[0]
+        handovers_in_window = int(row["n"])
+
+    share = (drafts_applied_tests / drafts_total) if drafts_total else None
+    return DraftFunnelReport(
+        since=since_iso,
+        until=until_iso,
+        drafts_total=drafts_total,
+        drafts_applied_tests=drafts_applied_tests,
+        applied_tests_share=share,
+        outcome_counts=outcome_counts,
+        handovers_total=handovers_total,
+        handovers_in_window=handovers_in_window,
+    )
+
+
 __all__ = [
+    "APPLIED_TESTS_OUTCOMES",
     "ARM_DRAFT",
     "ARM_NO_DRAFT",
     "KEEP_MERGE_SHARE_POINTS",
@@ -579,6 +696,8 @@ __all__ = [
     "VERDICT_INSUFFICIENT",
     "VERDICT_KEEP",
     "ArmStats",
+    "DraftFunnelReport",
     "Report",
     "measure",
+    "measure_draft_funnel",
 ]
