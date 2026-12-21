@@ -447,10 +447,12 @@ def _migrate_local_drafts(conn: sqlite3.Connection) -> None:
     updated to a terminal outcome when the run ends. ``outcome`` is one of
     ``applied_tests_pass`` / ``applied_tests_fail`` (a patch was applied and the
     generated tests passed/failed on it), ``edit_format`` (the model never produced
-    an applicable edit), ``too_slow`` (the local model was never called or the run
-    exceeded its single deadline) or ``no_diff`` (the run ended without any
-    implementation change); ``error`` marks a draft whose setup failed and
-    ``interrupted`` one whose owner process died before it could finish.
+    an applicable edit), ``too_slow`` (the run exceeded its single deadline),
+    ``not_called`` (#1140: an admission refusal - ``local_too_slow`` /
+    ``context_too_small`` - kept the local model from being called at all) or
+    ``no_diff`` (the run ended without any implementation change); ``error`` marks
+    a draft whose setup failed and ``interrupted`` one whose owner process died
+    before it could finish.
     ``diff_path`` points at the stored unified diff (NULL for ``no_diff``/
     ``error``/``interrupted``), ``test_ids_json`` at the generated test-first ids.
     The ``claim_token``/``owner_*``/``lease_expires_at``/``worktree_path`` columns
@@ -467,7 +469,7 @@ def _migrate_local_drafts(conn: sqlite3.Connection) -> None:
             outcome TEXT NOT NULL DEFAULT 'running'
                 CHECK (outcome IN ('running', 'interrupted', 'applied_tests_pass',
                                    'applied_tests_fail', 'edit_format', 'too_slow',
-                                   'no_diff', 'error')),
+                                   'not_called', 'no_diff', 'error')),
             changed_files_json TEXT NULL,
             seconds REAL NOT NULL DEFAULT 0,
             test_ids_json TEXT NULL,
@@ -502,6 +504,58 @@ def _migrate_local_drafts(conn: sqlite3.Connection) -> None:
         if name not in existing:
             conn.execute(f"ALTER TABLE local_drafts ADD COLUMN {name} {decl}")
     conn.commit()
+    _widen_local_drafts_outcome_check(conn)
+
+
+_LOCAL_DRAFTS_OLD_CHECK = ("CHECK (outcome IN ('running', 'interrupted', 'applied_tests_pass',\n"
+                           "                                   'applied_tests_fail', 'edit_format', 'too_slow',\n"
+                           "                                   'no_diff', 'error'))")
+_LOCAL_DRAFTS_NEW_CHECK = ("CHECK (outcome IN ('running', 'interrupted', 'applied_tests_pass',\n"
+                           "                                   'applied_tests_fail', 'edit_format', 'too_slow',\n"
+                           "                                   'not_called', 'no_diff', 'error'))")
+
+
+def _widen_local_drafts_outcome_check(conn: sqlite3.Connection) -> None:
+    """#1140: allow outcome ``not_called`` in a local_drafts table created earlier.
+
+    SQLite cannot alter a CHECK constraint, so the table is rebuilt from its own
+    stored definition (which includes every column added since) with only the
+    outcome list widened; all rows are copied. Idempotent, and re-checked inside
+    the write transaction so concurrent openers rebuild at most once. Mirrors
+    :func:`_widen_local_replays_status_check` (#667).
+    """
+    def table_sql() -> str:
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='local_drafts'"
+        ).fetchone()
+        return str(row[0]) if row and row[0] else ""
+
+    if _LOCAL_DRAFTS_OLD_CHECK not in table_sql():
+        return
+    if conn.in_transaction:
+        conn.commit()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        sql = table_sql()
+        if _LOCAL_DRAFTS_OLD_CHECK in sql:
+            columns = ", ".join(
+                f'"{row[1]}"' for row in conn.execute("PRAGMA table_info(local_drafts)")
+            )
+            conn.execute("ALTER TABLE local_drafts RENAME TO local_drafts_pre_1140")
+            conn.execute(sql.replace(_LOCAL_DRAFTS_OLD_CHECK, _LOCAL_DRAFTS_NEW_CHECK))
+            conn.execute(
+                f"INSERT INTO local_drafts ({columns}) SELECT {columns} FROM local_drafts_pre_1140"
+            )
+            conn.execute("DROP TABLE local_drafts_pre_1140")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_local_drafts_created "
+                "ON local_drafts(created_at DESC, id DESC)"
+            )
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
 
 
 def _migrate_local_draft_handovers(conn: sqlite3.Connection) -> None:

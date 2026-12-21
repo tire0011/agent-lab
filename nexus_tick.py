@@ -316,12 +316,19 @@ def _owner_decisions(repo_root: str, days: int = 30, limit: int = 15) -> list[di
 
 
 def _explore_with_claude(repo_root: str, prompt: str, db_path: str | None = None) -> str:
-    """Plan as a read-only Claude agent with the Nexus MCP read tools (#384)."""
+    """Plan as a read-only Claude agent with the Nexus MCP read tools (#384).
+
+    #1140: db_path falls back to the persistent default so the ClaudeWorker
+    always enforces the persisted provider cooldown - a None db_path would
+    bypass the cooldown lookup and persistence in modules/claude_worker.py
+    (the 89 rejected calls on 2026-12-15/16).
+    """
     import tempfile
 
     from modules.claude_worker import ClaudeWorker
     from modules.nexus_mcp_tools import READ_ONLY_TOOLS, WRITE_TOOLS
 
+    db_path = db_path or DEFAULT_DB_PATH
     key = os.environ.get("AGENT_API_KEY", "")
     if not key:
         raise RuntimeError("AGENT_API_KEY is not set")
@@ -355,11 +362,18 @@ def _explore_with_claude(repo_root: str, prompt: str, db_path: str | None = None
 
 
 def _planner(repo_root: str, db_path: str | None = None):
-    """Plan as an exploring agent; a single Azure call is the fallback (#337, #354, #384)."""
+    """Plan as an exploring agent; a single Azure call is the fallback (#337, #354, #384).
+
+    #1140: db_path falls back to the persistent default so every planning
+    invocation (including the _explore_with_claude path) enforces the persisted
+    provider cooldown instead of bypassing it with None.
+    """
     import asyncio
 
     from modules.nexus_reviewer import _run_azure
     from modules.nexus_planner import IssuePlanner
+
+    db_path = db_path or DEFAULT_DB_PATH
 
     def complete(prompt: str) -> str:
         # Free registry models first (#552), Azure only when none answers.
@@ -400,7 +414,7 @@ def _planner(repo_root: str, db_path: str | None = None):
         # The shadow timeout is computed from the rates measured for the model
         # the shadow client sends (#642, #796).
         rates=LocalModelRates(model=LlamaCppClient().model),
-        db_path=db_path or os.environ.get("AGENT_DB_PATH", "/var/lib/nexus/agent.db"),
+        db_path=db_path,
     )
 
 

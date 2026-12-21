@@ -226,7 +226,7 @@ class DraftNextTests(unittest.TestCase):
         self.assertEqual(len(self.fx.draft_rows()), 1)
         self.assertEqual(worker.run_calls, 1)
 
-    def test_outcome_no_diff_and_too_slow(self):
+    def test_outcome_no_diff_and_not_called(self):
         self.assertTrue(self._draft(FakeWorker(), number=820))
         local_draft.wait_idle(30)
         self.assertEqual(self.fx.draft_rows()[0]["outcome"], "no_diff")
@@ -235,7 +235,7 @@ class DraftNextTests(unittest.TestCase):
         slow = FakeWorker(error="local_too_slow: measured rates cannot afford a useful patch")
         self.assertTrue(self._draft(slow, number=821))
         local_draft.wait_idle(30)
-        self.assertEqual(self.fx.draft_rows()[-1]["outcome"], "too_slow")
+        self.assertEqual(self.fx.draft_rows()[-1]["outcome"], "not_called")
 
     def test_flag_off_starts_nothing(self):
         with patch.dict(os.environ, {"NEXUS_LOCAL_DRAFTS": "0"}):
