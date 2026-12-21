@@ -490,11 +490,24 @@ class LocalDraft(BaseModel):
     diff_path: str | None = None
     created_at: str
     finished_at: str | None = None
+    # Why the local model never produced a draft (#1138/#1157): the admission
+    # refusal (``local_too_slow`` / ``context_too_small`` with its text) or
+    # ``deadline``; NULL for drafts that did reach the model.
+    reason: str | None = None
+    # The admission numbers parsed out of the refusal text (#1157), so a
+    # refusal can be compared with the useful-patch limit without reading the
+    # raw text. NULL when the stored reason carries no numbers.
+    affordable_output_tokens: int | None = None
+    needed_output_tokens: int | None = None
+    generation_tok_s: float | None = None
 
 
 class LocalDraftsResponse(BaseModel):
     count: int
     drafts: list[LocalDraft]
+    # Rows per reason kind (``local_too_slow`` / ``context_too_small`` /
+    # ``other`` / ``none``) over the returned drafts (#1157).
+    reasons: dict[str, int] = Field(default_factory=dict)
 
 
 class ActivityEntry(BaseModel):

@@ -16,6 +16,10 @@ _NUMBERS = re.compile(r"[+-]?\d+(?:[.,]\d+)*")
 _TOKEN_BUDGET = re.compile(
     r"(?:local_too_slow: )?the time budget allows only ([0-9]{1,9}) output tokens\b"
 )
+# #1157: the other two numbers of a local_too_slow admission refusal, parsed
+# next to _TOKEN_BUDGET's affordable output tokens (same refusal text).
+_NEEDED_TOKENS = re.compile(r"a useful patch needs ([0-9]{1,9})\b")
+_GENERATION_TOK_S = re.compile(r"generation ([0-9]+(?:[.,][0-9]+)?) tok/s")
 _SETUP_REASONS = (
     "the merged commit is not available in the local repository",
     "the merged diff changes no non-test Python code",
@@ -133,6 +137,30 @@ def _diagnostic(outcome: str, error: str) -> str:
     if error in _SETUP_REASONS:
         return error
     return ""
+
+
+def parse_refusal_numbers(reason: str | None) -> dict[str, int | float | None]:
+    """Parse the admission numbers out of a stored local-model refusal (#1157).
+
+    Reuses ``_TOKEN_BUDGET`` for the affordable output tokens; the needed
+    tokens and the measured generation rate come from the same refusal text.
+    A reason that carries no numbers (only a kind such as ``local_too_slow``,
+    or unrelated text) yields ``None`` for every field.
+    """
+    numbers: dict[str, int | float | None] = {
+        "affordable_output_tokens": None,
+        "needed_output_tokens": None,
+        "generation_tok_s": None,
+    }
+    if not reason:
+        return numbers
+    if match := _TOKEN_BUDGET.search(reason):
+        numbers["affordable_output_tokens"] = int(match[1])
+    if match := _NEEDED_TOKENS.search(reason):
+        numbers["needed_output_tokens"] = int(match[1])
+    if match := _GENERATION_TOK_S.search(reason):
+        numbers["generation_tok_s"] = float(match[1].replace(",", "."))
+    return numbers
 
 
 # #772: the bounded rate-age / re-probe suffix of a local_too_slow refusal. It
