@@ -42,6 +42,20 @@ rebase is dropped and logged) - and returns a
 result, so the paid coder fixes or finishes the draft instead of starting from
 zero.
 
+Home-GPU fallback for refused drafts (#1138): when the local model was never
+called (admission refusal ``local_too_slow`` / ``context_too_small``, stored in
+the nullable ``reason`` column; a deadline overrun stores ``deadline``) and the
+home-GPU worker counts as active, the same draft prompt is queued as a
+``code_draft`` job through :mod:`modules.home_gpu_batch_lane` and the row
+becomes ``queued_home_gpu`` with the job id. A later tick collects the answer
+via :func:`collect_home_gpu_drafts`: the diff is applied in a fresh worktree on
+the same ``main_sha``, the generated tests run, and the row ends
+``applied_tests_pass`` / ``applied_tests_fail`` / ``no_diff``. An answer whose
+affected files have moved on on ``main`` is dropped, and when no answer
+arrives within six hours (or the PC counts as off) the row falls back to
+``too_slow`` with its reason - the (issue, main_sha) pair is never retried.
+Only repository code goes to the PC: the lane's payload checks apply unchanged.
+
 Everything is behind the flag ``NEXUS_LOCAL_DRAFTS`` (``0`` disables all of
 it).
 """
@@ -96,9 +110,23 @@ OUTCOME_EDIT_FORMAT = "edit_format"
 OUTCOME_TOO_SLOW = "too_slow"
 OUTCOME_NO_DIFF = "no_diff"
 OUTCOME_ERROR = "error"
+OUTCOME_QUEUED_HOME_GPU = "queued_home_gpu"
 # Only these outcomes are worth handing to a paid start: a draft that produced a
 # diff and a test verdict the paid coder can build on.
 HANDOVER_OUTCOMES = (OUTCOME_APPLIED_TESTS_PASS, OUTCOME_APPLIED_TESTS_FAIL)
+
+# Why the local model never produced a draft (#1138), stored in ``reason``.
+REASON_LOCAL_TOO_SLOW = "local_too_slow"
+REASON_CONTEXT_TOO_SMALL = "context_too_small"
+REASON_DEADLINE = "deadline"
+
+# Home-GPU fallback lane (#1138): the refused draft prompt goes to the PC as a
+# ``code_draft`` job; the answer is collected on a later tick.
+HOME_GPU_DRAFT_KIND = "code_draft"
+HOME_GPU_MAX_TOKENS = 4096
+# How long a queued draft waits for the PC's answer before falling back to
+# ``too_slow``; matches the lane job deadline (``home_gpu_jobs.DEFAULT_DEADLINE_S``).
+HOME_GPU_ANSWER_WINDOW_S = 6 * 3600
 
 # Process-local fast path on top of the database claim: never more than one
 # llama job from drafts in this process, even before the claim round-trip.
@@ -422,15 +450,18 @@ class _DraftLogger:
 
 
 def _classify_outcome(result: Any, worker: Any, changed: list[str], *,
-                      deadline_exceeded: bool = False) -> tuple[str, tuple[str, ...]]:
-    """Map a finished worker run to a terminal outcome and the test ids.
+                      deadline_exceeded: bool = False) -> tuple[str, tuple[str, ...], str | None]:
+    """Map a finished worker run to a terminal outcome, the test ids and the reason.
 
     An empty outcome means the test run decides between ``applied_tests_pass``
     and ``applied_tests_fail``. Only changes outside the generated test file
     count as an applied implementation: the worker installs its test-first file
     before coding and rolls back rejected patches, so an exhausted attempt can
     leave only the generated test behind - that is ``no_diff``, not a failing
-    patch.
+    patch. The reason is set only for ``too_slow``: ``deadline`` when the run
+    crossed its budget (or timed out), otherwise the admission refusal
+    (``local_too_slow`` / ``context_too_small``) that kept the local model from
+    being called at all (#1138).
     """
     from modules.local_coding_worker import local_not_called_reason
     from modules.no_changes_cause import EDIT_FORMAT, classify
@@ -442,13 +473,16 @@ def _classify_outcome(result: Any, worker: Any, changed: list[str], *,
     generated_file = getattr(worker, "generated_test_file", None)
     generated = {str(generated_file)} if generated_file else set()
     implementation_changed = [path for path in changed if path not in generated]
-    if deadline_exceeded or local_not_called_reason(error) or getattr(result, "timed_out", False):
-        return OUTCOME_TOO_SLOW, tests
+    if deadline_exceeded or getattr(result, "timed_out", False):
+        return OUTCOME_TOO_SLOW, tests, REASON_DEADLINE
+    not_called = local_not_called_reason(error)
+    if not_called:
+        return OUTCOME_TOO_SLOW, tests, not_called
     if error and classify(error, []) == EDIT_FORMAT:
-        return OUTCOME_EDIT_FORMAT, tests
+        return OUTCOME_EDIT_FORMAT, tests, None
     if not implementation_changed:
-        return OUTCOME_NO_DIFF, tests
-    return "", tests
+        return OUTCOME_NO_DIFF, tests, None
+    return "", tests, None
 
 
 # ---- atomic claim / single-flight ---------------------------------------------
@@ -613,6 +647,232 @@ def recover_interrupted_drafts(db_path: str, repo_root: str | None = None) -> li
     return reaped
 
 
+# ---- collecting home-GPU answers on a later tick (#1138) -----------------------
+
+
+def _parse_iso(value: Any) -> datetime | None:
+    """Parse a stored ISO timestamp; ``None`` when missing or malformed."""
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def collect_home_gpu_drafts(db_path: str, *, repo_root: str | None = None,
+                            mailbox_dir: str | None = None,
+                            now: datetime | None = None) -> list[dict[str, Any]]:
+    """Collect home-GPU answers for ``queued_home_gpu`` draft rows (#1138).
+
+    Called on a later tick. For every queued row: when the PC's answer has
+    arrived, its diff is applied in a fresh worktree on the row's ``main_sha``
+    and the generated tests run - the row ends ``applied_tests_pass`` /
+    ``applied_tests_fail`` / ``no_diff``. An answer whose affected files have
+    moved on on ``main`` is dropped and the row falls back to ``too_slow`` with
+    its reason. Without an answer the row keeps waiting until six hours have
+    passed or the PC counts as off, then falls back to ``too_slow`` with its
+    reason; the (issue, main_sha) pair is never retried - the row stays as the
+    dedup record. Returns one entry per row that changed state. Never raises.
+    """
+    if not enabled():
+        return []
+    now = now or _utcnow()
+    root = str(repo_root or os.getcwd())
+    mailbox = mailbox_dir if mailbox_dir is not None else _home_gpu_mailbox_dir()
+    try:
+        conn = _connect_write(db_path)
+    except sqlite3.Error:
+        logger.warning("local_draft: could not open the run store for home-GPU collection",
+                       exc_info=True)
+        return []
+    try:
+        _ensure_table(conn)
+        rows = conn.execute(
+            "SELECT * FROM local_drafts WHERE outcome = ? ORDER BY created_at, id",
+            (OUTCOME_QUEUED_HOME_GPU,),
+        ).fetchall()
+    except sqlite3.Error:
+        logger.warning("local_draft: could not scan for queued home-GPU drafts", exc_info=True)
+        return []
+    finally:
+        conn.close()
+    results: list[dict[str, Any]] = []
+    for row in rows:
+        try:
+            conn = _connect_write(db_path)
+        except sqlite3.Error:
+            logger.warning("local_draft: could not open the run store for issue #%s",
+                           row["issue"], exc_info=True)
+            continue
+        try:
+            entry = _collect_one_home_gpu_draft(
+                conn, row, root=root, mailbox_dir=mailbox, now=now, db_path=db_path,
+            )
+            if entry is not None:
+                results.append(entry)
+        except Exception as exc:  # noqa: BLE001 - one bad row must not stop the others
+            logger.warning(
+                "local_draft: could not collect the home-GPU draft of issue #%s: %s",
+                row["issue"], exc,
+            )
+        finally:
+            conn.close()
+    return results
+
+
+def _collect_one_home_gpu_draft(conn: sqlite3.Connection, row: sqlite3.Row, *,
+                                 root: str, mailbox_dir: str | None,
+                                 now: datetime, db_path: str) -> dict[str, Any] | None:
+    """Collect one queued row; see :func:`collect_home_gpu_drafts`."""
+    from modules import home_gpu_batch_lane as lane
+
+    issue = int(row["issue"])
+    main_sha = str(row["main_sha"])
+    job_id = str(row["home_gpu_job_id"] or "")
+    reason = str(row["reason"] or "") or None
+    entry: dict[str, Any] = {"issue": issue, "main_sha": main_sha, "job_id": job_id}
+
+    def retire(outcome: str, *, changed: list[str] | None = None,
+               seconds: float | None = None, diff_path: str | None = None,
+               note: str = "") -> dict[str, Any] | None:
+        """Write the terminal state, only while the row is still queued."""
+        cursor = conn.execute(
+            "UPDATE local_drafts SET outcome = ?, finished_at = ?, "
+            "changed_files_json = COALESCE(?, changed_files_json), "
+            "seconds = COALESCE(?, seconds), diff_path = COALESCE(?, diff_path) "
+            "WHERE issue = ? AND main_sha = ? AND outcome = ?",
+            (outcome, _iso(now),
+             json.dumps(changed) if changed is not None else None,
+             seconds, diff_path, issue, main_sha, OUTCOME_QUEUED_HOME_GPU),
+        )
+        if cursor.rowcount != 1:
+            return None  # another collector finished the row first
+        logger.info(
+            "local_draft: home-GPU draft issue #%s @ %s -> %s%s (reason %s)",
+            issue, main_sha[:12], outcome, f" ({note})" if note else "", reason or "?",
+        )
+        entry["outcome"] = outcome
+        return entry
+
+    if not job_id:
+        return retire(OUTCOME_TOO_SLOW, note="has no job id")
+    answer = None
+    if mailbox_dir:
+        try:
+            answer = lane.find_answer(mailbox_dir, job_id)
+        except Exception as exc:  # noqa: BLE001 - an unreadable outbox keeps waiting
+            logger.warning("local_draft: could not read the home-GPU outbox for %s: %s", job_id, exc)
+    if answer is None:
+        queued_at = _parse_iso(row["home_gpu_queued_at"]) or _parse_iso(row["created_at"])
+        waited = ((now - queued_at).total_seconds() if queued_at is not None
+                  else float(HOME_GPU_ANSWER_WINDOW_S))
+        if waited >= HOME_GPU_ANSWER_WINDOW_S:
+            return retire(
+                OUTCOME_TOO_SLOW,
+                note=f"got no answer within {HOME_GPU_ANSWER_WINDOW_S // 3600}h",
+            )
+        if not mailbox_dir or not _home_gpu_worker_active(db_path, mailbox_dir, now):
+            return retire(OUTCOME_TOO_SLOW, note="found the home-GPU lane inactive")
+        return None  # still inside the window: a later tick collects the answer
+    outcome, changed, seconds, diff_path, note = _apply_home_gpu_answer(
+        row, answer, root=root, db_path=db_path,
+    )
+    return retire(outcome, changed=changed, seconds=seconds, diff_path=diff_path, note=note)
+
+
+def _apply_home_gpu_answer(row: sqlite3.Row, answer: Any, *,
+                           root: str, db_path: str
+                           ) -> tuple[str, list[str] | None, float | None, str | None, str]:
+    """Apply one collected answer in a fresh worktree on the row's ``main_sha``.
+
+    Returns ``(outcome, changed, seconds, diff_path, note)``; ``changed``,
+    ``seconds`` and ``diff_path`` are ``None`` when the row's stored values
+    should be kept. The worktree is always removed before returning.
+    """
+    from modules.local_coding_worker import _response_patch
+    from modules.local_edit_format import EditFormatError
+
+    issue = int(row["issue"])
+    main_sha = str(row["main_sha"])
+    branch = f"{DRAFT_BRANCH_PREFIX}{issue}"
+    worktree: str | None = None
+    try:
+        worktree = _create_worktree(root, branch, main_sha)
+        try:
+            patch = str(_response_patch(answer.answer, worktree, 30.0, None))
+        except EditFormatError as exc:
+            logger.info(
+                "local_draft: home-GPU answer for issue #%s is not an applicable edit: %s",
+                issue, exc,
+            )
+            return OUTCOME_NO_DIFF, None, None, None, "returned no applicable diff"
+        if not patch.strip():
+            return OUTCOME_NO_DIFF, None, None, None, "returned an empty diff"
+        with tempfile.NamedTemporaryFile(
+            "w", suffix=".diff", delete=False, encoding="utf-8",
+        ) as handle:
+            handle.write(patch)
+            patch_path = handle.name
+        try:
+            applied = _git(worktree, ["apply", "--whitespace=nowarn", patch_path], check=False)
+        finally:
+            try:
+                os.unlink(patch_path)
+            except OSError:
+                pass
+        if applied.returncode != 0:
+            logger.info(
+                "local_draft: home-GPU diff for issue #%s does not apply on %s: %s",
+                issue, main_sha[:12], applied.stderr.strip()[:200],
+            )
+            return OUTCOME_NO_DIFF, None, None, None, "returned a diff that does not apply"
+        changed = _changed_paths(worktree)
+        if not changed:
+            return OUTCOME_NO_DIFF, None, None, None, "returned a diff without changes"
+        # Stale-main protection: drop the answer when main moved on in the files
+        # it touches; the row keeps its refusal reason and is never retried.
+        current: str | None = None
+        try:
+            from modules.gate_preflight import main_sha as _current_main_sha
+
+            current = _current_main_sha(root)
+        except Exception:  # noqa: BLE001 - an unreadable main keeps the row's own sha
+            current = None
+        if current and current != main_sha:
+            moved = _git(
+                root, ["diff", "--name-only", main_sha, current, "--", *changed], check=False,
+            ).stdout.split()
+            if moved:
+                logger.info(
+                    "local_draft: dropping the home-GPU answer for issue #%s: main moved in %s",
+                    issue, ", ".join(moved[:5]),
+                )
+                return OUTCOME_TOO_SLOW, None, None, None, "dropped: main moved in its files"
+        tests = tuple(_load_json_list(row["test_ids_json"]))
+        error, timed_out = _run_draft_tests(worktree, tests, _TEST_TIMEOUT)
+        outcome = (OUTCOME_APPLIED_TESTS_FAIL if error is not None or timed_out
+                   else OUTCOME_APPLIED_TESTS_PASS)
+        diff_path: str | None = None
+        if outcome in HANDOVER_OUTCOMES:
+            diff = _worktree_diff(worktree)
+            if diff.strip():
+                target = diffs_dir(db_path)
+                target.mkdir(parents=True, exist_ok=True)
+                diff_path = str((target / f"issue-{issue}-{main_sha[:12]}.diff").resolve())
+                Path(diff_path).write_text(diff, encoding="utf-8")
+            else:
+                outcome = OUTCOME_NO_DIFF
+        seconds = float(row["seconds"] or 0) + float(getattr(answer, "seconds", 0) or 0)
+        return outcome, changed, seconds, diff_path, ""
+    finally:
+        if worktree:
+            _remove_worktree(root, branch, worktree)
+
+
 def _set_worktree(conn: sqlite3.Connection, issue: int, main_sha: str, token: str, path: str) -> None:
     updated = conn.execute(
         "UPDATE local_drafts SET worktree_path = ? WHERE issue = ? AND main_sha = ? "
@@ -625,16 +885,89 @@ def _set_worktree(conn: sqlite3.Connection, issue: int, main_sha: str, token: st
 
 def _finalize(conn: sqlite3.Connection, *, issue: int, main_sha: str, token: str,
               outcome: str, changed: list[str], seconds: float, tests: tuple[str, ...],
-              diff_path: str | None) -> None:
+              diff_path: str | None, reason: str | None = None,
+              home_gpu_job_id: str | None = None,
+              home_gpu_queued_at: str | None = None) -> None:
     """Write the terminal outcome - only on the row this attempt owns."""
     conn.execute(
         "UPDATE local_drafts SET outcome = ?, changed_files_json = ?, seconds = ?, "
-        "test_ids_json = ?, diff_path = ?, finished_at = ?, claim_token = NULL, "
+        "test_ids_json = ?, diff_path = ?, reason = ?, home_gpu_job_id = ?, "
+        "home_gpu_queued_at = ?, finished_at = ?, claim_token = NULL, "
         "lease_expires_at = NULL, worktree_path = NULL "
         "WHERE issue = ? AND main_sha = ? AND claim_token = ?",
         (outcome, json.dumps(changed), seconds, json.dumps(list(tests)), diff_path,
+         reason, home_gpu_job_id, home_gpu_queued_at,
          _iso(_utcnow()), issue, main_sha, token),
     )
+
+
+# ---- home-GPU fallback for refused drafts (#1138) -----------------------------
+
+
+def _home_gpu_mailbox_dir() -> str | None:
+    """The mailbox working copy the home-GPU lane publishes to; None when unconfigured."""
+    try:
+        from modules.mailbox.config import MailboxConfig
+
+        return str(MailboxConfig.from_env().mailbox_repo_path)
+    except Exception:  # noqa: BLE001 - unconfigured means the lane is unavailable
+        return None
+
+
+def _home_gpu_worker_active(db_path: str, mailbox_dir: str,
+                            now: datetime | None = None) -> bool:
+    """Whether the home-GPU worker counts as active: flag on, mailbox present, PC not off.
+
+    Fail-safe: an unreadable probe means the draft stays local (``too_slow``).
+    """
+    from modules.home_gpu import fallback as home_gpu_fallback
+    from modules.home_gpu import jobs as home_gpu_jobs
+
+    if not home_gpu_jobs.home_gpu_enabled():
+        return False
+    if not Path(mailbox_dir).is_dir():
+        return False
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(str(db_path))
+        return not home_gpu_fallback.pc_is_off(conn, now or _utcnow())
+    except sqlite3.Error:
+        return False
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _queue_home_gpu_draft(*, issue: int, prompt: str, db_path: str,
+                          now: datetime | None = None) -> str | None:
+    """Queue the refused draft prompt as a home-GPU ``code_draft`` job (#1138).
+
+    Returns the job id, or ``None`` when the lane is not active or the
+    submission failed - the caller then keeps ``too_slow`` with its reason.
+    Only repository code leaves the VM: the lane's payload checks run unchanged.
+    """
+    from modules import home_gpu_batch_lane as lane
+
+    now = now or _utcnow()
+    mailbox_dir = _home_gpu_mailbox_dir()
+    if mailbox_dir is None:
+        return None
+    if not _home_gpu_worker_active(db_path, mailbox_dir, now):
+        return None
+    try:
+        return lane.submit_job(
+            HOME_GPU_DRAFT_KIND,
+            {"prompt": prompt, "max_tokens": HOME_GPU_MAX_TOKENS},
+            mailbox_dir=mailbox_dir,
+            deadline_s=HOME_GPU_ANSWER_WINDOW_S,
+            commit=True,
+            now=now,
+        )
+    except Exception as exc:  # noqa: BLE001 - a failed queue keeps too_slow
+        logger.warning(
+            "local_draft: could not queue issue #%s on the home-GPU lane: %s", issue, exc,
+        )
+        return None
 
 
 def _run_draft(*, issue: int, title: str, body: str, main_sha: str, db_path: str,
@@ -669,16 +1002,34 @@ def _run_draft(*, issue: int, title: str, body: str, main_sha: str, db_path: str
         )
         changed = _changed_paths(worktree)
         remaining = deadline - time.monotonic()
-        outcome, tests = _classify_outcome(
+        outcome, tests, reason = _classify_outcome(
             result, worker, changed, deadline_exceeded=remaining <= 0,
         )
         diff_path: str | None = None
+        home_gpu_job_id: str | None = None
+        home_gpu_queued_at: str | None = None
         if outcome == "":
             error, timed_out = _run_draft_tests(worktree, tests, remaining)
             if timed_out or deadline - time.monotonic() <= 0:
                 outcome = OUTCOME_TOO_SLOW
+                reason = REASON_DEADLINE
             else:
                 outcome = OUTCOME_APPLIED_TESTS_PASS if error is None else OUTCOME_APPLIED_TESTS_FAIL
+        if outcome == OUTCOME_TOO_SLOW and reason != REASON_DEADLINE:
+            # The local model was never called (admission refusal): offer the same
+            # prompt to the home-GPU lane instead of recording a bare too_slow (#1138).
+            queued_at = _utcnow()
+            job_id = _queue_home_gpu_draft(
+                issue=issue, prompt=task, db_path=db_path, now=queued_at,
+            )
+            if job_id is not None:
+                outcome = OUTCOME_QUEUED_HOME_GPU
+                home_gpu_job_id = job_id
+                home_gpu_queued_at = _iso(queued_at)
+                logger.info(
+                    "local_draft: issue #%s refused locally (%s); queued on the home-GPU lane as %s",
+                    issue, reason, job_id,
+                )
         if outcome in HANDOVER_OUTCOMES:
             diff = _worktree_diff(worktree)
             if diff.strip():
@@ -690,7 +1041,9 @@ def _run_draft(*, issue: int, title: str, body: str, main_sha: str, db_path: str
                 outcome = OUTCOME_NO_DIFF
         seconds = time.monotonic() - started
         _finalize(conn, issue=issue, main_sha=main_sha, token=claim_token, outcome=outcome,
-                  changed=changed, seconds=seconds, tests=tests, diff_path=diff_path)
+                  changed=changed, seconds=seconds, tests=tests, diff_path=diff_path,
+                  reason=reason, home_gpu_job_id=home_gpu_job_id,
+                  home_gpu_queued_at=home_gpu_queued_at)
         logger.info(
             "local_draft: issue #%s on %s ended %s in %.0fs (%d file(s), %d test(s))",
             issue, main_sha[:12], outcome, seconds, len(changed), len(tests),

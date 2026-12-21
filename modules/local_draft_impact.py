@@ -29,9 +29,9 @@ it, otherwise in ``no_draft``. Per arm it reports:
   experiments, retries included.
 
 Across all finished ``local_drafts`` rows (any terminal outcome, i.e. anything
-but ``running``; the window does not apply to drafts) it also reports the
-``applied_tests_pass`` share - how often a draft produced a patch whose
-generated tests passed.
+but ``running`` and ``queued_home_gpu``; the window does not apply to drafts)
+it also reports the ``applied_tests_pass`` share - how often a draft produced
+a patch whose generated tests passed.
 
 The verdict applies the rule from #815 to the ATTEMPT merge share (retries
 included - that is what the paid budget actually bought):
@@ -442,19 +442,23 @@ def _arm_stats(
 def _draft_outcome_share(conn: sqlite3.Connection) -> tuple[float | None, int, int]:
     """``(applied_tests_pass share, finished count, pass count)`` of drafts.
 
-    Finished means any terminal outcome - anything but ``running``. The share
-    spans ALL finished ``local_drafts`` rows; the measurement window does not
-    apply to drafts (#1105: "across all drafts"). Returns ``(None, 0, 0)``
-    when the table is missing or no draft has finished. An existing table
-    that fails to query raises rather than silently reporting zero drafts.
+    Finished means any terminal outcome - anything but ``running`` and
+    ``queued_home_gpu`` (a draft waiting for the home-GPU answer is still
+    pending, #1138). The share spans ALL finished ``local_drafts`` rows; the
+    measurement window does not apply to drafts (#1105: "across all drafts").
+    Returns ``(None, 0, 0)`` when the table is missing or no draft has
+    finished. An existing table that fails to query raises rather than
+    silently reporting zero drafts.
     """
     if not _table_exists(conn, "local_drafts"):
         return None, 0, 0
+    from modules.local_draft import OUTCOME_QUEUED_HOME_GPU, OUTCOME_RUNNING
+
     rows = _rows(
         conn,
-        """
+        f"""
         SELECT outcome, COUNT(*) AS n FROM local_drafts
-        WHERE outcome != 'running'
+        WHERE outcome NOT IN ('{OUTCOME_RUNNING}', '{OUTCOME_QUEUED_HOME_GPU}')
         GROUP BY outcome
         """,
     )

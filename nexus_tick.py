@@ -506,6 +506,26 @@ def _recover_interrupted_local_drafts(db_path: str, repo_root: str) -> None:
         logger.warning("could not recover interrupted local drafts: %s", exc)
 
 
+def _collect_home_gpu_local_drafts(db_path: str, repo_root: str) -> None:
+    """Collect home-GPU answers for queued local drafts (#1138).
+
+    A draft the local model refused was queued on the home-GPU lane as a
+    ``code_draft`` job; a later tick applies the PC's answer (or falls back to
+    ``too_slow`` after six hours / with the PC off). Never fails the tick.
+    """
+    try:
+        from modules import local_draft
+
+        collected = local_draft.collect_home_gpu_drafts(db_path, repo_root=repo_root)
+        for entry in collected:
+            logger.info(
+                "collected home-gpu local draft: issue #%s @ %s -> %s",
+                entry["issue"], str(entry["main_sha"])[:12], entry.get("outcome"),
+            )
+    except Exception as exc:  # noqa: BLE001 - collection must not break a tick
+        logger.warning("could not collect home-gpu local drafts: %s", exc)
+
+
 def _issue_state(repo_root: str, number: int) -> str | None:
     """One GitHub read: the state of issue *number* (``open``/``closed``), or ``None``.
 
@@ -1085,6 +1105,7 @@ def _run_tick(args: argparse.Namespace) -> int:
             _record_tick_start(args.db_path, tick_start)
         _reconcile_stale_claims(args.db_path)
         _recover_interrupted_local_drafts(args.db_path, args.repo_root)
+        _collect_home_gpu_local_drafts(args.db_path, args.repo_root)
         reverted = _guard_main_with_store(args.db_path, args.repo_root)
         if reverted:
             logger.warning("main guard: %s", reverted)
