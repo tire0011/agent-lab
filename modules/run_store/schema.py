@@ -1,5 +1,4 @@
 import os
-import re
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -452,20 +451,12 @@ def _migrate_local_drafts(conn: sqlite3.Connection) -> None:
     exceeded its single deadline) or ``no_diff`` (the run ended without any
     implementation change); ``error`` marks a draft whose setup failed and
     ``interrupted`` one whose owner process died before it could finish.
-    ``queued_home_gpu`` (#1138) marks a draft the local model refused where the
-    same prompt was sent to the home-GPU lane instead; the row stays non-terminal
-    until a later tick collects the answer (``applied_tests_*``/``no_diff``) or
-    falls back to ``too_slow``.
     ``diff_path`` points at the stored unified diff (NULL for ``no_diff``/
     ``error``/``interrupted``), ``test_ids_json`` at the generated test-first ids.
-    ``reason`` (#1138) stores why the local model never produced a draft:
-    ``local_too_slow`` / ``context_too_small`` (the admission refusal) or
-    ``deadline`` (the run crossed its budget). ``home_gpu_job_id`` and
-    ``home_gpu_queued_at`` carry the lane job id and its submission time while a
-    row is ``queued_home_gpu``. The ``claim_token``/``owner_*``/``lease_expires_at``/
-    ``worktree_path`` columns make the claim atomic and cross-process safe: only
-    the attempt holding the token may update the row, and a ``running`` row of a
-    provably dead owner is reclaimed (and its worktree removed) at startup.
+    The ``claim_token``/``owner_*``/``lease_expires_at``/``worktree_path`` columns
+    make the claim atomic and cross-process safe: only the attempt holding the
+    token may update the row, and a ``running`` row of a provably dead owner is
+    reclaimed (and its worktree removed) at startup.
     """
     conn.executescript(
         """
@@ -476,14 +467,12 @@ def _migrate_local_drafts(conn: sqlite3.Connection) -> None:
             outcome TEXT NOT NULL DEFAULT 'running'
                 CHECK (outcome IN ('running', 'interrupted', 'applied_tests_pass',
                                    'applied_tests_fail', 'edit_format', 'too_slow',
-                                   'no_diff', 'error', 'queued_home_gpu')),
+                                   'no_diff', 'error')),
             changed_files_json TEXT NULL,
             seconds REAL NOT NULL DEFAULT 0,
             test_ids_json TEXT NULL,
             diff_path TEXT NULL,
             reason TEXT NULL,
-            home_gpu_job_id TEXT NULL,
-            home_gpu_queued_at TEXT NULL,
             created_at TEXT NOT NULL,
             finished_at TEXT NULL,
             claim_token TEXT NULL,
@@ -499,79 +488,20 @@ def _migrate_local_drafts(conn: sqlite3.Connection) -> None:
             ON local_drafts(created_at DESC, id DESC);
         """
     )
-    # A database created by an earlier WIP of #815 may lack the claim columns.
+    # A database created by an earlier WIP of #815 may lack claim columns or the #1138 reason.
     existing = {row[1] for row in conn.execute("PRAGMA table_info(local_drafts)")}
     for name, decl in (
+        ("reason", "TEXT NULL"),
         ("claim_token", "TEXT NULL"),
         ("owner_host", "TEXT NULL"),
         ("owner_pid", "INTEGER NULL"),
         ("owner_started", "TEXT NULL"),
         ("lease_expires_at", "TEXT NULL"),
         ("worktree_path", "TEXT NULL"),
-        ("reason", "TEXT NULL"),
-        ("home_gpu_job_id", "TEXT NULL"),
-        ("home_gpu_queued_at", "TEXT NULL"),
     ):
         if name not in existing:
             conn.execute(f"ALTER TABLE local_drafts ADD COLUMN {name} {decl}")
-    _widen_local_drafts_outcome_check(conn)
     conn.commit()
-
-
-_LOCAL_DRAFTS_OUTCOME_CHECK_RE = re.compile(r"CHECK \(outcome IN \([^)]*\)\)")
-_LOCAL_DRAFTS_NEW_OUTCOME_CHECK = (
-    "CHECK (outcome IN ('running', 'interrupted', 'applied_tests_pass',"
-    " 'applied_tests_fail', 'edit_format', 'too_slow', 'no_diff', 'error',"
-    " 'queued_home_gpu'))"
-)
-
-
-def _widen_local_drafts_outcome_check(conn: sqlite3.Connection) -> None:
-    """#1138: allow outcome ``queued_home_gpu`` in a local_drafts table created earlier.
-
-    SQLite cannot alter a CHECK constraint, so - exactly like
-    :func:`_widen_local_replays_status_check` - the table is rebuilt from its own
-    stored definition (which includes every column added since, ``reason`` and
-    the ``home_gpu_*`` columns among them) with only the outcome list widened;
-    all rows are copied. Idempotent, and re-checked inside the write transaction
-    so concurrent openers rebuild at most once.
-    """
-
-    def table_sql() -> str:
-        row = conn.execute(
-            "SELECT sql FROM sqlite_master WHERE type='table' AND name='local_drafts'"
-        ).fetchone()
-        return str(row[0]) if row and row[0] else ""
-
-    sql = table_sql()
-    if "queued_home_gpu" in sql or not _LOCAL_DRAFTS_OUTCOME_CHECK_RE.search(sql):
-        return
-    if conn.in_transaction:
-        conn.commit()
-    conn.execute("BEGIN IMMEDIATE")
-    try:
-        sql = table_sql()
-        if "queued_home_gpu" not in sql and _LOCAL_DRAFTS_OUTCOME_CHECK_RE.search(sql):
-            columns = ", ".join(
-                f'"{row[1]}"' for row in conn.execute("PRAGMA table_info(local_drafts)")
-            )
-            conn.execute("ALTER TABLE local_drafts RENAME TO local_drafts_pre_1138")
-            conn.execute(
-                _LOCAL_DRAFTS_OUTCOME_CHECK_RE.sub(_LOCAL_DRAFTS_NEW_OUTCOME_CHECK, sql)
-            )
-            conn.execute(
-                f"INSERT INTO local_drafts ({columns}) "
-                f"SELECT {columns} FROM local_drafts_pre_1138"
-            )
-            conn.execute("DROP TABLE local_drafts_pre_1138")
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_local_drafts_created "
-                "ON local_drafts(created_at DESC, id DESC)"
-            )
-        conn.execute("COMMIT")
-    except BaseException:
-        conn.execute("ROLLBACK")
-        raise
 
 
 def _migrate_local_draft_handovers(conn: sqlite3.Connection) -> None:

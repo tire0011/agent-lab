@@ -17,11 +17,6 @@ atomic write, optional commit/push) and reply parsing follows the
 (``reply_to`` + ``status``/``model`` + numeric metrics, answer capped at
 ``MAX_ANSWER_BYTES``).
 
-Besides the waiting :func:`run_prompt` / :func:`async_run_prompt`,
-:func:`submit_job` publishes a job and returns its id at once, without waiting
-or falling back (#1138): the local-draft refusal path queues the draft prompt
-on the PC and collects the answer on a later tick via :func:`find_answer`.
-
 Environment variables:
 
 - ``NEXUS_HOME_GPU_LANE_WAIT_S`` (default 300): how long :func:`run_prompt`
@@ -393,57 +388,6 @@ def _publish_locked(repo, kind, payload, deadline_s, commit, job_id, now) -> boo
         kind, payload, deadline_s, mailbox_dir=repo, commit=commit, job_id=job_id, now=now,
     )
     return not commit or submitted.pushed
-
-
-def submit_job(
-    kind: str,
-    payload: Any,
-    *,
-    mailbox_dir: Path | str,
-    deadline_s: int = home_gpu_jobs.DEFAULT_DEADLINE_S,
-    commit: bool = True,
-    job_id: str | None = None,
-    now: datetime | None = None,
-) -> str:
-    """Publish one lane job into the mailbox inbox and return its job id.
-
-    The submit-only counterpart of :func:`run_prompt` (#1138): the job is
-    written through the same ``_publish`` machinery (payload checks, atomic
-    write, optional commit/push, crash-safe retry under the same job id), but
-    nothing waits for an answer and no VM local fallback runs - the caller
-    collects the answer later via :func:`find_answer`. Every check runs before
-    anything is written; a rejected payload, a disabled flag or a missing
-    mailbox working copy raises and leaves the mailbox untouched.
-    """
-    if not isinstance(kind, str) or kind not in LANE_KINDS:
-        raise LaneError(
-            f"lane kind must be one of {', '.join(sorted(LANE_KINDS))}, got {kind!r}"
-        )
-    _unpack_payload(payload)
-    if isinstance(deadline_s, bool) or not isinstance(deadline_s, int) or deadline_s <= 0:
-        raise LaneError("deadline_s must be a positive integer")
-    if now is None:
-        now = datetime.now(timezone.utc)
-    if not isinstance(now, datetime):
-        raise LaneError("now must be a datetime")
-    try:
-        now + timedelta(seconds=deadline_s)
-    except OverflowError as exc:
-        raise LaneError("deadline out of range") from exc
-    if not isinstance(commit, bool):
-        raise LaneError("commit must be a boolean")
-    repo = Path(mailbox_dir)
-    if job_id is None:
-        job_id = home_gpu_jobs._new_job_id(now)
-    _validate_job_id(job_id)
-    home_gpu_jobs.check_payload(payload)
-    if not home_gpu_jobs.home_gpu_enabled():
-        raise LaneError(f"{home_gpu_jobs.ENV_FLAG}=1 is not set; home-GPU jobs are off")
-    if not repo.is_dir():
-        raise LaneError(f"mailbox working copy not found: {repo}")
-    if not _publish(repo, kind, payload, deadline_s, commit, job_id, now):
-        raise LaneError(f"job {job_id} was written but the mailbox commit/push failed")
-    return job_id
 
 
 def run_prompt(

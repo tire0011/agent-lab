@@ -929,7 +929,6 @@ class OperationsRegistry:
             f"{float(row['seconds'] or 0):.0f}s, {len(row.get('changed_files') or [])} file(s), "
             f"{len(row.get('test_ids') or [])} test(s)"
             + (f", reason {row['reason']}" if row.get("reason") else "")
-            + (f", home-gpu job {row['home_gpu_job_id']}" if row.get("home_gpu_job_id") else "")
             + (f", diff {row['diff_path']}" if row.get("diff_path") else "")
             for row in rows
         ]
