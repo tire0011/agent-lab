@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -75,6 +76,10 @@ class PreReviewDiffSizeTests(unittest.TestCase):
             repo_root=str(self.repo_root),
             worktrees_root=self.worktrees_root,
         )
+        # The default test executable points at the VM's venv (/agent/.venv),
+        # which does not exist here; use the interpreter running the tests so
+        # the local verification fallback can actually run unittest discover.
+        service.test_python_executable = sys.executable
         self.addCleanup(service.close)
         return service
 
