@@ -30,6 +30,9 @@ from modules.measurement_refs import (
     measurement_ref_check_enabled,
 )
 from modules.review_size_stats import (
+    PRE_REVIEW_MAX_DIFF_LINES_ENV,
+    PRE_REVIEW_MEASURE_ATTEMPTS,
+    PRE_REVIEW_UNMEASURED_PREFIX,
     DiffSize,
     parse_numstat,
     pre_review_diff_too_large_reason,
@@ -2131,19 +2134,39 @@ class VerificationMixin:
         # paid review. The experiment ends needs_review with a split reason,
         # the branch is kept, and no paid review is spent. The count is the
         # same numstat measurement #821 stores next to the review verdict.
+        # This is the early, cheap stop (no integration work is spent); the
+        # authoritative check runs on the integrated tree right before the
+        # reviewer in the adoption pipeline. The size is measured again here,
+        # after the tests ran, and the guard fails closed: when git cannot
+        # count the diff (one retry), the run ends needs_review instead of
+        # moving on with an unknown size.
         if final_status == STATUS_SUCCEEDED:
             threshold = pre_review_max_diff_lines()
-            added = diff_size_fields.get("diff_added")
-            removed = diff_size_fields.get("diff_removed")
-            if threshold > 0 and added is not None and removed is not None:
-                lines = int(added) + int(removed)
-                if lines > threshold:
+            if threshold > 0:
+                size = None
+                for _attempt in range(PRE_REVIEW_MEASURE_ATTEMPTS):
+                    size = self._verification_numstat(experiment_id, worktree_path, elog)
+                    if size is not None:
+                        break
+                if size is None:
                     final_status = STATUS_NEEDS_REVIEW
-                    error = pre_review_diff_too_large_reason(lines, threshold)
+                    error = (
+                        f"{PRE_REVIEW_UNMEASURED_PREFIX} git could not count the verified "
+                        "diff (git diff --numstat failed twice, see the diff_numstat_failed "
+                        "log entries); no paid review was started. Check the experiment "
+                        f"worktree, or set {PRE_REVIEW_MAX_DIFF_LINES_ENV}=0 to turn the "
+                        "check off"
+                    )
+                    elog.warning(
+                        "verifying", "pre_review_diff_unmeasured", error, threshold=threshold,
+                    )
+                elif size.lines > threshold:
+                    final_status = STATUS_NEEDS_REVIEW
+                    error = pre_review_diff_too_large_reason(size.lines, threshold)
                     elog.warning(
                         "verifying", "pre_review_diff_too_large",
                         error,
-                        diff_lines=lines,
+                        diff_lines=size.lines,
                         threshold=threshold,
                     )
 

@@ -218,7 +218,98 @@ def pre_review_max_diff_lines() -> int:
 
 def pre_review_diff_too_large_reason(lines: int, threshold: int) -> str:
     """The needs_review reason when a verified diff is over the threshold (#1178)."""
-    return f"diff_too_large: {lines} lines > {threshold}; split the issue"
+    return f"{PRE_REVIEW_TOO_LARGE_PREFIX} {lines} lines > {threshold}; split the issue"
+
+
+# Reason prefixes of the pre-review guard (#1178). A too-large stop marks the
+# issue for a split after one attempt; an unmeasured stop is an ordinary
+# failed attempt (the size is unknown, so nothing says "split").
+PRE_REVIEW_TOO_LARGE_PREFIX = "diff_too_large:"
+PRE_REVIEW_UNMEASURED_PREFIX = "diff_size_unmeasured:"
+# One retry covers a transient git failure (index lock, a racing fetch).
+PRE_REVIEW_MEASURE_ATTEMPTS = 2
+
+
+def is_pre_review_size_stop(*reasons: Any) -> bool:
+    """True when any of *reasons* is a pre-review ``diff_too_large`` stop."""
+    return any(str(reason or "").startswith(PRE_REVIEW_TOO_LARGE_PREFIX) for reason in reasons)
+
+
+def review_diff_numstat_args(base_sha: str) -> list[str]:
+    """The git arguments that count the diff :mod:`modules.nexus_reviewer` shows.
+
+    Mirrors ``nexus_reviewer._diff``: ``<base>...HEAD`` when a base is known,
+    otherwise the HEAD commit alone - so the guard counts exactly the change
+    the paid reviewer would be sent.
+    """
+    if base_sha:
+        return ["diff", "--numstat", "--no-color", "--no-ext-diff", "--no-textconv",
+                f"{base_sha}...HEAD"]
+    return ["show", "--numstat", "--no-color", "--format=", "HEAD"]
+
+
+def measure_review_diff(worktree_path: str, base_sha: str, *, timeout: int = 60) -> DiffSize:
+    """Count the review diff of *worktree_path* with :func:`parse_numstat`.
+
+    Raises (``subprocess`` or ``OSError``) when git cannot measure it; the
+    caller decides - the pre-review guard never treats that as "small".
+    """
+    proc = subprocess.run(
+        ["git", "-C", str(worktree_path), *review_diff_numstat_args(base_sha)],
+        capture_output=True, text=True, timeout=timeout, check=True,
+    )
+    return parse_numstat(proc.stdout or "")
+
+
+@dataclass(frozen=True)
+class PreReviewCheck:
+    """Outcome of the pre-review guard (#1178).
+
+    ``reason`` is ``None`` when the paid review may start; otherwise the
+    needs_review reason (too large, or not measurable while enabled).
+    """
+
+    threshold: int
+    size: DiffSize | None
+    reason: str | None
+    error: str | None = None
+
+    @property
+    def allowed(self) -> bool:
+        return self.reason is None
+
+
+def pre_review_check(
+    worktree_path: str, base_sha: str, *, threshold: int | None = None, measure=None,
+) -> PreReviewCheck:
+    """Decide whether the paid review may start on this diff (#1178).
+
+    Disabled (threshold 0): always allowed, nothing is measured. Enabled: the
+    diff is measured (one retry); a diff over *threshold* or a measurement
+    that keeps failing is refused - the guard fails closed, so an unknown
+    size never reaches the paid review.
+    """
+    threshold = pre_review_max_diff_lines() if threshold is None else threshold
+    if threshold <= 0:
+        return PreReviewCheck(threshold, None, None)
+    measure = measure or measure_review_diff
+    last_error = ""
+    for _ in range(PRE_REVIEW_MEASURE_ATTEMPTS):
+        try:
+            size = measure(worktree_path, base_sha)
+        except Exception as exc:  # noqa: BLE001 - every failure is reported, never "small"
+            last_error = f"{type(exc).__name__}: {exc}".strip()
+            continue
+        if size.lines > threshold:
+            return PreReviewCheck(threshold, size, pre_review_diff_too_large_reason(size.lines, threshold))
+        return PreReviewCheck(threshold, size, None)
+    reason = (
+        f"{PRE_REVIEW_UNMEASURED_PREFIX} git could not count the diff against "
+        f"{(base_sha or 'HEAD^')[:12]} ({last_error[:200] or 'unknown error'}); "
+        f"no paid review was started. Check the integration worktree, or set "
+        f"{PRE_REVIEW_MAX_DIFF_LINES_ENV}=0 to turn the check off"
+    )
+    return PreReviewCheck(threshold, None, reason, error=last_error)
 
 
 def split_guard_applies(blocked_sizes: Iterable[int | None], threshold: int | None = None) -> bool:

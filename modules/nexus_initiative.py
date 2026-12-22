@@ -1409,7 +1409,12 @@ class NexusInitiativeService:
                         review_blocked.setdefault(number, set()).add(str(row["experiment_id"]))
                     # #1178: the pre-review guard stopped this attempt before
                     # any paid review; one such stop already means "split".
-                    if str(row["error"] or "").startswith("diff_too_large:"):
+                    # The verification-stage stop sets the experiment error;
+                    # the authoritative stop right before the review (on the
+                    # integrated tree) sets the adoption reason.
+                    if review_size_stats.is_pre_review_size_stop(
+                        row["error"], row["adoption_reason"] if merge_stopped else None,
+                    ):
                         diff_too_large.setdefault(number, set()).add(str(row["experiment_id"]))
                     if merge_stopped and _is_integration_conflict(
                         row["adoption_status"], row["adoption_reason"]

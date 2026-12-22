@@ -445,6 +445,31 @@ class PipelineMixin:
                 )
             integrated_commit_sha = self._git_stdout(["rev-parse", "HEAD"], str(integration_path), elog).strip() or None
 
+            # #1178: the final tree is fixed from here on (publishing reuses
+            # it). Count its diff the way the paid reviewer will see it; over
+            # the split threshold - or unmeasurable while the guard is on - no
+            # push, no CI wait, no paid review: needs_review, branch and
+            # integration worktree kept, the reason goes on the issue.
+            review_base_sha = None
+            if self.reviewer is not None:
+                size_check, review_base_sha = self._pre_review_size_check(
+                    experiment_id, integration_path, elog,
+                )
+                if not size_check.allowed:
+                    keep_integration = True
+                    return self._finish_review(
+                        experiment_id,
+                        reason=size_check.reason,
+                        actual_files=actual_files,
+                        expected_files=expected_files,
+                        test_exit_code=test_exit_code,
+                        test_output=bounded_test_output,
+                        experiment_commit_sha=experiment_commit_sha,
+                        integrated_commit_sha=integrated_commit_sha,
+                        diagnostic_worktree_path=str(integration_path),
+                        elog=elog,
+                    )
+
             published_sha = integrated_commit_sha
             work_ref = self.github_work_tracking.for_experiment(experiment_id)
             if work_ref is None:
@@ -556,6 +581,7 @@ class PipelineMixin:
                     experiment_id, experiment.goal, work_ref, integration_path, elog,
                     gate_findings="; ".join(dict.fromkeys(review_findings)),
                     model_written_tests=getattr(experiment, "model_written_tests", None) or "",
+                    base_sha=review_base_sha,
                 )
                 if blocked is not None:
                     return self._finish_failure(
