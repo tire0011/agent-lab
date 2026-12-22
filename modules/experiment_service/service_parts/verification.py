@@ -29,7 +29,12 @@ from modules.measurement_refs import (
     check_changed_measurement_docs,
     measurement_ref_check_enabled,
 )
-from modules.review_size_stats import DiffSize, parse_numstat
+from modules.review_size_stats import (
+    DiffSize,
+    parse_numstat,
+    pre_review_diff_too_large_reason,
+    pre_review_max_diff_lines,
+)
 from modules.redaction import redact_outbound
 from modules.run_store import get_setting, replace_failure_triage, set_setting
 from modules.targeted_verification import (
@@ -2121,6 +2126,26 @@ class VerificationMixin:
                     "verifying", "measurement_ref_check_failed",
                     measurement_ref_error,
                 )
+
+        # #1178: a verified diff over the split threshold never reaches the
+        # paid review. The experiment ends needs_review with a split reason,
+        # the branch is kept, and no paid review is spent. The count is the
+        # same numstat measurement #821 stores next to the review verdict.
+        if final_status == STATUS_SUCCEEDED:
+            threshold = pre_review_max_diff_lines()
+            added = diff_size_fields.get("diff_added")
+            removed = diff_size_fields.get("diff_removed")
+            if threshold > 0 and added is not None and removed is not None:
+                lines = int(added) + int(removed)
+                if lines > threshold:
+                    final_status = STATUS_NEEDS_REVIEW
+                    error = pre_review_diff_too_large_reason(lines, threshold)
+                    elog.warning(
+                        "verifying", "pre_review_diff_too_large",
+                        error,
+                        diff_lines=lines,
+                        threshold=threshold,
+                    )
 
         self._record_verification_run(
             experiment_id,

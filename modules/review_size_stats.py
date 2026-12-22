@@ -35,6 +35,10 @@ BUCKETS: tuple[tuple[str, int | None], ...] = (
 
 SPLIT_DIFF_LINES_ENV = "NEXUS_SPLIT_DIFF_LINES"
 DEFAULT_SPLIT_DIFF_LINES = 300
+# Pre-review diff-size guard (#1178): a verified diff over this many changed
+# lines never reaches the paid review; the experiment ends needs_review with
+# a split reason instead. 0 disables the check.
+PRE_REVIEW_MAX_DIFF_LINES_ENV = "NEXUS_PRE_REVIEW_MAX_DIFF_LINES"
 # Review-blocked attempts with a large diff after which a plain retry stops.
 SPLIT_GUARD_ATTEMPTS = 2
 # Same wording as the planner's SPLIT instruction (#626): "too large to do in
@@ -195,6 +199,26 @@ def split_diff_lines() -> int:
     except ValueError:
         return DEFAULT_SPLIT_DIFF_LINES
     return value if value > 0 else DEFAULT_SPLIT_DIFF_LINES
+
+
+def pre_review_max_diff_lines() -> int:
+    """The pre-review diff-size threshold (#1178); 0 disables the check.
+
+    Defaults to :func:`split_diff_lines` so both guards share one threshold.
+    ``NEXUS_PRE_REVIEW_MAX_DIFF_LINES`` overrides it; 0 turns the check off.
+    """
+    raw = os.environ.get(PRE_REVIEW_MAX_DIFF_LINES_ENV, "").strip()
+    if not raw:
+        return split_diff_lines()
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return split_diff_lines()
+
+
+def pre_review_diff_too_large_reason(lines: int, threshold: int) -> str:
+    """The needs_review reason when a verified diff is over the threshold (#1178)."""
+    return f"diff_too_large: {lines} lines > {threshold}; split the issue"
 
 
 def split_guard_applies(blocked_sizes: Iterable[int | None], threshold: int | None = None) -> bool:
