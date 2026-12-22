@@ -101,6 +101,7 @@ from modules.llama_cpp_client import EARLY_STOP_REASONS, LlamaCppClient
 from modules.local_edit_format import EditDiff, EditFormatError, edits_to_diff
 from modules.local_model_rates import LocalModelRates, rates_from_timings
 from modules.local_run_metrics import CallRecord, RunMetrics, call_record, summary_line
+from modules.local_slot_cache import prefix_key, restore as slot_restore, save as slot_save
 from modules.local_test_first import generate_failing_tests
 from modules.sr_grammar import build_sr_grammar, sr_grammar_enabled, usable_path
 
@@ -955,19 +956,23 @@ async def build_prompt(task: str, working_dir: str, client: Any, *, max_output_t
                        margin_tokens: int = CONTEXT_MARGIN_TOKENS,
                        rates: tuple[float | None, float | None] = (None, None),
                        admission: bool = True, cold: bool = True,
+                       cached_prefix_tokens: int = 0,
                        likely_files: tuple[str, ...] = (),
                        rate_store: LocalModelRates | None = None,
                        on_reprobe: Callable[[dict[str, Any]], None] | None = None) -> PromptPlan:
     """Fit the local prompt into the server's context, or raise :class:`ContextTooSmallError`
     (or :class:`LocalTooSlowError` when *admission* is on and the rates cannot afford a patch).
 
-    *likely_files* (#720) narrows the named files, see :func:`_hinted_files`."""
+    *likely_files* (#720) narrows the named files, see :func:`_hinted_files`.
+    *cached_prefix_tokens* (#1164) is the part of the prompt a restored slot
+    already holds; it is not charged against the time budget."""
     n_ctx, n_ctx_source = await discover_context_size(client)
     essential, handover = split_handover(task)
     return await build_prompt_parts(
         essential, handover, working_dir, client, max_output_tokens=max_output_tokens,
         margin_tokens=margin_tokens, n_ctx=n_ctx, n_ctx_source=n_ctx_source, rates=rates,
-        admission=admission, cold=cold, likely_files=likely_files,
+        admission=admission, cold=cold, cached_prefix_tokens=cached_prefix_tokens,
+        likely_files=likely_files,
         rate_store=rate_store, on_reprobe=on_reprobe,
     )
 
@@ -2076,6 +2081,11 @@ class LocalCodingWorker:
         # #735: this run's ``Repo facts:`` block, for the paid handover.
         self.repo_facts_block = ""
         self.repo_facts_checked = False
+        # #1164: slot cache restore state for this run.
+        self.slot_restored = False
+        self.slot_cache_key = ""
+        self.last_ttft_s: float | None = None
+        self._slot_saved = False
 
     def run(self, *, task: str, working_dir: str, sandbox: str,
             timeout_seconds: float = 300, experiment_logger: Any | None = None,
@@ -2095,6 +2105,11 @@ class LocalCodingWorker:
         self.last_attempted_patch = ""
         self.repo_facts_block = ""
         self.repo_facts_checked = False
+        # #1164: slot cache state starts fresh each run.
+        self.slot_restored = False
+        self.slot_cache_key = ""
+        self.last_ttft_s = None
+        self._slot_saved = False
         # #685: another process may use the slot between runs; start cold.
         self._last_sent = None
         self._last_prefix_reuse = self._reuse_tokens = self._reuse_prompt_tokens = 0
@@ -2135,6 +2150,47 @@ class LocalCodingWorker:
             )
             self._log_run_metrics(experiment_logger, phase, success)
 
+    # Slot cache persistence (#1164)
+
+    async def _restore_slot_cache(self, n_ctx: int) -> int:
+        """Restore the slot's cached prefix from disk; returns the cached token count.
+
+        Computes the prefix key from the system prompt, model and n_ctx, then
+        asks the server to restore the slot from the matching ``<key>.bin``
+        file. On success, returns the system prompt's token count (the part
+        guaranteed to be in the restored slot and shared by every prompt); on
+        any failure, returns 0. Never raises.
+        """
+        self.slot_restored = False
+        self.slot_cache_key = ""
+        try:
+            model_id = str(getattr(self.client, "model", "") or "")
+            key = prefix_key(_SYSTEM_PROMPT, model_id, n_ctx)
+            self.slot_cache_key = key
+            if not await slot_restore(self.client, key):
+                return 0
+            self.slot_restored = True
+            counter = TokenCounter(self.client)
+            return max(0, int(await counter(_SYSTEM_PROMPT)))
+        except Exception as exc:
+            logger.info("slot cache restore failed: %s", exc)
+            return 0
+
+    async def _save_slot_cache(self) -> None:
+        """Persist the slot after the first successful call of a run (#1164).
+
+        Saves the slot state (which holds the prefix KV cache) to
+        ``<key>.bin`` so the next cold start can restore it. Runs at most
+        once per run; never raises.
+        """
+        if self._slot_saved or not self.slot_cache_key:
+            return
+        self._slot_saved = True
+        try:
+            await slot_save(self.client, self.slot_cache_key)
+        except Exception as exc:
+            logger.info("slot cache save failed: %s", exc)
+
     def _run(self, task: str, working_dir: str, sandbox: str, timeout_seconds: float,
              experiment_logger: Any | None, phase: str, started: float) -> WorkerResult:
         try:
@@ -2167,13 +2223,22 @@ class LocalCodingWorker:
             self._reprobe_context = (experiment_logger, phase)
             try:
                 # n_ctx is read once here and holds for this whole run.
-                plan = asyncio.run(build_prompt(prompt_task, working_dir, self.client,
-                                                max_output_tokens=self.max_tokens,
-                                                rates=self.rates.medians(),
-                                                admission=True,
-                                                likely_files=self.likely_files,
-                                                rate_store=self.rates,
-                                                on_reprobe=self._on_reprobe))
+                n_ctx, n_ctx_source = asyncio.run(discover_context_size(self.client))
+                # #1164: restore the slot's cached prefix from disk before the
+                # first call, so a cold start does not re-read the static prefix.
+                cached_prefix = asyncio.run(self._restore_slot_cache(n_ctx))
+                essential, handover = split_handover(prompt_task)
+                plan = asyncio.run(build_prompt_parts(
+                    essential, handover, working_dir, self.client,
+                    max_output_tokens=self.max_tokens,
+                    n_ctx=n_ctx, n_ctx_source=n_ctx_source,
+                    rates=self.rates.medians(),
+                    admission=True,
+                    cached_prefix_tokens=cached_prefix,
+                    likely_files=self.likely_files,
+                    rate_store=self.rates,
+                    on_reprobe=self._on_reprobe,
+                ))
             except ContextTooSmallError as exc:
                 self._log(experiment_logger, phase, "local_context_too_small", str(exc), warning=True)
                 return self._result(task, working_dir, "", str(exc), started, success=False, exit_code=1)
@@ -2212,6 +2277,8 @@ class LocalCodingWorker:
                             max_output_tokens=self.max_tokens,
                             rates=self.rates.medians(),
                             admission=True,
+                            cached_prefix_tokens=(plan.cached_prefix_tokens
+                                                  if self.slot_restored else 0),
                             likely_files=self.likely_files,
                             rate_store=self.rates, on_reprobe=self._on_reprobe,
                         ))
@@ -2806,6 +2873,9 @@ class LocalCodingWorker:
             prefix_reuse_tokens=self._reuse_tokens,
             prefix_reuse_ratio=_reuse_ratio(self._reuse_tokens, self._reuse_prompt_tokens),
             sr_grammar=self.sr_grammar,
+            # #1164: slot cache restore state and measured TTFT.
+            slot_restored=self.slot_restored,
+            ttft_s=self.last_ttft_s,
         )
         if self.last_plan is not None:
             fields.update(file_level=self.last_plan.file_level,
@@ -2908,8 +2978,21 @@ class LocalCodingWorker:
                                           fields.get("prompt_tokens"), temperature=temperature, seed=seed)
             if self._metrics is not None:
                 self._metrics.record_call(self._last_call)
+            # #1164: capture TTFT from the stream measurements for the run metrics.
+            stream = getattr(self.client, "last_stream", None)
+            if isinstance(stream, dict):
+                ttft = stream.get("ttft_seconds")
+                if isinstance(ttft, (int, float)) and not isinstance(ttft, bool):
+                    self.last_ttft_s = float(ttft)
             if outcome == "ok":
                 self.rates.record(timings)  # never raises
+                # #1164: persist the slot after the first successful call so
+                # the prefix KV cache survives restarts.
+                if not self._slot_saved and self.slot_cache_key:
+                    try:
+                        asyncio.run(self._save_slot_cache())
+                    except Exception:
+                        logger.debug("slot cache save failed", exc_info=True)
             elif stop.get("stop_reason") == "prompt_too_slow":
                 # Do this before the generic partial-timings path.  A server may
                 # report prompt timings without producing a content token; if
