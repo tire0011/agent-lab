@@ -39,10 +39,13 @@ and no verdicts, not a ``speed_only`` admission.
 Every server is terminated **and reaped** before the next model starts. When
 termination cannot be confirmed (:class:`ServerCleanupError`) the run aborts:
 every remaining model gets an ``error`` row and no further server is launched,
-so two servers can never overlap. The run also aborts when the launcher raises
-before returning a handle (#1162): whether it spawned a server before raising
-is then unknown, so the probe fails closed and treats it as an unconfirmed
-cleanup.
+so two servers can never overlap. The same fail-closed rule applies when the
+launcher raises before returning a handle (#1162) without confirming that no
+server is left running: whether it spawned one first is then unknown, so the
+run aborts. A launcher that reaped the server before raising says so by
+marking its exception (:func:`mark_server_reaped`, which
+:func:`start_isolated_server` does for its plain RuntimeError/TimeoutError);
+that is an ordinary per-model error and the run continues with the next model.
 
 The ``local_model_bakeoffs.status`` column has no CHECK constraint (neither in
 the #690 original nor now), so ``speed_only``/``skipped_memory`` need no
@@ -152,6 +155,31 @@ class ServerCleanupError(RuntimeError):
     """
 
 
+# Attribute set on a launcher exception that was raised only after the
+# launcher confirmed no server is left running (#1162).
+REAPED_ATTRIBUTE = "server_reaped"
+
+
+def mark_server_reaped(exc: BaseException) -> BaseException:
+    """Mark *exc* as raised only after the launcher confirmed the server dead.
+
+    :func:`start_isolated_server` terminates and reaps the process before
+    re-raising, so its plain RuntimeError/TimeoutError carry this mark, and
+    :func:`probe_model` treats a marked launch failure as an ordinary
+    per-model error: the run continues with the next model. An unmarked
+    launcher exception raised before a handle was returned means a server may
+    still be alive, so the run fails closed and aborts. Returns *exc* so a
+    launcher can raise it inline.
+    """
+    setattr(exc, REAPED_ATTRIBUTE, True)
+    return exc
+
+
+def server_reaped(exc: BaseException) -> bool:
+    """Whether *exc* carries the :func:`mark_server_reaped` mark (#1162)."""
+    return bool(getattr(exc, REAPED_ATTRIBUTE, False))
+
+
 def _terminate_and_reap(proc: Any, *, what: str) -> None:
     """Terminate *proc* and confirm it exited.
 
@@ -196,11 +224,22 @@ def start_isolated_server(argv: list[str], *, url: str, ready_timeout: float = 1
     """Start the isolated ``llama-server`` in *argv* and wait for ``url``/health.
 
     The caller owns the returned handle and must :meth:`ServerHandle.stop` it.
-    Raises when the server exits early or never becomes ready; the process is
-    terminated and reaped first either way, and :class:`ServerCleanupError`
-    propagates when that cannot be confirmed.
+    Raises when the server binary cannot be executed, the server exits early
+    or never becomes ready; the process is terminated and reaped first either
+    way, and :class:`ServerCleanupError` propagates when that cannot be
+    confirmed. An error raised after a successful reap (or by *popen* itself,
+    which leaves no process behind) is marked with :func:`mark_server_reaped`,
+    so :func:`probe_model` can tell a cleanly reaped launch failure apart from
+    an unconfirmed cleanup (#1162).
     """
-    proc = popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        proc = popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception as exc:
+        # Popen itself failed (e.g. the server binary is missing): it raises
+        # only after the child has exited and been reaped, so no server is
+        # left running - a cleanly failed launch, marked like the errors below.
+        mark_server_reaped(exc)
+        raise
     try:
         deadline = time.monotonic() + ready_timeout
         while time.monotonic() < deadline:
@@ -215,11 +254,15 @@ def start_isolated_server(argv: list[str], *, url: str, ready_timeout: float = 1
             except (urllib.error.URLError, OSError):
                 time.sleep(0.5)
         raise TimeoutError(f"llama-server did not answer {url}/health within {ready_timeout:g}s")
-    except BaseException:
+    except BaseException as exc:
         # The server never became ready (or the wait was interrupted):
         # terminate and reap it before the error propagates, so the next model
-        # can never overlap with it.
+        # can never overlap with it. When the reap itself fails,
+        # ServerCleanupError propagates instead, unmarked.
         _terminate_and_reap(proc, what="llama-server that never became ready")
+        # The reap succeeded, so the launch failed cleanly; mark the error so
+        # probe_model continues with the next model (#1162).
+        mark_server_reaped(exc)
         raise
 
 
@@ -311,12 +354,16 @@ def probe_model(model_path: Path, *, ctx: int, threads: int, server_bin: str,
 
     The server is always stopped and reaped again - also when the bench
     raises - before this returns, so the next model never overlaps with it.
-    A launcher that raises before returning a handle (#1162) leaves it unknown
-    whether it spawned a server first, so that is failed closed as
-    ``cleanup_failed=True`` too. A row with ``cleanup_failed=True`` means no
-    server may be assumed dead: the caller must launch no further server.
-    Nothing is recorded as a successful measurement unless the bench provably
-    completed (zero failed prompts) and produced usable rates.
+    A launcher that raises before returning a handle (#1162) is failed closed
+    as ``cleanup_failed=True`` unless its exception carries the
+    :func:`mark_server_reaped` mark, i.e. the launcher confirmed no server is
+    left running (:func:`start_isolated_server` marks its plain RuntimeError
+    and TimeoutError that way after reaping); a marked failure is an ordinary
+    per-model error and the run continues with the next model. A row with
+    ``cleanup_failed=True`` means no server may be assumed dead: the caller
+    must launch no further server. Nothing is recorded as a successful
+    measurement unless the bench provably completed (zero failed prompts) and
+    produced usable rates.
     """
     row: dict[str, Any] = {"model": model_path.name}
     details: dict[str, Any] = {"model_path": str(model_path)}
@@ -363,17 +410,26 @@ def probe_model(model_path: Path, *, ctx: int, threads: int, server_bin: str,
         speed = bench_fn(url, seed=seed, timeout=bench_timeout)
     except Exception as exc:  # noqa: BLE001 - one failed model must not stop the others
         failure = f"{type(exc).__name__}: {exc}"
-        if handle is None and not isinstance(exc, ServerCleanupError):
-            # #1162: the launcher raised before returning a handle, so whether
-            # it spawned a server before raising is unknown. Fail closed: treat
-            # it as an unconfirmed cleanup, so the run aborts and no further
-            # server is started. (A bench failure is different: the handle
-            # exists and the finally block below stops the server.)
+        if handle is not None:
+            # The launcher returned a handle, so this is a bench failure; the
+            # finally block below stops the server.
+            cleanup_failed = isinstance(exc, ServerCleanupError)
+        elif isinstance(exc, ServerCleanupError):
+            # The launcher itself could not confirm the server dead.
+            cleanup_failed = True
+        elif server_reaped(exc):
+            # The launcher reaped the server before raising (marked error,
+            # e.g. start_isolated_server's RuntimeError/TimeoutError): the
+            # launch failed cleanly, so this is an ordinary per-model error
+            # and the run continues with the next model (#1162).
+            cleanup_failed = False
+        else:
+            # The launcher raised before returning a handle without confirming
+            # any server dead, so whether it spawned one first is unknown.
+            # Fail closed: unconfirmed cleanup, the run aborts (#1162).
             cleanup_failed = True
             failure += ("; the launcher raised before returning a handle, so "
                         "whether a server is still alive is unknown")
-        else:
-            cleanup_failed = isinstance(exc, ServerCleanupError)
     finally:
         if handle is not None:
             try:
@@ -446,7 +502,11 @@ def run_probe(models: list[Path], *, db_path: str = DEFAULT_DB_PATH,
 
     *launcher*, *bench_fn* and *port_picker* are injectable so tests can run
     the whole flow without a real server. *draft*/*replay* default to
-    :func:`draft_settings`/:func:`replay_settings`.
+    :func:`draft_settings`/:func:`replay_settings`. A launcher must either
+    return a handle, raise :class:`ServerCleanupError`, or raise an exception
+    marked with :func:`mark_server_reaped` (confirming no server is left
+    running); any other exception before a handle aborts the run fail-closed
+    (#1162).
 
     When a server cannot be confirmed stopped, or the probe of a model crashes
     with a server possibly still alive, the run aborts: every remaining model

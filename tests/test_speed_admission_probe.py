@@ -17,10 +17,14 @@ Review follow-ups for experiment 07da8eca, also covered here:
   kill, :class:`ServerCleanupError` aborts the run and no further server is
   launched;
 - a launcher that raises before returning a handle (#1162) is failed closed as
-  an unconfirmed cleanup: whether it spawned a server before raising is
-  unknown, so the run aborts and no further server is launched;
-- interruption, a halfway crash and running the probe twice leave consistent
-  rows behind.
+  an unconfirmed cleanup unless its error is marked as reaped
+  (:func:`mark_server_reaped`): the production launcher marks its plain
+  RuntimeError/TimeoutError after reaping, so one broken or slow-loading GGUF
+  stays an ordinary per-model error and later models are still probed, while
+  an unmarked post-spawn failure aborts the run and prevents further launches;
+- interruption (also during a launch), a halfway crash and running the probe
+  twice - including a rerun after an aborted run - leave consistent rows
+  behind.
 """
 
 from __future__ import annotations
@@ -32,6 +36,7 @@ import socket
 import subprocess
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -137,6 +142,51 @@ class _FakeProc:
 
     def wait(self, timeout=None):
         raise subprocess.TimeoutExpired(cmd="llama-server", timeout=timeout)
+
+
+class _ControllableProc:
+    """A subprocess stand-in whose exit the test controls.
+
+    ``exit_code=None`` means still running; :meth:`terminate` and
+    :meth:`kill` make it exit, so a reap succeeds.
+    """
+
+    def __init__(self, exit_code: int | None = None, pid: int = 4242) -> None:
+        self.exit_code = exit_code
+        self.returncode = exit_code
+        self.terminated = 0
+        self.killed = 0
+        self.pid = pid
+
+    def poll(self):
+        return self.exit_code
+
+    def terminate(self) -> None:
+        self.terminated += 1
+        self.exit_code = 0
+        self.returncode = 0
+
+    def kill(self) -> None:
+        self.killed += 1
+        self.exit_code = -9
+        self.returncode = -9
+
+    def wait(self, timeout=None):
+        if self.exit_code is None:
+            raise subprocess.TimeoutExpired(cmd="llama-server", timeout=timeout)
+        return self.exit_code
+
+
+class _HealthResponse:
+    """A stand-in for the urlopen response of a healthy server."""
+
+    status = 200
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
 
 
 class _FakeLauncher:
@@ -409,12 +459,48 @@ class ProbeTests(unittest.TestCase):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             sock.bind(("127.0.0.1", 0))
             port = int(sock.getsockname()[1])
-        with self.assertRaises(probe.ServerCleanupError):
+        with self.assertRaises(probe.ServerCleanupError) as cm:
             probe.start_isolated_server(
                 ["llama-server", "--port", str(port)],
                 url=f"http://127.0.0.1:{port}", ready_timeout=0.05, popen=fake_popen)
         self.assertEqual(1, proc.terminated)
         self.assertEqual(1, proc.killed)
+        # An unconfirmed cleanup is never marked as reaped (#1162).
+        self.assertFalse(probe.server_reaped(cm.exception))
+
+    def test_start_isolated_server_marks_exit_before_ready_as_reaped(self):
+        """#1162: the plain RuntimeError is raised only after the (trivial)
+        reap of the already-dead process, so it carries the reaped mark."""
+        proc = _ControllableProc(exit_code=1)
+
+        def fake_popen(argv, **_kwargs):
+            return proc
+
+        with self.assertRaises(RuntimeError) as cm:
+            probe.start_isolated_server(
+                ["llama-server"], url="http://127.0.0.1:1", popen=fake_popen)
+        self.assertIn("before becoming ready", str(cm.exception))
+        self.assertTrue(probe.server_reaped(cm.exception))
+        # The process was already dead: nothing to terminate.
+        self.assertEqual(0, proc.terminated)
+
+    def test_start_isolated_server_marks_timeout_as_reaped(self):
+        """#1162: the plain TimeoutError is raised only after the server was
+        terminated and reaped, so it carries the reaped mark."""
+        proc = _ControllableProc()
+
+        def fake_popen(argv, **_kwargs):
+            return proc
+
+        with mock.patch("urllib.request.urlopen",
+                        side_effect=urllib.error.URLError("refused")):
+            with self.assertRaises(TimeoutError) as cm:
+                probe.start_isolated_server(
+                    ["llama-server"], url="http://127.0.0.1:1", ready_timeout=0.05,
+                    popen=fake_popen)
+        self.assertIn("did not answer", str(cm.exception))
+        self.assertTrue(probe.server_reaped(cm.exception))
+        self.assertEqual(1, proc.terminated)
 
     def test_unconfirmed_server_stop_aborts_the_run(self):
         class Launcher:
@@ -480,10 +566,74 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual("a.gguf", stored[0]["model"])
         self.assertEqual("speed_only", stored[0]["status"])
 
+    def test_interrupt_during_launch_reaps_the_server_and_propagates(self):
+        """KeyboardInterrupt while the production launcher waits for /health:
+        the launcher reaps the half-started server, the interrupt propagates,
+        and the rows already written survive (#1162)."""
+        model_c = self.models_dir / "c.gguf"
+        model_c.write_bytes(b"c" * 1024)
+        procs: list[_ControllableProc] = []
+
+        def fake_popen(argv, **_kwargs):
+            proc = _ControllableProc(pid=4000 + len(procs))
+            procs.append(proc)
+            return proc
+
+        def launcher(argv, *, url):
+            return probe.start_isolated_server(argv, url=url, popen=fake_popen)
+
+        health_calls = {"n": 0}
+
+        def fake_urlopen(*args, **kwargs):
+            health_calls["n"] += 1
+            if health_calls["n"] == 2:
+                raise KeyboardInterrupt
+            return _HealthResponse()
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_probe(models=[self.model_a, self.model_b, model_c],
+                               launcher=launcher)
+        # Model a was probed and its server stopped; model b's server was
+        # reaped by the launcher when the interrupt hit; model c never launched.
+        self.assertEqual(2, len(procs))
+        self.assertEqual(1, procs[0].terminated)
+        self.assertEqual(1, procs[1].terminated)
+        stored = list_bakeoffs(10, db_path=self.db)
+        self.assertEqual(1, len(stored))
+        self.assertEqual("a.gguf", stored[0]["model"])
+        self.assertEqual("speed_only", stored[0]["status"])
+
+    def test_probe_crash_aborts_the_run(self):
+        """An exception escaping probe_model (here: the port picker) fails
+        closed: the crashing model gets an error row and no further server is
+        launched, because a server may still be alive."""
+        model_c = self.models_dir / "c.gguf"
+        model_c.write_bytes(b"c" * 1024)
+        picks = {"n": 0}
+
+        def flaky_picker():
+            picks["n"] += 1
+            if picks["n"] == 2:
+                raise RuntimeError("no free port")
+            return 8123
+
+        rows = self.run_probe(models=[self.model_a, self.model_b, model_c],
+                              port_picker=flaky_picker)
+        self.assertEqual(["speed_only", "error", "error"],
+                         [row["status"] for row in rows])
+        self.assertIn("probe crashed", rows[1]["error"])
+        self.assertIn("not probed", rows[2]["error"])
+        # Only the first model was ever launched.
+        self.assertEqual(1, len(self.launcher.calls))
+        by_model = {row["model"]: row for row in list_bakeoffs(10, db_path=self.db)}
+        self.assertTrue(by_model["c.gguf"]["details"]["aborted"])
+
     def test_launcher_failure_before_returning_a_handle_aborts_the_run(self):
-        """#1162: a launcher that raised never returned a handle, so whether it
-        spawned a server before raising is unknown - fail closed, no further
-        launch, even when the launcher failed before spawning anything."""
+        """#1162: an unmarked launcher exception before a handle means a
+        server may still be alive - fail closed, no further launch, even when
+        the launcher failed before spawning anything. (A launcher that reaped
+        first marks its error; see the continuation tests below.)"""
         model_c = self.models_dir / "c.gguf"
         model_c.write_bytes(b"c" * 1024)
 
@@ -552,6 +702,129 @@ class ProbeTests(unittest.TestCase):
         self.assertTrue(self.launcher.handles[0].stopped)
         self.assertFalse(self.launcher.handles[1].stopped)
 
+    def test_launcher_failure_on_one_model_does_not_stop_the_others(self):
+        """#1162: a launch failure the launcher reaped before raising (marked
+        error) is an ordinary per-model error - the third model is probed."""
+        model_c = self.models_dir / "c.gguf"
+        model_c.write_bytes(b"c" * 1024)
+
+        class ReapingLauncher:
+            """Fails the second launch, but only after confirming no server is
+            left running (marks the error like start_isolated_server does)."""
+
+            def __init__(self, inner) -> None:
+                self.inner = inner
+                self.calls: list[tuple[list[str], str]] = []
+
+            def __call__(self, argv, *, url):
+                self.calls.append((list(argv), url))
+                if len(self.calls) == 2:
+                    raise probe.mark_server_reaped(RuntimeError("exec failed"))
+                return self.inner(argv, url=url)
+
+        reaping = ReapingLauncher(self.launcher)
+        rows = self.run_probe(models=[self.model_a, self.model_b, model_c],
+                              launcher=reaping)
+        self.assertEqual(["speed_only", "error", "speed_only"],
+                         [row["status"] for row in rows])
+        self.assertIn("exec failed", rows[1]["error"])
+        self.assertNotIn("before returning a handle", rows[1]["error"])
+        # The run continued: the third model was launched and probed.
+        self.assertEqual(3, len(reaping.calls))
+        by_model = {row["model"]: row for row in list_bakeoffs(10, db_path=self.db)}
+        self.assertNotIn("cleanup_failed", by_model["b.gguf"]["details"])
+        self.assertNotIn("aborted", by_model["c.gguf"]["details"])
+        self.assertEqual("speed_only", by_model["c.gguf"]["status"])
+        # Only the two servers that started exist, and both were stopped.
+        self.assertEqual(2, len(self.launcher.handles))
+        self.assertTrue(all(handle.stopped for handle in self.launcher.handles))
+
+    def test_production_launcher_exit_before_ready_does_not_stop_the_others(self):
+        """#1162: start_isolated_server's plain RuntimeError (server exited
+        before becoming ready) is raised only after the process was reaped,
+        so one broken GGUF must not abort the probe."""
+        model_c = self.models_dir / "c.gguf"
+        model_c.write_bytes(b"c" * 1024)
+        procs: list[_ControllableProc] = []
+
+        def fake_popen(argv, **_kwargs):
+            # The second model's server exits immediately (broken GGUF).
+            proc = _ControllableProc(exit_code=1 if len(procs) == 1 else None,
+                                     pid=4000 + len(procs))
+            procs.append(proc)
+            return proc
+
+        def launcher(argv, *, url):
+            return probe.start_isolated_server(argv, url=url, popen=fake_popen)
+
+        with mock.patch("urllib.request.urlopen", return_value=_HealthResponse()):
+            rows = self.run_probe(models=[self.model_a, self.model_b, model_c],
+                                 launcher=launcher)
+        self.assertEqual(["speed_only", "error", "speed_only"],
+                         [row["status"] for row in rows])
+        self.assertIn("before becoming ready", rows[1]["error"])
+        self.assertIsNone(rows[2]["error"])
+        by_model = {row["model"]: row for row in list_bakeoffs(10, db_path=self.db)}
+        self.assertNotIn("cleanup_failed", by_model["b.gguf"]["details"])
+        self.assertNotIn("aborted", by_model["c.gguf"]["details"])
+        # All three servers were launched; the two live ones were stopped and
+        # the already-dead one needed no reap.
+        self.assertEqual(3, len(procs))
+        self.assertEqual(1, procs[0].terminated)
+        self.assertEqual(0, procs[1].terminated)
+        self.assertEqual(1, procs[2].terminated)
+
+    def test_production_launcher_popen_failure_does_not_abort_the_run(self):
+        """#1162: a server binary that cannot be executed (Popen raises)
+        leaves no process behind, so every model gets its own error row - the
+        run must not abort with 'not probed' rows."""
+        def fake_popen(argv, **_kwargs):
+            raise FileNotFoundError("no such file: llama-server")
+
+        def launcher(argv, *, url):
+            return probe.start_isolated_server(argv, url=url, popen=fake_popen)
+
+        rows = self.run_probe(launcher=launcher)
+        self.assertEqual(["error", "error"], [row["status"] for row in rows])
+        for row in rows:
+            self.assertIn("FileNotFoundError", row["error"])
+            self.assertNotIn("not probed", row["error"])
+        by_model = {row["model"]: row for row in list_bakeoffs(10, db_path=self.db)}
+        for row in by_model.values():
+            self.assertNotIn("cleanup_failed", row["details"])
+            self.assertNotIn("aborted", row["details"])
+
+    def test_production_launcher_timeout_after_reap_does_not_abort_the_run(self):
+        """#1162: a slow-loading GGUF (health timeout) is reaped by
+        start_isolated_server before its TimeoutError propagates, so every
+        model gets its own error row - none may be 'not probed'."""
+        procs: list[_ControllableProc] = []
+
+        def fake_popen(argv, **_kwargs):
+            proc = _ControllableProc(pid=4000 + len(procs))
+            procs.append(proc)
+            return proc
+
+        def launcher(argv, *, url):
+            return probe.start_isolated_server(argv, url=url, ready_timeout=0.05,
+                                               popen=fake_popen)
+
+        with mock.patch("urllib.request.urlopen",
+                        side_effect=urllib.error.URLError("connection refused")):
+            rows = self.run_probe(launcher=launcher)
+        self.assertEqual(["error", "error"], [row["status"] for row in rows])
+        for row in rows:
+            self.assertIn("did not answer", row["error"])
+            self.assertNotIn("not probed", row["error"])
+        # Both models were launched (the run did not abort) and both servers
+        # were reaped after the timeout.
+        self.assertEqual(2, len(procs))
+        self.assertTrue(all(proc.terminated == 1 for proc in procs))
+        by_model = {row["model"]: row for row in list_bakeoffs(10, db_path=self.db)}
+        for row in by_model.values():
+            self.assertNotIn("cleanup_failed", row["details"])
+            self.assertNotIn("aborted", row["details"])
+
     def test_running_twice_writes_two_complete_runs(self):
         self.run_probe(run_id="run-1")
         self.run_probe(run_id="run-2")
@@ -563,6 +836,29 @@ class ProbeTests(unittest.TestCase):
         # Each run launched and stopped its own two servers.
         self.assertEqual(4, len(self.launcher.calls))
         self.assertTrue(all(handle.stopped for handle in self.launcher.handles))
+
+    def test_rerun_after_an_aborted_run_probes_every_model(self):
+        """An aborted run leaves no sticky state: a rerun probes every model."""
+        class FailingLauncher:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def __call__(self, argv, *, url):
+                self.calls += 1
+                raise RuntimeError("exec failed")  # unmarked: fail closed
+
+        rows = self.run_probe(launcher=FailingLauncher(), run_id="run-aborted")
+        self.assertEqual(["error", "error"], [row["status"] for row in rows])
+        self.assertIn("not probed", rows[1]["error"])
+
+        rows = self.run_probe(run_id="run-rerun")
+        self.assertEqual(["speed_only", "speed_only"],
+                         [row["status"] for row in rows])
+        stored = list_bakeoffs(10, db_path=self.db)
+        self.assertEqual(4, len(stored))
+        rerun = [row for row in stored if row["run_id"] == "run-rerun"]
+        self.assertEqual(2, len(rerun))
+        self.assertTrue(all(row["status"] == "speed_only" for row in rerun))
 
 
 if __name__ == "__main__":
