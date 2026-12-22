@@ -435,6 +435,23 @@ class _DraftLogger:
     info = warning = error = _record
 
 
+_REFUSAL_REASON_MAX = 500
+
+
+def _refusal_reason_text(error: str, kind: str) -> str:
+    """The stored ``not_called`` reason (#1166): the full refusal text.
+
+    The text keeps the ``local_too_slow`` / ``context_too_small`` kind prefix
+    so ``api_routers.experiments._reason_kind`` still buckets it, carries the
+    admission numbers :func:`modules.measurement_health.parse_refusal_numbers`
+    reads (#1157), and is bounded to a single line of at most 500 characters.
+    """
+    text = " ".join(str(error).split())
+    if not text.startswith(kind):
+        text = f"{kind}: {text}"
+    return text[:_REFUSAL_REASON_MAX]
+
+
 def _classify_outcome(result: Any, worker: Any, changed: list[str], *,
                       deadline_exceeded: bool = False) -> tuple[str, tuple[str, ...], str | None]:
     """Map a finished worker run to a terminal outcome, the test ids and the reason.
@@ -448,7 +465,10 @@ def _classify_outcome(result: Any, worker: Any, changed: list[str], *,
     its budget or timed out) and for ``not_called`` (the admission refusal
     ``local_too_slow`` / ``context_too_small`` that kept the local model from
     being called at all, #1138/#1140): the two outcomes are distinct so the
-    weekly statistics can tell a slow GPU from an unreachable one.
+    weekly statistics can tell a slow GPU from an unreachable one. Since #1166
+    the ``not_called`` reason is the full refusal text (kind prefix, newlines
+    collapsed, at most 500 characters), not just the kind, so the refusal
+    numbers stay visible through GET /local-drafts (#1157).
     """
     from modules.local_coding_worker import local_not_called_reason
     from modules.no_changes_cause import EDIT_FORMAT, classify
@@ -471,7 +491,7 @@ def _classify_outcome(result: Any, worker: Any, changed: list[str], *,
         return OUTCOME_TOO_SLOW, tests, REASON_DEADLINE
     not_called = local_not_called_reason(error)
     if not_called:
-        return OUTCOME_NOT_CALLED, tests, not_called
+        return OUTCOME_NOT_CALLED, tests, _refusal_reason_text(error, not_called)
     if error and classify(error, []) == EDIT_FORMAT:
         return OUTCOME_EDIT_FORMAT, tests, None
     if not implementation_changed:

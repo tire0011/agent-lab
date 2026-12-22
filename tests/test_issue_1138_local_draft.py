@@ -79,14 +79,19 @@ class DraftTests(unittest.TestCase):
         self.client.context_size.return_value = 512
         row = self.finish()
         self.client.complete.assert_not_called()
-        self.assertEqual((row["outcome"], row["reason"]), ("not_called", "context_too_small"))
+        self.assertEqual(row["outcome"], "not_called")
+        # #1166: the reason is the full refusal text, still kind-prefixed.
+        self.assertEqual(coding.local_not_called_reason(row["reason"]), "context_too_small")
+        self.assertTrue(row["reason"].startswith("context_too_small:"))
 
     def test_short_override_refuses_once(self):
         with patch.dict(os.environ, {draft.ENV_DRAFT_SECONDS: "300"}), \
                 patch.object(coding, "_maybe_reprobe", return_value={}):
             row = self.finish()
         self.client.complete.assert_not_called()
-        self.assertEqual((row["outcome"], row["reason"]), ("not_called", "local_too_slow"))
+        self.assertEqual(row["outcome"], "not_called")
+        self.assertEqual(coding.local_not_called_reason(row["reason"]), "local_too_slow")
+        self.assertTrue(row["reason"].startswith("local_too_slow:"))
 
     def applied(self):
         self.changed.return_value = ["calc.py", "tests/test_calc.py"]
