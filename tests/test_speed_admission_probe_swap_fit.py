@@ -5,12 +5,17 @@ When a GGUF does not fit in MemAvailable the probe records
 llama-server is loaded, no candidate of 7B or more can ever be measured, so
 the row now also carries read-only evidence whether the model would fit if
 it *replaced* the live model: ``live_server_rss_bytes`` scans a (fake) /proc
-tree for the process whose executable basename is ``llama-server`` **and**
-whose cmdline carries ``--port 8080`` (both are required - the port alone
-could belong to an unrelated application, whose RSS would give a false swap
-verdict) and reads its VmRSS, parsed as raw bytes so an undecodable status
-file yields an unknown RSS instead of aborting the run. ``probe_model``
-writes ``live_rss_bytes``, ``mem_if_swapped_bytes`` and ``fits_if_swapped``
+tree for the process whose ``exe`` symlink resolves to a ``llama-server``
+executable (the kernel-recorded identity - argv[0] in the cmdline is
+spoofable via ``exec -a`` and must not supply a false RSS, #1176 review)
+**and** whose cmdline carries ``--port 8080`` (both are required - the port
+alone could belong to an unrelated application, whose RSS would give a false
+swap verdict) and reads its VmRSS, parsed as raw bytes so an undecodable
+status file yields an unknown RSS instead of aborting the run. The scan
+continues past a matching process whose status is unreadable or has no
+usable VmRSS line, so another matching llama-server on the same port can
+still supply the RSS (#1176 review). ``probe_model`` writes
+``live_rss_bytes``, ``mem_if_swapped_bytes`` and ``fits_if_swapped``
 into the details. The Markdown table gains a ``fits if swapped`` column
 (yes/no/unknown) and the ``--comment`` output names every yes candidate as
 "measurable only with a swap; owner run needed".
@@ -42,18 +47,27 @@ REPLAY = {"timeout": 900.0, "max_output_tokens": 4096}
 LLAMA_CMDLINE_8080 = (b"llama-server\x00--model\x00/opt/local-models/live.gguf\x00"
                       b"--host\x00127.0.0.1\x00--port\x008080\x00--threads\x004\x00")
 
+# The exe symlink target of the live server. A dangling symlink is fine:
+# readlink only reads the link, and the fake tree contains no real binaries.
+LLAMA_EXE = "/usr/local/bin/llama-server"
+
 
 def _add_process(proc_root: Path, pid: int, cmdline: bytes,
-                 status: str | bytes | None) -> Path:
+                 status: str | bytes | None, exe: str | None = None) -> Path:
     """One fake ``/proc/<pid>``; ``status=None`` makes status a directory.
 
     A directory cannot be read as a text file (IsADirectoryError, an OSError)
     even for root, which is how the unreadable-status case is faked. Bytes
-    status allows undecodable content (the invalid-UTF-8 case).
+    status allows undecodable content (the invalid-UTF-8 case). ``exe`` is
+    the target of the ``/proc/<pid>/exe`` symlink (dangling is fine);
+    ``exe=None`` leaves the symlink absent, which is how an unreadable exe
+    is faked - identity then cannot be confirmed and the process is skipped.
     """
     entry = proc_root / str(pid)
     entry.mkdir(parents=True)
     (entry / "cmdline").write_bytes(cmdline)
+    if exe is not None:
+        (entry / "exe").symlink_to(exe)
     if status is None:
         (entry / "status").mkdir()
     elif isinstance(status, bytes):
@@ -103,8 +117,9 @@ def test_live_server_rss_bytes_reads_vm_rss_of_the_live_port_process(tmp_path):
     # An unrelated application is never the live server, whatever port its
     # cmdline carries: its RSS must not supply a swap verdict (#1174 review).
     _add_process(proc_root, 100, b"some-other-app\x00--port\x009090\x00",
-                 _status_with_rss(5))
-    _add_process(proc_root, 4242, LLAMA_CMDLINE_8080, _status_with_rss(3000000))
+                 _status_with_rss(5), exe="/usr/bin/some-other-app")
+    _add_process(proc_root, 4242, LLAMA_CMDLINE_8080, _status_with_rss(3000000),
+                 exe=LLAMA_EXE)
     assert probe.live_server_rss_bytes(proc_root) == 3000000 * 1024
     # Even when asked for that port explicitly, the unrelated app is ignored.
     assert probe.live_server_rss_bytes(proc_root, port=9090) is None
@@ -116,8 +131,9 @@ def test_unrelated_process_on_the_live_port_preceding_the_real_server_is_ignored
     proc_root.mkdir()
     # Lower pid, same --port 8080, but not a llama-server executable.
     _add_process(proc_root, 100, b"some-other-app\x00--port\x008080\x00",
-                 _status_with_rss(5))
-    _add_process(proc_root, 4242, LLAMA_CMDLINE_8080, _status_with_rss(3000000))
+                 _status_with_rss(5), exe="/usr/bin/some-other-app")
+    _add_process(proc_root, 4242, LLAMA_CMDLINE_8080, _status_with_rss(3000000),
+                 exe=LLAMA_EXE)
     assert probe.live_server_rss_bytes(proc_root) == 3000000 * 1024
 
 
@@ -125,7 +141,7 @@ def test_unrelated_process_on_the_live_port_alone_is_not_the_live_server(tmp_pat
     proc_root = tmp_path / "proc"
     proc_root.mkdir()
     _add_process(proc_root, 100, b"some-other-app\x00--port\x008080\x00",
-                 _status_with_rss(5))
+                 _status_with_rss(5), exe="/usr/bin/some-other-app")
     assert probe.live_server_rss_bytes(proc_root) is None
     # The probe records an unknown swap fit and launches nothing.
     meminfo = _meminfo(tmp_path / "meminfo", 1000000)
@@ -140,21 +156,86 @@ def test_unrelated_process_on_the_live_port_alone_is_not_the_live_server(tmp_pat
     assert launcher.calls == []
 
 
-def test_live_server_rss_bytes_matches_a_full_path_executable(tmp_path):
-    """The live server is exec'd by path, so argv[0] may carry directories."""
+def test_live_server_rss_bytes_matches_a_full_path_exe_symlink(tmp_path):
+    """The exe symlink target carries directories; the basename identifies."""
     proc_root = tmp_path / "proc"
     proc_root.mkdir()
     _add_process(proc_root, 4242,
                  b"/usr/local/bin/llama-server\x00--model\x00/live.gguf\x00"
                  b"--port\x008080\x00",
-                 _status_with_rss(2000))
+                 _status_with_rss(2000), exe=LLAMA_EXE)
     assert probe.live_server_rss_bytes(proc_root) == 2000 * 1024
+
+
+def test_spoofed_argv0_does_not_supply_a_false_rss(tmp_path):
+    """#1176 review: argv[0] is spoofable; the exe symlink is the identity."""
+    proc_root = tmp_path / "proc"
+    proc_root.mkdir()
+    # `exec -a llama-server some-other-app --port 8080`: argv[0] claims to be
+    # llama-server, but the kernel-recorded exe is the other binary.
+    _add_process(proc_root, 100, b"llama-server\x00--port\x008080\x00",
+                 _status_with_rss(5), exe="/usr/bin/some-other-app")
+    assert probe.live_server_rss_bytes(proc_root) is None
+    # The probe records an unknown swap fit and launches nothing.
+    meminfo = _meminfo(tmp_path / "meminfo", 1000000)
+    model = tmp_path / "candidate.gguf"
+    model.write_bytes(b"x" * 100)
+    launcher = _RecordingLauncher()
+    row = _probe(model, meminfo, proc_root, launcher)
+    assert row["status"] == "skipped_memory"
+    assert row["details"]["live_rss_bytes"] is None
+    assert row["details"]["mem_if_swapped_bytes"] is None
+    assert row["details"]["fits_if_swapped"] is None
+    assert launcher.calls == []
+
+
+def test_spoofed_argv0_preceding_the_real_server_is_ignored(tmp_path):
+    """A forged argv[0] on a lower pid must not win over the real server."""
+    proc_root = tmp_path / "proc"
+    proc_root.mkdir()
+    _add_process(proc_root, 100, b"llama-server\x00--port\x008080\x00",
+                 _status_with_rss(5), exe="/usr/bin/some-other-app")
+    _add_process(proc_root, 4242, LLAMA_CMDLINE_8080, _status_with_rss(3000000),
+                 exe=LLAMA_EXE)
+    assert probe.live_server_rss_bytes(proc_root) == 3000000 * 1024
+
+
+def test_exe_symlink_identifies_the_server_whatever_argv0_claims(tmp_path):
+    """The kernel-recorded exe wins: a renamed argv[0] must not hide the server."""
+    proc_root = tmp_path / "proc"
+    proc_root.mkdir()
+    _add_process(proc_root, 4242,
+                 b"renamed-argv0\x00--model\x00/live.gguf\x00--port\x008080\x00",
+                 _status_with_rss(2000), exe=LLAMA_EXE)
+    assert probe.live_server_rss_bytes(proc_root) == 2000 * 1024
+
+
+def test_exe_symlink_with_a_deleted_suffix_still_matches(tmp_path):
+    """A binary replaced while running shows a ' (deleted)' exe target."""
+    proc_root = tmp_path / "proc"
+    proc_root.mkdir()
+    _add_process(proc_root, 4242, LLAMA_CMDLINE_8080, _status_with_rss(2000),
+                 exe="/usr/local/bin/llama-server (deleted)")
+    assert probe.live_server_rss_bytes(proc_root) == 2000 * 1024
+
+
+def test_unreadable_exe_symlink_fails_safe_to_no_match(tmp_path):
+    """A matching cmdline without a readable exe symlink supplies no RSS."""
+    proc_root = tmp_path / "proc"
+    proc_root.mkdir()
+    # No exe symlink at all: the identity cannot be confirmed.
+    _add_process(proc_root, 100, LLAMA_CMDLINE_8080, _status_with_rss(5))
+    # An exe entry that is not a symlink: readlink fails on a directory.
+    entry = _add_process(proc_root, 101, LLAMA_CMDLINE_8080, _status_with_rss(5))
+    (entry / "exe").mkdir()
+    assert probe.live_server_rss_bytes(proc_root) is None
 
 
 def test_empty_cmdline_is_not_a_match(tmp_path):
     proc_root = tmp_path / "proc"
     proc_root.mkdir()
-    _add_process(proc_root, 100, b"", _status_with_rss(5))
+    # Even with a matching exe symlink, no port argument means no match.
+    _add_process(proc_root, 100, b"", _status_with_rss(5), exe=LLAMA_EXE)
     assert probe.live_server_rss_bytes(proc_root) is None
 
 
@@ -164,7 +245,8 @@ def test_process_that_exits_mid_scan_is_skipped(tmp_path):
     proc_root.mkdir()
     (proc_root / "100").mkdir()  # no cmdline file: exited between iterdir and read
     (proc_root / "101").write_text("not a directory", encoding="utf-8")
-    _add_process(proc_root, 4242, LLAMA_CMDLINE_8080, _status_with_rss(3000000))
+    _add_process(proc_root, 4242, LLAMA_CMDLINE_8080, _status_with_rss(3000000),
+                 exe=LLAMA_EXE)
     assert probe.live_server_rss_bytes(proc_root) == 3000000 * 1024
 
 
@@ -174,7 +256,7 @@ def test_undecodable_status_still_reads_an_intact_vm_rss_line(tmp_path):
     proc_root.mkdir()
     _add_process(proc_root, 4242, LLAMA_CMDLINE_8080,
                  b"Name:\tllama-server\nVmRSS:\t 3000000 kB\n"
-                 b"\xff\xfe undecodable \x80 bytes\n")
+                 b"\xff\xfe undecodable \x80 bytes\n", exe=LLAMA_EXE)
     assert probe.live_server_rss_bytes(proc_root) == 3000000 * 1024
 
 
@@ -183,7 +265,7 @@ def test_undecodable_status_with_a_corrupt_vm_rss_line_yields_unknown(tmp_path):
     proc_root = tmp_path / "proc"
     proc_root.mkdir()
     _add_process(proc_root, 4242, LLAMA_CMDLINE_8080,
-                 b"Name:\tllama-server\nVmRSS:\t 30\xff0000 kB\n")
+                 b"Name:\tllama-server\nVmRSS:\t 30\xff0000 kB\n", exe=LLAMA_EXE)
     assert probe.live_server_rss_bytes(proc_root) is None
     meminfo = _meminfo(tmp_path / "meminfo", 1000000)
     model = tmp_path / "candidate.gguf"
@@ -201,15 +283,39 @@ def test_malformed_vm_rss_line_yields_unknown_rss(tmp_path):
     proc_root = tmp_path / "proc"
     proc_root.mkdir()
     _add_process(proc_root, 4242, LLAMA_CMDLINE_8080,
-                 "Name:\tllama-server\nVmRSS:\tabc kB\n")
+                 "Name:\tllama-server\nVmRSS:\tabc kB\n", exe=LLAMA_EXE)
     assert probe.live_server_rss_bytes(proc_root) is None
+
+
+def test_unreadable_status_of_the_first_match_continues_the_scan(tmp_path):
+    """#1176 review: an unreadable status must not end the scan for another
+    matching llama-server on the same port."""
+    proc_root = tmp_path / "proc"
+    proc_root.mkdir()
+    # Lower pid matches (exe + port) but its status file cannot be read.
+    _add_process(proc_root, 100, LLAMA_CMDLINE_8080, None, exe=LLAMA_EXE)
+    _add_process(proc_root, 4242, LLAMA_CMDLINE_8080, _status_with_rss(3000000),
+                 exe=LLAMA_EXE)
+    assert probe.live_server_rss_bytes(proc_root) == 3000000 * 1024
+
+
+def test_unusable_vm_rss_of_the_first_match_continues_the_scan(tmp_path):
+    """A matching process without a usable VmRSS line supplies no RSS; the
+    scan continues instead of failing the whole lookup (#1176 review)."""
+    proc_root = tmp_path / "proc"
+    proc_root.mkdir()
+    _add_process(proc_root, 100, LLAMA_CMDLINE_8080,
+                 "Name:\tllama-server\nVmRSS:\tabc kB\n", exe=LLAMA_EXE)
+    _add_process(proc_root, 4242, LLAMA_CMDLINE_8080, _status_with_rss(3000000),
+                 exe=LLAMA_EXE)
+    assert probe.live_server_rss_bytes(proc_root) == 3000000 * 1024
 
 
 def test_live_server_rss_bytes_matches_the_port_eq_form(tmp_path):
     proc_root = tmp_path / "proc"
     proc_root.mkdir()
     _add_process(proc_root, 4242, b"llama-server\x00--port=8080\x00",
-                 _status_with_rss(2000))
+                 _status_with_rss(2000), exe=LLAMA_EXE)
     assert probe.live_server_rss_bytes(proc_root) == 2000 * 1024
 
 
@@ -217,7 +323,8 @@ def test_too_large_now_but_fits_after_swap(tmp_path):
     """Skipped today, measurable once it replaces the live model (#1174)."""
     proc_root = tmp_path / "proc"
     proc_root.mkdir()
-    _add_process(proc_root, 4242, LLAMA_CMDLINE_8080, _status_with_rss(3000000))
+    _add_process(proc_root, 4242, LLAMA_CMDLINE_8080, _status_with_rss(3000000),
+                 exe=LLAMA_EXE)
     meminfo = _meminfo(tmp_path / "meminfo", 1000000)  # ~0.95 GiB available
     model = tmp_path / "candidate.gguf"
     model.write_bytes(b"x" * 100)
@@ -246,7 +353,8 @@ def test_too_large_now_but_fits_after_swap(tmp_path):
 def test_larger_than_available_plus_rss_does_not_fit_even_after_swap(tmp_path):
     proc_root = tmp_path / "proc"
     proc_root.mkdir()
-    _add_process(proc_root, 4242, LLAMA_CMDLINE_8080, _status_with_rss(1000))
+    _add_process(proc_root, 4242, LLAMA_CMDLINE_8080, _status_with_rss(1000),
+                 exe=LLAMA_EXE)
     meminfo = _meminfo(tmp_path / "meminfo", 1000000)
     model = tmp_path / "big.gguf"
     model.write_bytes(b"x" * 100)
@@ -274,10 +382,10 @@ def test_unknown_live_rss_means_unknown_swap_fit_and_no_launch(tmp_path, case):
     if case == "no-process":
         # Only processes that are not the live server.
         _add_process(proc_root, 100, b"some-other-app\x00--port\x009090\x00",
-                     _status_with_rss(5))
+                     _status_with_rss(5), exe="/usr/bin/some-other-app")
     else:
-        # A matching cmdline whose status file cannot be read.
-        _add_process(proc_root, 4242, LLAMA_CMDLINE_8080, None)
+        # A matching cmdline and exe whose status file cannot be read.
+        _add_process(proc_root, 4242, LLAMA_CMDLINE_8080, None, exe=LLAMA_EXE)
 
     assert probe.live_server_rss_bytes(proc_root) is None
     launcher = _RecordingLauncher()
@@ -295,7 +403,7 @@ def test_process_on_a_different_port_is_ignored(tmp_path):
     proc_root.mkdir()
     _add_process(proc_root, 4242,
                  b"llama-server\x00--model\x00/other.gguf\x00--port\x009090\x00",
-                 _status_with_rss(3000000))
+                 _status_with_rss(3000000), exe=LLAMA_EXE)
     assert probe.live_server_rss_bytes(proc_root) is None
     assert probe.live_server_rss_bytes(proc_root, port=9090) == 3000000 * 1024
 
@@ -342,7 +450,8 @@ def test_run_probe_stores_the_swap_fit_details(tmp_path):
 
     proc_root = tmp_path / "proc"
     proc_root.mkdir()
-    _add_process(proc_root, 4242, LLAMA_CMDLINE_8080, _status_with_rss(3000000))
+    _add_process(proc_root, 4242, LLAMA_CMDLINE_8080, _status_with_rss(3000000),
+                 exe=LLAMA_EXE)
     meminfo = _meminfo(tmp_path / "meminfo", 1000000)
     conf = tmp_path / "llama.env"
     conf.write_text("CTX=4096\nTHREADS=4\n", encoding="utf-8")
@@ -392,7 +501,8 @@ def test_undecodable_status_does_not_abort_the_run_or_suppress_later_probes(tmp_
     proc_root = tmp_path / "proc"
     proc_root.mkdir()
     _add_process(proc_root, 4242, LLAMA_CMDLINE_8080,
-                 b"Name:\tllama-server\nVmRSS:\t 3000000 kB\n\xff\xfe bad \x80\n")
+                 b"Name:\tllama-server\nVmRSS:\t 3000000 kB\n\xff\xfe bad \x80\n",
+                 exe=LLAMA_EXE)
     meminfo = _meminfo(tmp_path / "meminfo", 1000000)
     models = []
     for name in ("a.gguf", "b.gguf"):
@@ -464,7 +574,8 @@ def test_running_twice_writes_the_same_swap_verdict_twice_without_launching(tmp_
 
     proc_root = tmp_path / "proc"
     proc_root.mkdir()
-    _add_process(proc_root, 4242, LLAMA_CMDLINE_8080, _status_with_rss(3000000))
+    _add_process(proc_root, 4242, LLAMA_CMDLINE_8080, _status_with_rss(3000000),
+                 exe=LLAMA_EXE)
     meminfo = _meminfo(tmp_path / "meminfo", 1000000)
     model = tmp_path / "candidate.gguf"
     model.write_bytes(b"x" * 100)

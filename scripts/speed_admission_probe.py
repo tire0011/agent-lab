@@ -18,8 +18,9 @@ or the names passed with ``--models``) it:
    malformed ``meminfo``). A ``skipped_memory`` row also records (#1174,
    read-only) whether the model would fit if it **replaced** the live server:
    the live llama-server's VmRSS is read from ``/proc/<pid>/status`` (the
-   process whose executable basename is ``llama-server`` **and** whose
-   cmdline carries ``--port 8080`` - both are required, because the port
+   process whose ``/proc/<pid>/exe`` symlink resolves to ``llama-server`` -
+   the kernel-recorded identity, not the spoofable argv[0] - **and** whose
+   cmdline carries ``--port 8080``; both are required, because the port
    alone could belong to an unrelated application) and added to
    MemAvailable; ``details.fits_if_swapped`` says yes/no/unknown. Nothing is
    swapped, stopped or signalled - that decision needs an owner run (#987);
@@ -349,16 +350,29 @@ def _cmdline_has_port(cmdline: bytes, port: int) -> bool:
     return False
 
 
-def _is_llama_server_cmdline(cmdline: bytes) -> bool:
-    """Whether argv[0] of a NUL-separated cmdline is a ``llama-server`` executable.
+def _is_llama_server_exe(entry: Path) -> bool:
+    """Whether ``<proc_root>/<pid>/exe`` resolves to a ``llama-server`` executable.
 
-    Compared on raw bytes (the basename after the last ``/``) so an
-    undecodable byte can neither raise nor fake a match. The port alone does
-    not identify the live server: an unrelated application can carry the
-    same ``--port`` argument and would supply a wrong RSS, i.e. a false swap
-    verdict (#1174 review).
+    The exe symlink is recorded by the kernel at exec time, so - unlike
+    argv[0] in the cmdline - it cannot be spoofed with ``exec -a``; a
+    process invoked with a forged argv[0] must not supply a false RSS
+    (#1176 review). Compared on raw bytes (the basename after the last
+    ``/``, read through a bytes path so an undecodable byte can neither
+    raise nor fake a match). A trailing ``" (deleted)"`` marker (the binary
+    was replaced while the process runs) is stripped. An unreadable symlink
+    - the process exited mid-scan, or permissions hide it - yields False: a
+    miss fails safe to unknown, never to a false match. The port alone does
+    not identify the live server either: an unrelated application can carry
+    the same ``--port`` argument and would supply a wrong RSS, i.e. a false
+    swap verdict (#1174 review).
     """
-    executable = cmdline.split(b"\x00", 1)[0].rsplit(b"/", 1)[-1]
+    try:
+        target = os.readlink(os.fsencode(entry / "exe"))
+    except OSError:
+        return False
+    executable = target.rsplit(b"/", 1)[-1]
+    if executable.endswith(b" (deleted)"):
+        executable = executable[: -len(b" (deleted)")]
     return executable == b"llama-server"
 
 
@@ -384,15 +398,20 @@ def live_server_rss_bytes(proc_root: Path = Path("/proc"),
                           port: int = LIVE_PORT) -> int | None:
     """VmRSS of the live llama-server in bytes; ``None`` when it cannot be read.
 
-    Read-only (#987): scans ``<proc_root>/<pid>/cmdline`` for the process
-    whose executable basename is ``llama-server`` **and** whose arguments
-    carry ``--port <port>`` (the live port, which this probe never binds) -
-    both are required, because the port alone could belong to an unrelated
-    application whose RSS would produce a false swap verdict - and reads
-    ``VmRSS`` from its ``<proc_root>/<pid>/status``. Returns ``None`` when no
-    such process is found, when its status file cannot be read, or when it
-    has no usable VmRSS line. No signals are sent and nothing is written; a
-    process that exits mid-scan (unreadable cmdline) is simply skipped.
+    Read-only (#987): scans ``<proc_root>/<pid>`` for the process whose
+    ``exe`` symlink resolves to a ``llama-server`` executable (the
+    kernel-recorded identity, not the spoofable argv[0], #1176 review)
+    **and** whose cmdline carries ``--port <port>`` (the live port, which
+    this probe never binds) - both are required, because the port alone
+    could belong to an unrelated application whose RSS would produce a
+    false swap verdict - and reads ``VmRSS`` from its
+    ``<proc_root>/<pid>/status``. The scan continues past a matching
+    process whose status is unreadable or has no usable VmRSS line, so
+    another matching llama-server on the same port can still supply the
+    RSS (#1176 review). Returns ``None`` when no matching process yields a
+    usable VmRSS. No signals are sent and nothing is written; a process
+    that exits mid-scan (unreadable cmdline or exe symlink) is simply
+    skipped.
     """
     try:
         entries = sorted((entry for entry in proc_root.iterdir() if entry.name.isdigit()),
@@ -404,15 +423,22 @@ def live_server_rss_bytes(proc_root: Path = Path("/proc"),
             cmdline = (entry / "cmdline").read_bytes()
         except OSError:
             continue  # the process exited between iterdir and read
-        if not _is_llama_server_cmdline(cmdline) or not _cmdline_has_port(cmdline, port):
+        if not _cmdline_has_port(cmdline, port) or not _is_llama_server_exe(entry):
             continue
         try:
             # Raw bytes: an undecodable status file must yield None (unknown
             # RSS), never a UnicodeDecodeError that aborts the probe run.
             status = (entry / "status").read_bytes()
         except OSError:
-            return None
-        return _vm_rss_bytes(status)
+            # #1176 review: keep scanning - another matching llama-server on
+            # the same port may still supply a readable RSS. Fail-safe
+            # direction throughout: unknown, never a false yes.
+            continue
+        rss = _vm_rss_bytes(status)
+        if rss is not None:
+            return rss
+        # A matching process without a usable VmRSS line supplies no RSS;
+        # keep scanning rather than failing the whole lookup.
     return None
 
 
