@@ -612,6 +612,21 @@ When the prompt is over the time budget, subtask planning is skipped. A
 timed-out patch call is logged as `local_patch_round` outcome `model_timeout`
 and ends the run. Deleting the file resets the measurements.
 
+Automatic speed-admission probe (#1168): on a budget-exhausted or
+providers-cooling-down tick where no free local draft (#815) started,
+`modules/speed_probe_scheduler.py` runs `scripts/speed_admission_probe.py`
+(#1160) in a daemon thread - at most once per 24 h and per change of the
+downloaded model set (fingerprint: sorted name/size/mtime of every `*.gguf` in
+`NEXUS_LLAMA_MODEL_DIR`, default `/opt/local-models`), and never while a local
+draft or the hunk-replay lease holds the CPU/RAM (the probe holds the draft
+lock for its whole run, so no draft starts mid-probe either). Each run stores
+`{fingerprint, finished_at, rows}` - or an `error` when the probe raised - in
+`service_settings` key `speed_probe_last`; `NEXUS_SPEED_PROBE_AUTO=0` disables
+the scheduler. The probe's rows land in `local_model_bakeoffs` (`speed_only` /
+`skipped_memory` / `error`, both admission verdicts in `details_json`) and are
+visible via `local_model_bakeoffs_list`; the weekly review picks the fastest
+admitted model from those numbers.
+
 Streamed local calls (#667): `LOCAL_MODEL_STREAM` (default `1`; `0` = the old
 single POST) reads `/v1/chat/completions` as SSE with llama-server's
 `timings_per_token`. A call is cancelled early when no first token arrives
