@@ -436,8 +436,9 @@ switch)
     shift
     [[ $# -ge 1 ]] || die "usage: switch KEY=VALUE ..."
     lock_configuration
+    config_keys=(MODEL_DIR MODEL DRAFT_MODEL DRAFT_MAX DRAFT_MIN "${SPEC_KEYS[@]}" CTX THREADS PARALLEL PORT MLOCK SLOT_SAVE)
     declare -A new
-    for key in MODEL_DIR MODEL DRAFT_MODEL DRAFT_MAX DRAFT_MIN "${SPEC_KEYS[@]}" CTX THREADS PARALLEL PORT MLOCK; do
+    for key in "${config_keys[@]}"; do
         new[$key]="$(conf_get "$key")"
     done
     new[MODEL_DIR]="${new[MODEL_DIR]:-$MODEL_DIR}"
@@ -468,11 +469,12 @@ switch)
     fi
     backup="$CONF.previous"
     [[ -f "$CONF" ]] && cp -p "$CONF" "$backup"
-    tmpconf="$(mktemp)"
-    for key in MODEL_DIR MODEL DRAFT_MODEL DRAFT_MAX DRAFT_MIN "${SPEC_KEYS[@]}" CTX THREADS PARALLEL PORT MLOCK; do
+    staged="$(mktemp -- "$CONF.tmp.XXXXXXXX")"
+    for key in "${config_keys[@]}"; do
         [[ -n "${new[$key]}" ]] && echo "$key=${new[$key]}"
-    done > "$tmpconf"
-    install -m 0644 "$tmpconf" "$CONF"; rm -f "$tmpconf"
+    done > "$staged"
+    chmod 0644 "$staged"
+    publish_staged "$CONF"
     port="${new[PORT]:-8080}"
     systemctl restart llama-server
     for _ in $(seq 1 "$HEALTH_WAIT"); do
@@ -484,7 +486,8 @@ switch)
         sleep 1
     done
     if [[ -f "$backup" ]]; then
-        cp -p "$backup" "$CONF"
+        stage_copy "$backup" "$CONF"
+        publish_staged "$CONF"
         systemctl restart llama-server
     fi
     log "switch rolled back, llama-server not healthy: $*"

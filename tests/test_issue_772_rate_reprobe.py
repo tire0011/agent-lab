@@ -77,11 +77,11 @@ class RateReprobeTests(unittest.TestCase):
             self.store._append({"prompt_tokens_per_second": 7.02,
                                 "generation_tokens_per_second": 2.10}, now=when)
 
-    def _build(self, server, *, admission=True, store=True, events=None):
+    def _build(self, server, *, admission=True, store=True, events=None, cached=0):
         return asyncio.run(build_prompt_parts(
             "Edit value.txt", "", str(self.dir / "repo"), server, max_output_tokens=2048,
             n_ctx=20_000, n_ctx_source="test", rates=self.store.medians(), admission=admission,
-            rate_store=self.store if store else None,
+            rate_store=self.store if store else None, cached_prefix_tokens=cached,
             on_reprobe=events.append if events is not None else None,
         ))
 
@@ -161,7 +161,8 @@ class RateReprobeTests(unittest.TestCase):
         self._fill(age_hours=48)
         server = _Server(generation=3.0)
         events: list[dict] = []
-        plan = self._build(server, events=events)
+        plan = self._build(server, events=events, cached=20)
+        self.assertEqual(plan.cached_prefix_tokens, 0)
         self.assertIsNotNone(plan)
         self.assertTrue(events[0]["admitted"])
         self.assertGreaterEqual(events[0]["affordable_output_tokens"], 768)

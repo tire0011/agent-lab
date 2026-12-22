@@ -105,6 +105,9 @@ LLAMA_SERVER_BIN="$(command -v llama-server)"
 # rolls back a switch that leaves llama-server unhealthy. An existing file is
 # kept; a new one keeps the context size of the unit it replaces.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Share the checkout state directory with the worker even though the unit runs in MODEL_DIR.
+SLOT_DIR="${NEXUS_LLAMA_SLOT_DIR:-$(dirname "$SCRIPT_DIR")/state/llama_slots/}"
+install -d --owner="$SERVICE_USER" --mode=0700 "$SLOT_DIR"
 LLAMA_CONF="${NEXUS_LLAMA_CONF:-/etc/agent-lab/llama.env}"
 START_BIN="${NEXUS_LLAMA_START_BIN:-/usr/local/sbin/nexus-llama-start}"
 install --owner=root --group=root --mode=0755 "$SCRIPT_DIR/nexus-llama-start.sh" "$START_BIN"
@@ -155,6 +158,7 @@ Type=simple
 User=${SERVICE_USER}
 WorkingDirectory=${MODEL_DIR}
 Environment=LLAMA_SERVER_BIN=${LLAMA_SERVER_BIN}
+Environment="NEXUS_LLAMA_SLOT_DIR=${SLOT_DIR}"
 ExecStart=${START_BIN}
 Restart=on-failure
 RestartSec=15

@@ -77,12 +77,26 @@ class LlamaModelScriptTests(unittest.TestCase):
         self.assertFalse((self.models / "big.gguf").exists())
 
     def test_switch_keeps_other_keys_and_restarts(self):
+        self.conf.write_text(self.conf.read_text() + "SLOT_SAVE=0\n")
         result = self._run("switch", "DRAFT_MODEL=draft.gguf", "DRAFT_MAX=8")
         self.assertEqual(result.returncode, 0, result.stderr)
         conf = self.conf.read_text()
         self.assertIn("DRAFT_MODEL=draft.gguf", conf)
         self.assertIn("CTX=16384", conf)
+        self.assertIn("SLOT_SAVE=0", conf)
         self.assertIn("systemctl restart llama-server", self.calls.read_text())
+
+    def test_interrupted_switch_preserves_slot_setting_on_retry(self):
+        before = self.conf.read_text() + "SLOT_SAVE=0\n"
+        self.conf.write_text(before)
+        self._fake("mv", "exit 1")
+        self.assertNotEqual(self._run("switch", "MODEL=draft.gguf").returncode, 0)
+        self.assertEqual(self.conf.read_text(), before)
+        self.assertFalse(list(self.dir.glob("llama.env.tmp.*")))
+        (self.bin / "mv").unlink()
+        for _ in range(2):
+            self.assertEqual(self._run("switch", "MODEL=draft.gguf").returncode, 0)
+            self.assertEqual(self.conf.read_text().count("SLOT_SAVE=0"), 1)
 
     def test_an_unhealthy_switch_is_rolled_back(self):
         before = self.conf.read_text()
