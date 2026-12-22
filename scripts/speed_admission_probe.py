@@ -15,7 +15,14 @@ or the names passed with ``--models``) it:
    and records ``skipped_memory`` without starting anything when there is not
    enough room - and fails closed with an ``error`` row, still starting
    nothing, when MemAvailable cannot be determined at all (unreadable or
-   malformed ``meminfo``);
+   malformed ``meminfo``). A ``skipped_memory`` row also records (#1174,
+   read-only) whether the model would fit if it **replaced** the live server:
+   the live llama-server's VmRSS is read from ``/proc/<pid>/status`` (the
+   process whose executable basename is ``llama-server`` **and** whose
+   cmdline carries ``--port 8080`` - both are required, because the port
+   alone could belong to an unrelated application) and added to
+   MemAvailable; ``details.fits_if_swapped`` says yes/no/unknown. Nothing is
+   swapped, stopped or signalled - that decision needs an owner run (#987);
 2. starts one **isolated** ``llama-server`` for that model on a free loopback
    port (never 8080, never via ``nexus-llama-model`` or the production start
    script) with the same CTX/THREADS as ``/etc/agent-lab/llama.env`` (read
@@ -51,9 +58,12 @@ The ``local_model_bakeoffs.status`` column has no CHECK constraint (neither in
 the #690 original nor now), so ``speed_only``/``skipped_memory`` need no
 schema migration; ``GET local_model_bakeoffs_list`` shows the rows.
 
-The result is printed as a Markdown table; ``--comment N`` posts it as a
-comment on issue/PR N. Nothing here switches, tunes, restarts or writes the
-live llama-server or its configuration (#987).
+The result is printed as a Markdown table with a ``fits if swapped`` column
+(yes/no/unknown); ``--comment N`` posts it as a comment on issue/PR N and
+names every candidate with ``fits_if_swapped=yes`` as "measurable only with a
+swap; owner run needed" - the evidence for a later owner proposal for a swap
+window. Nothing here switches, tunes, restarts or writes the live llama-server
+or its configuration (#987).
 
 Exit code 0 when every model was probed or deliberately skipped, 1 when at
 least one row is ``error``, 2 on usage errors (no models found).
@@ -327,6 +337,85 @@ def mem_available_bytes(meminfo_path: Path = DEFAULT_MEMINFO) -> int | None:
     return None
 
 
+def _cmdline_has_port(cmdline: bytes, port: int) -> bool:
+    """Whether a NUL-separated cmdline carries ``--port <port>`` (or ``--port=<port>``)."""
+    args = cmdline.decode("utf-8", "replace").split("\x00")
+    for index, arg in enumerate(args):
+        if arg == "--port":
+            if index + 1 < len(args) and args[index + 1] == str(port):
+                return True
+        elif arg == f"--port={port}":
+            return True
+    return False
+
+
+def _is_llama_server_cmdline(cmdline: bytes) -> bool:
+    """Whether argv[0] of a NUL-separated cmdline is a ``llama-server`` executable.
+
+    Compared on raw bytes (the basename after the last ``/``) so an
+    undecodable byte can neither raise nor fake a match. The port alone does
+    not identify the live server: an unrelated application can carry the
+    same ``--port`` argument and would supply a wrong RSS, i.e. a false swap
+    verdict (#1174 review).
+    """
+    executable = cmdline.split(b"\x00", 1)[0].rsplit(b"/", 1)[-1]
+    return executable == b"llama-server"
+
+
+def _vm_rss_bytes(status: bytes) -> int | None:
+    """VmRSS from raw ``/proc/<pid>/status`` bytes, in bytes; ``None`` when absent.
+
+    Parsed as bytes on purpose: a strict UTF-8 decode of the file raised
+    ``UnicodeDecodeError`` on undecodable bytes, which escaped
+    :func:`live_server_rss_bytes` and aborted the whole probe run (#1174
+    review). Byte parsing cannot fail on encoding, and a malformed VmRSS
+    line yields ``None`` (unknown), never an exception.
+    """
+    for line in status.splitlines():
+        if line.startswith(b"VmRSS:"):
+            try:
+                return int(line.split()[1]) * 1024  # the file reports kB
+            except (ValueError, IndexError):
+                return None
+    return None
+
+
+def live_server_rss_bytes(proc_root: Path = Path("/proc"),
+                          port: int = LIVE_PORT) -> int | None:
+    """VmRSS of the live llama-server in bytes; ``None`` when it cannot be read.
+
+    Read-only (#987): scans ``<proc_root>/<pid>/cmdline`` for the process
+    whose executable basename is ``llama-server`` **and** whose arguments
+    carry ``--port <port>`` (the live port, which this probe never binds) -
+    both are required, because the port alone could belong to an unrelated
+    application whose RSS would produce a false swap verdict - and reads
+    ``VmRSS`` from its ``<proc_root>/<pid>/status``. Returns ``None`` when no
+    such process is found, when its status file cannot be read, or when it
+    has no usable VmRSS line. No signals are sent and nothing is written; a
+    process that exits mid-scan (unreadable cmdline) is simply skipped.
+    """
+    try:
+        entries = sorted((entry for entry in proc_root.iterdir() if entry.name.isdigit()),
+                         key=lambda entry: int(entry.name))
+    except OSError:
+        return None
+    for entry in entries:
+        try:
+            cmdline = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue  # the process exited between iterdir and read
+        if not _is_llama_server_cmdline(cmdline) or not _cmdline_has_port(cmdline, port):
+            continue
+        try:
+            # Raw bytes: an undecodable status file must yield None (unknown
+            # RSS), never a UnicodeDecodeError that aborts the probe run.
+            status = (entry / "status").read_bytes()
+        except OSError:
+            return None
+        return _vm_rss_bytes(status)
+    return None
+
+
 def discover_models(model_dir: Path, names: list[str] | None = None) -> list[Path]:
     """The GGUF files to probe: *names* (resolved against *model_dir*) or all there."""
     if names:
@@ -349,7 +438,7 @@ def probe_model(model_path: Path, *, ctx: int, threads: int, server_bin: str,
                 launcher: Callable[..., Any], bench_fn: Callable[..., dict[str, Any]],
                 port_picker: Callable[[], int], seed: int, bench_timeout: float,
                 meminfo_path: Path, draft: dict[str, Any],
-                replay: dict[str, Any]) -> dict[str, Any]:
+                replay: dict[str, Any], proc_root: Path = Path("/proc")) -> dict[str, Any]:
     """Measure one model on an isolated server; returns the row fields (no DB).
 
     The server is always stopped and reaped again - also when the bench
@@ -363,7 +452,10 @@ def probe_model(model_path: Path, *, ctx: int, threads: int, server_bin: str,
     ``cleanup_failed=True`` means no server may be assumed dead: the caller
     must launch no further server. Nothing is recorded as a successful
     measurement unless the bench provably completed (zero failed prompts) and
-    produced usable rates.
+    produced usable rates. On the ``skipped_memory`` path the row also carries
+    the read-only swap-fit evidence of #1174 (``live_rss_bytes``,
+    ``mem_if_swapped_bytes``, ``fits_if_swapped``); *proc_root* is injectable
+    so tests can point the ``/proc`` scan at a fake tree.
     """
     row: dict[str, Any] = {"model": model_path.name}
     details: dict[str, Any] = {"model_path": str(model_path)}
@@ -390,9 +482,34 @@ def probe_model(model_path: Path, *, ctx: int, threads: int, server_bin: str,
                       "the server was not started (fail closed)")
     if available < size + MEM_HEADROOM_BYTES:
         details["required_bytes"] = size + MEM_HEADROOM_BYTES
+        # #1174: would the model fit if it *replaced* the live server? The
+        # live server's RSS is read-only information (live_server_rss_bytes
+        # sends no signals); nothing is swapped or stopped here - that needs
+        # an owner run (#987). When the RSS is unknown the swap verdict is
+        # unknown too, not a no. The read is auxiliary evidence: if it
+        # crashes unexpectedly the row keeps skipped_memory with an unknown
+        # verdict - it must never become an error or abort the run, because
+        # nothing was ever started on this path.
+        try:
+            live_rss = live_server_rss_bytes(proc_root)
+        except Exception:  # noqa: BLE001 - auxiliary read-only evidence
+            live_rss = None
+        details["live_rss_bytes"] = live_rss
+        if live_rss is None:
+            details["mem_if_swapped_bytes"] = None
+            details["fits_if_swapped"] = None
+        else:
+            mem_if_swapped = available + live_rss
+            details["mem_if_swapped_bytes"] = mem_if_swapped
+            details["fits_if_swapped"] = size + MEM_HEADROOM_BYTES <= mem_if_swapped
+        note = ""
+        if details["fits_if_swapped"] is True:
+            note = ("; it would fit if it replaced the live model "
+                    "(measurable only with a swap; owner run needed)")
         return finish("skipped_memory",
                       f"MemAvailable {available} bytes does not cover the model "
-                      f"({size} bytes) plus 1 GiB headroom; the server was not started")
+                      f"({size} bytes) plus 1 GiB headroom; the server was not started"
+                      f"{note}")
     port = port_picker()
     if port == LIVE_PORT or not 1 <= port <= 65535:
         return finish("error",
@@ -491,6 +608,7 @@ def probe_model(model_path: Path, *, ctx: int, threads: int, server_bin: str,
 
 def run_probe(models: list[Path], *, db_path: str = DEFAULT_DB_PATH,
               conf_path: Path = DEFAULT_CONF, meminfo_path: Path = DEFAULT_MEMINFO,
+              proc_root: Path = Path("/proc"),
               server_bin: str | None = None,
               launcher: Callable[..., Any] = start_isolated_server,
               bench_fn: Callable[..., dict[str, Any]] = bench_local_speed.bench,
@@ -501,7 +619,8 @@ def run_probe(models: list[Path], *, db_path: str = DEFAULT_DB_PATH,
     """Probe every model one at a time and write one ``local_model_bakeoffs`` row each.
 
     *launcher*, *bench_fn* and *port_picker* are injectable so tests can run
-    the whole flow without a real server. *draft*/*replay* default to
+    the whole flow without a real server; *meminfo_path* and *proc_root*
+    likewise point the read-only /proc inputs at fake trees. *draft*/*replay* default to
     :func:`draft_settings`/:func:`replay_settings`. A launcher must either
     return a handle, raise :class:`ServerCleanupError`, or raise an exception
     marked with :func:`mark_server_reaped` (confirming no server is left
@@ -541,7 +660,7 @@ def run_probe(models: list[Path], *, db_path: str = DEFAULT_DB_PATH,
                         model_path, ctx=ctx, threads=threads, server_bin=server_bin,
                         launcher=launcher, bench_fn=bench_fn, port_picker=port_picker,
                         seed=seed, bench_timeout=bench_timeout, meminfo_path=meminfo_path,
-                        draft=draft, replay=replay,
+                        draft=draft, replay=replay, proc_root=proc_root,
                     )
                 except Exception as exc:  # noqa: BLE001 - fail closed, see below
                     # An exception escaped probe_model, so the state of any
@@ -603,31 +722,66 @@ def _fmt_verdict(verdict: Any) -> str:
     return f"{affordable}/{needed} {decision}"
 
 
+def _fmt_swap_fit(value: Any) -> str:
+    """The 'fits if swapped' column: yes/no/unknown (#1174)."""
+    if value is True:
+        return "yes"
+    if value is False:
+        return "no"
+    return "unknown"
+
+
+def _row_details(row: dict[str, Any]) -> dict[str, Any]:
+    try:
+        details = json.loads(row["details_json"]) if row.get("details_json") else {}
+    except (TypeError, ValueError):
+        details = {}
+    return details if isinstance(details, dict) else {}
+
+
 def format_markdown(rows: list[dict[str, Any]]) -> str:
     """The probe rows as a Markdown table (printed and posted with ``--comment``)."""
     lines = [
         "| model | size (MiB) | prompt tok/s | output tok/s | local-draft verdict "
-        "(affordable/needed) | replay verdict (affordable/needed) | status |",
-        "| --- | --- | --- | --- | --- | --- | --- |",
+        "(affordable/needed) | replay verdict (affordable/needed) | fits if swapped "
+        "| status |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for row in rows:
-        try:
-            details = json.loads(row["details_json"]) if row.get("details_json") else {}
-        except (TypeError, ValueError):
-            details = {}
+        details = _row_details(row)
         verdicts = details.get("verdicts") or {}
         size = details.get("model_file_bytes")
         lines.append(
-            "| {model} | {size} | {prompt} | {output} | {draft} | {replay} | {status} |".format(
+            "| {model} | {size} | {prompt} | {output} | {draft} | {replay} "
+            "| {swap} | {status} |".format(
                 model=row.get("model"),
                 size=f"{size / 1024 ** 2:.0f}" if _number(size) else "-",
                 prompt=_fmt_rate(row.get("prompt_tokens_per_second")),
                 output=_fmt_rate(row.get("output_tokens_per_second")),
                 draft=_fmt_verdict(verdicts.get("local_draft")),
                 replay=_fmt_verdict(verdicts.get("replay")),
+                swap=_fmt_swap_fit(details.get("fits_if_swapped")),
                 status=row.get("status"),
             ))
     return "\n".join(lines)
+
+
+def swap_fit_note(rows: list[dict[str, Any]]) -> str:
+    """The ``--comment`` addendum naming swap-only candidates (#1174).
+
+    Every candidate with ``fits_if_swapped=yes`` is named as "measurable only
+    with a swap; owner run needed" - the evidence for a later owner proposal
+    for a swap window. Empty when no candidate has a yes verdict.
+    """
+    names = [str(row.get("model")) for row in rows
+             if _row_details(row).get("fits_if_swapped") is True]
+    if not names:
+        return ""
+    return ("Candidates measurable only with a swap; owner run needed: "
+            + ", ".join(names)
+            + ". Each fits only if it replaces the live model, so measuring it "
+              "needs an owner-approved swap window (#987); this probe never "
+              "swaps, stops or signals the live server.")
 
 
 def post_comment(number: int, body: str, *, repo_root: str = str(ROOT)) -> None:
@@ -668,7 +822,8 @@ def main(argv: list[str] | None = None) -> int:
     table = format_markdown(rows)
     print(table)
     if args.comment is not None:
-        post_comment(args.comment, table)
+        note = swap_fit_note(rows)
+        post_comment(args.comment, table + ("\n\n" + note if note else ""))
     return EXIT_ERROR if any(row.get("status") == "error" for row in rows) else EXIT_OK
 
 
