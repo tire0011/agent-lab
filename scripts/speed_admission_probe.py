@@ -18,9 +18,11 @@ or the names passed with ``--models``) it:
    malformed ``meminfo``). A ``skipped_memory`` row also records (#1174,
    read-only) whether the model would fit if it **replaced** the live server:
    the live llama-server's VmRSS is read from ``/proc/<pid>/status`` (the
-   process whose cmdline carries ``--port 8080``) and added to MemAvailable;
-   ``details.fits_if_swapped`` says yes/no/unknown. Nothing is swapped,
-   stopped or signalled - that decision needs an owner run (#987);
+   process whose executable basename is ``llama-server`` **and** whose
+   cmdline carries ``--port 8080`` - both are required, because the port
+   alone could belong to an unrelated application) and added to
+   MemAvailable; ``details.fits_if_swapped`` says yes/no/unknown. Nothing is
+   swapped, stopped or signalled - that decision needs an owner run (#987);
 2. starts one **isolated** ``llama-server`` for that model on a free loopback
    port (never 8080, never via ``nexus-llama-model`` or the production start
    script) with the same CTX/THREADS as ``/etc/agent-lab/llama.env`` (read
@@ -347,10 +349,30 @@ def _cmdline_has_port(cmdline: bytes, port: int) -> bool:
     return False
 
 
-def _vm_rss_bytes(status_text: str) -> int | None:
-    """VmRSS from a ``/proc/<pid>/status`` text, in bytes; ``None`` when absent."""
-    for line in status_text.splitlines():
-        if line.startswith("VmRSS:"):
+def _is_llama_server_cmdline(cmdline: bytes) -> bool:
+    """Whether argv[0] of a NUL-separated cmdline is a ``llama-server`` executable.
+
+    Compared on raw bytes (the basename after the last ``/``) so an
+    undecodable byte can neither raise nor fake a match. The port alone does
+    not identify the live server: an unrelated application can carry the
+    same ``--port`` argument and would supply a wrong RSS, i.e. a false swap
+    verdict (#1174 review).
+    """
+    executable = cmdline.split(b"\x00", 1)[0].rsplit(b"/", 1)[-1]
+    return executable == b"llama-server"
+
+
+def _vm_rss_bytes(status: bytes) -> int | None:
+    """VmRSS from raw ``/proc/<pid>/status`` bytes, in bytes; ``None`` when absent.
+
+    Parsed as bytes on purpose: a strict UTF-8 decode of the file raised
+    ``UnicodeDecodeError`` on undecodable bytes, which escaped
+    :func:`live_server_rss_bytes` and aborted the whole probe run (#1174
+    review). Byte parsing cannot fail on encoding, and a malformed VmRSS
+    line yields ``None`` (unknown), never an exception.
+    """
+    for line in status.splitlines():
+        if line.startswith(b"VmRSS:"):
             try:
                 return int(line.split()[1]) * 1024  # the file reports kB
             except (ValueError, IndexError):
@@ -363,12 +385,14 @@ def live_server_rss_bytes(proc_root: Path = Path("/proc"),
     """VmRSS of the live llama-server in bytes; ``None`` when it cannot be read.
 
     Read-only (#987): scans ``<proc_root>/<pid>/cmdline`` for the process
-    whose arguments carry ``--port <port>`` (the live port, which this probe
-    never binds, so that process is the live llama-server) and reads ``VmRSS``
-    from its ``<proc_root>/<pid>/status``. Returns ``None`` when no such
-    process is found, when its status file cannot be read, or when it has no
-    usable VmRSS line. No signals are sent and nothing is written; a process
-    that exits mid-scan (unreadable cmdline) is simply skipped.
+    whose executable basename is ``llama-server`` **and** whose arguments
+    carry ``--port <port>`` (the live port, which this probe never binds) -
+    both are required, because the port alone could belong to an unrelated
+    application whose RSS would produce a false swap verdict - and reads
+    ``VmRSS`` from its ``<proc_root>/<pid>/status``. Returns ``None`` when no
+    such process is found, when its status file cannot be read, or when it
+    has no usable VmRSS line. No signals are sent and nothing is written; a
+    process that exits mid-scan (unreadable cmdline) is simply skipped.
     """
     try:
         entries = sorted((entry for entry in proc_root.iterdir() if entry.name.isdigit()),
@@ -380,10 +404,12 @@ def live_server_rss_bytes(proc_root: Path = Path("/proc"),
             cmdline = (entry / "cmdline").read_bytes()
         except OSError:
             continue  # the process exited between iterdir and read
-        if not _cmdline_has_port(cmdline, port):
+        if not _is_llama_server_cmdline(cmdline) or not _cmdline_has_port(cmdline, port):
             continue
         try:
-            status = (entry / "status").read_text(encoding="utf-8")
+            # Raw bytes: an undecodable status file must yield None (unknown
+            # RSS), never a UnicodeDecodeError that aborts the probe run.
+            status = (entry / "status").read_bytes()
         except OSError:
             return None
         return _vm_rss_bytes(status)
@@ -460,8 +486,14 @@ def probe_model(model_path: Path, *, ctx: int, threads: int, server_bin: str,
         # live server's RSS is read-only information (live_server_rss_bytes
         # sends no signals); nothing is swapped or stopped here - that needs
         # an owner run (#987). When the RSS is unknown the swap verdict is
-        # unknown too, not a no.
-        live_rss = live_server_rss_bytes(proc_root)
+        # unknown too, not a no. The read is auxiliary evidence: if it
+        # crashes unexpectedly the row keeps skipped_memory with an unknown
+        # verdict - it must never become an error or abort the run, because
+        # nothing was ever started on this path.
+        try:
+            live_rss = live_server_rss_bytes(proc_root)
+        except Exception:  # noqa: BLE001 - auxiliary read-only evidence
+            live_rss = None
         details["live_rss_bytes"] = live_rss
         if live_rss is None:
             details["mem_if_swapped_bytes"] = None
