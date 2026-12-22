@@ -19,6 +19,7 @@ from modules.experiment_service.prompts import _build_direct_implementation_prom
 from modules.llama_cpp_client import LlamaCppClient
 from modules.local_coding_worker import (
     CONTEXT_TOO_SMALL,
+    _FILE_LEVELS,
     LocalCodingWorker,
     split_handover,
 )
@@ -123,13 +124,20 @@ class Issue569LocalContextTests(unittest.TestCase):
         self.assertTrue(plan.handover_cut)
         self.assertEqual(1, server.props_calls)  # read once per run
 
-    def test_named_files_that_cannot_fit_end_with_context_too_small_without_model_call(self):
+    def test_named_files_that_cannot_fit_are_dieted_and_reach_the_model(self):
+        # #1155: unfittable named files no longer raise context_too_small; the
+        # worker diets the context (here: one omitted line, the single merged
+        # window of huge.py is larger than the whole budget) and calls the model.
         server = _FakeServer(n_ctx=8192)
-        _worker, result = self._run(server, _task("Change `value_marker` in huge.py", "some finding"))
-        self.assertFalse(result.success)
-        self.assertTrue((result.error or "").startswith(CONTEXT_TOO_SMALL), result.error)
-        self.assertIn("huge.py", result.error)
-        self.assertEqual([], server.complete_calls)
+        worker, result = self._run(server, _task("Change `value_marker` in huge.py", "some finding"))
+        self.assertFalse((result.error or "").startswith(CONTEXT_TOO_SMALL), result.error)
+        self.assertEqual(1, len(server.complete_calls))
+        plan = worker.last_plan
+        self.assertIsNotNone(plan)
+        self.assertEqual(len(_FILE_LEVELS), plan.file_level)
+        self.assertEqual(0, plan.windows_kept)
+        self.assertEqual([], plan.files_dropped)
+        self.assertIn("--- huge.py --- (20000 lines, not shown)", plan.prompt)
 
     def test_large_named_file_is_cut_to_its_relevant_part(self):
         content = "".join(f"filler_{i} = {i}\n" for i in range(3000))
@@ -142,7 +150,9 @@ class Issue569LocalContextTests(unittest.TestCase):
         self.assertIn("def target_function", prompt)
         self.assertNotIn("filler_10 =", prompt)
 
-    def test_context_too_small_hands_the_experiment_to_an_external_agent_at_once(self):
+    def test_unfittable_named_files_stay_local_and_reach_the_model(self):
+        # #1155: the experiment is no longer handed over at once; the local
+        # worker diets the prompt and calls the local model itself.
         server = _FakeServer(n_ctx=8192)
         calls: list[str] = []
         service = ExperimentService(
@@ -161,10 +171,10 @@ class Issue569LocalContextTests(unittest.TestCase):
             result = service.run_experiment(exp.id)
         finally:
             service.close()
-        self.assertEqual([], server.complete_calls)
-        self.assertEqual(["codex"], calls)
-        self.assertEqual("codex", result.implementation_provider)
-        self.assertEqual("needs_review", result.status)
+        self.assertEqual(1, len(server.complete_calls))
+        self.assertEqual([], calls)
+        self.assertEqual("local", result.implementation_provider)
+        self.assertFalse((result.error or "").startswith(CONTEXT_TOO_SMALL), result.error)
 
     def test_props_failure_uses_local_model_context_then_default(self):
         with mock.patch.dict(os.environ, {"LOCAL_MODEL_CONTEXT": "16384"}):
