@@ -2088,7 +2088,7 @@ class LocalCodingWorker:
         self.slot_cache_key = ""
         self.last_ttft_s: float | None = None
         self._slot_saved = False
-        self._first_call_pending = True
+        self._first_patch_pending = True
 
     def run(self, *, task: str, working_dir: str, sandbox: str,
             timeout_seconds: float = 300, experiment_logger: Any | None = None,
@@ -2113,7 +2113,7 @@ class LocalCodingWorker:
         self.slot_cache_key = ""
         self.last_ttft_s = None
         self._slot_saved = False
-        self._first_call_pending = True
+        self._first_patch_pending = True
         # #685: another process may use the slot between runs; start cold.
         self._last_sent = None
         self._last_prefix_reuse = self._reuse_tokens = self._reuse_prompt_tokens = 0
@@ -2983,10 +2983,10 @@ class LocalCodingWorker:
                                           fields.get("prompt_tokens"), temperature=temperature, seed=seed)
             if self._metrics is not None:
                 self._metrics.record_call(self._last_call)
-            # #1164: capture TTFT from the stream measurements for the run metrics.
+            # Measure only the first patch attempt, even if it has no stream.
             stream = getattr(self.client, "last_stream", None)
-            if self._first_call_pending:
-                self._first_call_pending = False
+            if self._first_patch_pending and call_type == "patch":
+                self._first_patch_pending = False
                 ttft = stream.get("ttft_seconds") if isinstance(stream, dict) else None
                 if isinstance(ttft, (int, float)) and not isinstance(ttft, bool):
                     self.last_ttft_s = float(ttft)

@@ -76,10 +76,12 @@ class SetupExecStartTests(unittest.TestCase):
     def _exec_start(self) -> list[str]:
         unit = self.unit.read_text()
         self.assertIn(f"ExecStart={self.start_bin}", unit)
+        settings = dict(shlex.split(line.removeprefix("Environment="))[0].split("=", 1)
+                        for line in unit.splitlines() if line.startswith("Environment="))
         out = subprocess.run(
-            ["bash", str(self.start_bin)], capture_output=True, text=True,
+            ["bash", str(self.start_bin)], cwd=self.models, capture_output=True, text=True,
             env={**os.environ, "NEXUS_LLAMA_CONF": str(self.conf),
-                 "LLAMA_SERVER_BIN": str(self.bin / "llama-server")})
+                 **settings})
         self.assertEqual(out.returncode, 0, out.stderr)
         return shlex.split(out.stdout)
 
@@ -94,6 +96,17 @@ class SetupExecStartTests(unittest.TestCase):
             self.assertEqual(directory, ROOT / "state/llama_slots")
             self.assertTrue(directory.is_dir())
             self.assertIn(f'Environment="NEXUS_LLAMA_SLOT_DIR={directory}/"', self.unit.read_text())
+
+    def test_upgrade_provisions_slot_path_and_passes_it_to_server(self):
+        slots = self.dir / "slots"
+        self._setup()
+        original = self.conf.read_bytes()
+        self.unit.write_text("[Service]\nExecStart=/old/server\n")
+        self._setup(NEXUS_LLAMA_SLOT_DIR=str(slots))
+        self.assertEqual(self.conf.read_bytes(), original)
+        self.assertTrue(slots.is_dir())
+        args = self._exec_start()
+        self.assertEqual(args[args.index("--slot-save-path") + 1], str(slots))
 
     def test_without_draft_env_there_is_no_draft_flag(self):
         self._setup()

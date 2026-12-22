@@ -12,7 +12,10 @@
 #
 # Slot persistence (#1164): SLOT_SAVE=1 (default) passes --slot-save-path so
 # the slot KV cache survives restarts; SLOT_SAVE=0 disables it. The directory
-# comes from NEXUS_LLAMA_SLOT_DIR (default state/llama_slots/).
+# comes from NEXUS_LLAMA_SLOT_DIR; the default is repo-root-relative
+# (state/llama_slots/ under the checkout root), matching local_slot_cache.py
+# (#1172: a cwd-relative default would point at a different directory when
+# started from another cwd, making restores silently miss).
 
 set -euo pipefail
 
@@ -39,7 +42,13 @@ MLOCK="0"                 # #987: 1 = --mlock (pin the model in RAM), but only
                           # when the installed llama-server accepts the flag
 SLOT_SAVE="${SLOT_SAVE:-1}"             # #1164: 1 = --slot-save-path (persist slot KV cache
                           # across restarts); 0 disables it
-SLOT_SAVE_DIR="${NEXUS_LLAMA_SLOT_DIR:-state/llama_slots/}"
+# #1172: the default slot directory must match local_slot_cache.py's
+# repo-root default (<checkout>/state/llama_slots/), not the caller's cwd.
+# The systemd unit sets NEXUS_LLAMA_SLOT_DIR explicitly (see
+# setup-llama-systemd.sh); this fallback covers manual starts from the
+# checkout, where this script lives in scripts/.
+_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SLOT_SAVE_DIR="${NEXUS_LLAMA_SLOT_DIR:-$(dirname "$_SCRIPT_DIR")/state/llama_slots}"
 
 if [[ -r "$CONF" ]]; then
     while IFS='=' read -r key value; do

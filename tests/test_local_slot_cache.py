@@ -378,7 +378,9 @@ class WorkerIntegrationTests(unittest.TestCase):
         self.assertFalse(worker.slot_cache_key)
         self.assertEqual(client.posts, [])
 
-    def test_planner_timeout_refits_cold_and_preserves_missing_ttft(self):
+    def test_planner_timeout_refits_cold_and_captures_patch_ttft(self):
+        """#1172: in split_tasks mode, ttft_s comes from the first PATCH call,
+        not the planner call. A planner timeout must not suppress it."""
         client = FakeHTTPClient()
         key = lsc.prefix_key(_SYSTEM_PROMPT, client.model_path, 8192)
         (self.slot_dir / f"{key}.bin").write_bytes(b"snapshot")
@@ -398,7 +400,22 @@ class WorkerIntegrationTests(unittest.TestCase):
         self.assertTrue(worker.last_split.model_timed_out)
         self.assertGreater(client.calls, 1)
         self.assertEqual(worker.last_plan.cached_prefix_tokens, 0)
-        self.assertIsNone(worker.last_run_metrics["ttft_s"])
+        # The planner timed out (no stream), but the first patch call's TTFT
+        # is captured: client.calls was 1 after the planner, so the first
+        # patch call sees calls=2 and ttft = 10/2 = 5.
+        self.assertEqual(worker.last_run_metrics["ttft_s"], 5.0)
+
+    def test_split_tasks_ttft_comes_from_first_patch_call_not_planner(self):
+        """#1172: in split_tasks mode the planner call runs first; ttft_s must
+        capture the first patch call's TTFT, not the planner's."""
+        client = FakeHTTPClient()
+        worker = LocalCodingWorker(client=client, rates_path=self.slot_dir / "rates", split_tasks=True)
+        with patch.object(worker.rates, "medians", return_value=(20, 50)):
+            worker.run(task="Write a patch", sandbox="workspace-write", working_dir=str(self.slot_dir))
+        # The planner call is client.calls=1 (ttft=10/1=10), the first patch
+        # call is client.calls=2 (ttft=10/2=5). ttft_s must be the patch call's.
+        self.assertGreaterEqual(client.calls, 2)
+        self.assertEqual(worker.last_run_metrics["ttft_s"], 5.0)
 
     def test_save_retries_only_until_success(self):
         client = FakeHTTPClient(http_error=500)
@@ -483,7 +500,8 @@ class WorkerIntegrationTests(unittest.TestCase):
 class StartScriptSlotSaveTests(unittest.TestCase):
     """--slot-save-path is passed by default and omitted with SLOT_SAVE=0."""
 
-    def _start_args(self, conf_extra: str = "", env_extra: dict[str, str] | None = None):
+    def _start_args(self, conf_extra: str = "", env_extra: dict[str, str] | None = None,
+                    cwd: str | None = None):
         """Dry-run the start script; returns (argv, stderr)."""
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -503,14 +521,25 @@ class StartScriptSlotSaveTests(unittest.TestCase):
             }
             out = subprocess.run(
                 ["bash", str(START_SCRIPT)], capture_output=True, text=True,
-                env=env, timeout=10, cwd=tmp_path,
+                env=env, timeout=10, cwd=cwd or tmp_path,
             )
         self.assertEqual(out.returncode, 0, out.stderr)
         return shlex.split(out.stdout), out.stderr
 
     def test_slot_save_path_present_by_default(self):
         args, _ = self._start_args()
-        self.assertEqual(args[args.index("--slot-save-path") + 1], "state/llama_slots/")
+        # #1172: the default is repo-root-relative (absolute), not cwd-relative.
+        expected = str(ROOT / "state" / "llama_slots")
+        self.assertEqual(args[args.index("--slot-save-path") + 1], expected)
+
+    def test_slot_save_path_default_is_cwd_independent(self):
+        """#1172: a manual start from another directory must resolve the same
+        absolute slot directory as the worker's repo-root default."""
+        with tempfile.TemporaryDirectory() as other_cwd:
+            args, _ = self._start_args(cwd=other_cwd)
+            slot_path = args[args.index("--slot-save-path") + 1]
+            self.assertTrue(os.path.isabs(slot_path), slot_path)
+            self.assertEqual(slot_path, str(ROOT / "state" / "llama_slots"))
 
     def test_slot_save_path_missing_with_slot_save_0_in_conf(self):
         args, _ = self._start_args(conf_extra="SLOT_SAVE=0\n")

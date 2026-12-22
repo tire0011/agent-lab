@@ -701,6 +701,26 @@ To measure: set `NEXUS_LOCAL_SAMPLES=1` with
 `full_pass_rate` rises by at least 5 points and the median seconds per task stay
 under 3x the `samples1` median.
 
+### Slot persistence upgrade (#1172)
+
+Existing VM installs need a maintenance window. Re-run
+`sudo bash scripts/setup-llama-systemd.sh` from the worker checkout with the
+original service and model settings. This refreshes the launcher, provisions
+the private slot directory, sets `NEXUS_LLAMA_SLOT_DIR` in the unit and
+restarts llama-server. Refresh the installed `nexus-llama-model` helper from
+`scripts/nexus-llama-model.sh` as well for `switch SLOT_SAVE=0` and
+`switch SLOT_SAVE=1`. Use the same absolute directory for server and worker.
+Check the running arguments for `--slot-save-path` when enabled and inspect
+the journal for permission warnings.
+
+For post-merge measurement use an isolated instance of the VM build with a
+private slot directory. Check `/props` for a nonempty `model_path`. Populate
+a slot, save it and restore it after an isolated restart. Verify positive
+`n_saved` and `n_restored`, byte counts `n_written` and `n_read` matching the
+file size, and matching `filename` and `id_slot` when returned. Confirm the
+worker reports a restore before comparing first-patch `ttft_s`. Keep split
+mode consistent because planning can warm the prefix.
+
 ### Speculative decoding with a draft model (#669)
 
 A small model with the same tokenizer as the 7B guesses tokens ahead, and the

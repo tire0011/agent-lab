@@ -110,6 +110,19 @@ class LlamaModelScriptTests(unittest.TestCase):
             self.assertEqual(self._run("switch", pair).returncode, 2, pair)
         self.assertNotIn("restart", self.calls.read_text() if self.calls.exists() else "")
 
+    def test_switch_slot_save_0_and_1(self):
+        """#1172: SLOT_SAVE is a supported switch key (was rejected as unknown)."""
+        result = self._run("switch", "SLOT_SAVE=0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("SLOT_SAVE=0", self.conf.read_text())
+        result = self._run("switch", "SLOT_SAVE=1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("SLOT_SAVE=1", self.conf.read_text())
+
+    def test_switch_slot_save_rejects_invalid_values(self):
+        for pair in ("SLOT_SAVE=2", "SLOT_SAVE=yes", "SLOT_SAVE=-1", "SLOT_SAVE="):
+            self.assertEqual(self._run("switch", pair).returncode, 2, pair)
+
 
 class LlamaStartTests(unittest.TestCase):
     def test_start_builds_args_from_the_conf_without_sourcing_it(self):

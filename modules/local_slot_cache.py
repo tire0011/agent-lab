@@ -7,9 +7,13 @@ a cold call after a server restart, a different caller, or an eviction does
 not re-read it.
 
 The prefix is identified by a SHA-256 key over ``(system_prompt, model_id,
-n_ctx)``: change any of them and the old slot file is stale. Stale files are
-deleted and at most ``MAX_SLOT_FILES`` are kept (each is about n_ctx x KV
-size, so the cap bounds disk usage).
+n_ctx)``: change any of them and the old slot file is stale. After each save,
+``cleanup_stale`` deletes every slot file whose key is not the current one
+(keeping at most one ``.bin`` file, well under ``MAX_SLOT_FILES``), plus any
+abandoned temporary write older than an hour. Each slot file is about
+n_ctx x KV size, so keeping only the current key bounds disk usage. Note
+this also removes another checkout's cache files for a different system
+prompt sharing the same slot directory.
 
 Every function logs errors and returns False/empty; nothing here ever fails
 a run. The slot directory comes from ``NEXUS_LLAMA_SLOT_DIR`` (default
@@ -151,7 +155,14 @@ async def save(client: Any, key: str) -> bool:
 
 
 def cleanup_stale(current_key: str, max_files: int = MAX_SLOT_FILES) -> list[str]:
-    """Only one filename can match the active key, already below the cap."""
+    """Delete every non-current key file; only the current key is retained.
+
+    Despite the ``max_files`` parameter name, the effective cap is one file:
+    any ``.bin`` whose key differs from ``current_key`` is stale by definition
+    (a different system prompt, model, or n_ctx can never be restored into the
+    current configuration). Abandoned ``.tmp`` writes older than an hour are
+    also reaped.
+    """
     deleted = []
     try:
         current = _slot_path(current_key)
