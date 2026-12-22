@@ -318,6 +318,73 @@ def _render_files(files: list[tuple[str, str]], keywords: set[str], level: tuple
     return "".join(f"\n--- {path} ---\n{_excerpt(content, keywords, *level)}" for path, content in files)
 
 
+# #1155: last-resort context diet, used only where every _FILE_LEVELS level
+# overflows n_ctx and the old code raised context_too_small.
+_DEF_CLASS_RE = re.compile(r"^\s*(?:async\s+)?(?:def|class)\s+([A-Za-z_][A-Za-z0-9_]*)")
+
+
+@dataclass
+class _Window:
+    """One excerpt window of a named file, scored for the #1155 context diet."""
+    start: int        # first line, 0-based
+    end: int          # one past the last line
+    hits: int         # distinct goal keywords inside the window
+    named_def: bool   # the window defines a def/class the goal names
+    lines: list[str]
+
+
+def _file_windows(lines: list[str], keywords: set[str], radius: int) -> list[_Window]:
+    """The excerpt windows of one file at *radius*: merged keyword-hit ranges."""
+    line_hits = [{k for k in keywords if k in line} for line in lines]
+    ranges: list[list[int]] = []
+    for i, hits in enumerate(line_hits):
+        if not hits:
+            continue
+        lo, hi = max(0, i - radius), min(len(lines), i + radius + 1)
+        if ranges and lo <= ranges[-1][1]:
+            ranges[-1][1] = max(ranges[-1][1], hi)
+        else:
+            ranges.append([lo, hi])
+    windows: list[_Window] = []
+    for lo, hi in ranges:
+        named_def = False
+        for line in lines[lo:hi]:
+            match = _DEF_CLASS_RE.match(line)
+            if match and match.group(1) in keywords:
+                named_def = True
+                break
+        distinct = set().union(*line_hits[lo:hi])
+        windows.append(_Window(lo, hi, len(distinct), named_def, lines[lo:hi]))
+    return windows
+
+
+def _diet_block(path: str, line_count: int, windows: list[_Window]) -> str:
+    """One file's block in a dieted prompt: its kept windows or one omitted line."""
+    if not windows:
+        return f"\n--- {path} --- ({line_count} lines, not shown)"
+    ordered = sorted(windows, key=lambda window: window.start)
+    parts: list[str] = []
+    for window in ordered:
+        parts.append(f"...[lines {window.start + 1}-{window.end}]")
+        parts.extend(window.lines)
+    if ordered[-1].end < line_count:
+        parts.append("...[end of excerpt]")
+    return f"\n--- {path} ---\n" + "\n".join(parts)
+
+
+def _norm_path(path: str) -> str:
+    return path.strip().strip("`").replace("\\", "/").removeprefix("./")
+
+
+def _hint_paths(essential: str, likely_files: tuple[str, ...] | list[str]) -> set[str]:
+    """Normalized paths of the ``Likely files:`` hint (#720), from the argument or the text."""
+    from modules.local_file_localizer import parse_likely_files
+
+    raw = list(likely_files) or parse_likely_files(essential)
+    paths = {_norm_path(path) for path in raw}
+    return {path for path in paths if path}
+
+
 def _render_feedback(round_no: int, error: str, previous_diff: str) -> str:
     text = (
         f"Correction (round {round_no} of {MAX_PATCH_ROUNDS}): your previous answer was rejected.\n"
@@ -484,6 +551,9 @@ class PromptPlan:
     # token prefix this prompt shares with the last prompt sent on the slot.
     cached_prefix_tokens: int = 0
     prefix_reuse_tokens: int = 0
+    # #1155: what the last-resort context diet cut, so the replay log shows it.
+    files_dropped: list[str] = field(default_factory=list)
+    windows_kept: int = 0
 
     @property
     def prefix_reuse_ratio(self) -> float:
@@ -504,6 +574,8 @@ class PromptPlan:
             "cached_prefix_tokens": self.cached_prefix_tokens,
             "prefix_reuse_tokens": self.prefix_reuse_tokens,
             "prefix_reuse_ratio": self.prefix_reuse_ratio,
+            "files_dropped": self.files_dropped,
+            "windows_kept": self.windows_kept,
         }
 
 
@@ -779,6 +851,106 @@ def _reprobe_note(info: dict[str, Any]) -> str:
     return f" [rates: newest sample {age}; {probe}]"
 
 
+async def _keep_best_windows(files: list[tuple[str, str]], keywords: set[str],
+                             measure: Callable[[str], Awaitable[int]], count: TokenCounter,
+                             context_budget: int) -> tuple[str, int, int] | None:
+    """#1155 step (a): keep the best-scored excerpt windows until the prompt fits.
+
+    Windows are ranked across all files by distinct keyword hits, then by
+    whether they define a ``def``/``class`` the goal names; the best are kept
+    while the rendered prompt stays within *context_budget*. Files with no kept
+    window shrink to one omitted line. Returns ``(files_text, prompt_tokens,
+    windows_kept)``, or ``None`` when even the omitted-line skeleton of every
+    file overflows the budget.
+    """
+    radius = _FILE_LEVELS[-1][0] or 0
+    per_file: list[tuple[list[str], str]] = []
+    ranked: list[tuple[int, _Window]] = []
+    for index, (path, content) in enumerate(files):
+        lines = content.splitlines()
+        omitted = f"\n--- {path} --- ({len(lines)} lines, not shown)"
+        per_file.append((lines, omitted))
+        ranked.extend((index, window) for window in _file_windows(lines, keywords, radius))
+    skeleton = "".join(omitted for _lines, omitted in per_file)
+    estimate = await measure(skeleton)
+    if estimate > context_budget:
+        return None
+    # Best first: most distinct keyword hits, then a task-named def/class.
+    ranked.sort(key=lambda item: (-item[1].hits, -item[1].named_def))
+    kept: dict[int, list[_Window]] = {}
+    block_tokens = [await count(omitted) for _lines, omitted in per_file]
+    for index, window in ranked:
+        if index in kept:
+            # One more joined part group: a separator, the marker, the lines.
+            chunk = (f"\n...[lines {window.start + 1}-{window.end}]\n"
+                     + "\n".join(window.lines))
+            delta = await count(chunk)
+        else:
+            block = _diet_block(files[index][0], len(per_file[index][0]), [window])
+            delta = await count(block) - block_tokens[index]
+        if estimate + delta > context_budget:
+            continue
+        kept.setdefault(index, []).append(window)
+        block_tokens[index] += delta
+        estimate += delta
+
+    def render() -> str:
+        return "".join(
+            _diet_block(path, len(per_file[index][0]), kept.get(index, []))
+            for index, (path, _content) in enumerate(files)
+        )
+
+    files_text = render()
+    prompt_tokens = await measure(files_text)
+    # The counter may not be additive; drop the worst kept windows until it fits.
+    while prompt_tokens > context_budget and kept:
+        for index, window in reversed(ranked):
+            if window in kept.get(index, []):
+                kept[index].remove(window)
+                if not kept[index]:
+                    del kept[index]
+                break
+        files_text = render()
+        prompt_tokens = await measure(files_text)
+    if prompt_tokens > context_budget:
+        return None
+    return files_text, prompt_tokens, sum(len(windows) for windows in kept.values())
+
+
+async def _shrink_files(essential: str, files: list[tuple[str, str]], keywords: set[str],
+                        likely_files: tuple[str, ...] | list[str], context_budget: int,
+                        base_tokens: int, count: TokenCounter,
+                        total: Callable[[str], Awaitable[int]]) -> tuple[str, int, list[str], int]:
+    """#1155: fit the named files when even the smallest excerpt level overflows.
+
+    (a) keeps the best-scored excerpt windows across all files; (b) when even
+    that skeleton overflows, keeps only the ``Likely files:`` hint's files, or
+    else the first two named files, and ranks again; when even those overflow,
+    sends no file content at all - the instructions and the goal alone were
+    already measured to fit, so this never raises ``context_too_small`` here.
+    Returns ``(files_text, prompt_tokens, files_dropped, windows_kept)``.
+    """
+
+    async def measure(files_text: str) -> int:
+        return await total(_render_prompt(essential, files_text, ""))
+
+    fit = await _keep_best_windows(files, keywords, measure, count, context_budget)
+    if fit is not None:
+        files_text, prompt_tokens, windows_kept = fit
+        return files_text, prompt_tokens, [], windows_kept
+    hint = _hint_paths(essential, likely_files)
+    kept_files = [item for item in files if _norm_path(item[0]) in hint] if hint else []
+    if not kept_files:
+        kept_files = files[:2]
+    kept_paths = {path for path, _content in kept_files}
+    dropped = [path for path, _content in files if path not in kept_paths]
+    fit = await _keep_best_windows(kept_files, keywords, measure, count, context_budget)
+    if fit is not None:
+        files_text, prompt_tokens, windows_kept = fit
+        return files_text, prompt_tokens, dropped, windows_kept
+    return "", base_tokens, [path for path, _content in files], 0
+
+
 async def build_prompt(task: str, working_dir: str, client: Any, *, max_output_tokens: int,
                        margin_tokens: int = CONTEXT_MARGIN_TOKENS,
                        rates: tuple[float | None, float | None] = (None, None),
@@ -902,6 +1074,8 @@ async def build_prompt_parts(essential: str, handover: str, working_dir: str, cl
     files_text = ""
     level_used = 0
     cold_time_limited = False
+    files_dropped: list[str] = []
+    windows_kept = 0
     if files:
         file_budget = budget if cold and time_budget_tokens is not None else context_budget
         for level_used, level in enumerate(_FILE_LEVELS):
@@ -913,13 +1087,21 @@ async def build_prompt_parts(essential: str, handover: str, working_dir: str, cl
                 cold_time_limited = True
         else:
             if with_files > context_budget:
-                raise too_small(
-                    f"the instructions, the goal and the relevant parts of {', '.join(names)}",
-                    with_files,
+                # #1155: diet the context instead of refusing. This runs only
+                # where the old code raised context_too_small, so every prompt
+                # that fits today (and its #685 cached prefix) stays
+                # byte-identical.
+                files_text, with_files, files_dropped, windows_kept = await _shrink_files(
+                    essential, files, keywords, likely_files, context_budget,
+                    base_tokens, count, total,
                 )
-            # The smallest excerpt still exceeds the soft time budget. Send it
-            # so the worker can measure a better rate; n_ctx remains hard.
-            budget, exceeded = with_files, True
+                level_used = len(_FILE_LEVELS)  # beyond every excerpt level
+                if with_files > file_budget:
+                    cold_time_limited = True
+            else:
+                # The smallest excerpt still exceeds the soft time budget. Send it
+                # so the worker can measure a better rate; n_ctx remains hard.
+                budget, exceeded = with_files, True
         if with_files > budget:
             budget, exceeded = with_files, True
 
@@ -955,6 +1137,7 @@ async def build_prompt_parts(essential: str, handover: str, working_dir: str, cl
         essential=essential, files_text=files_text, handover=handover, handover_kept=kept,
         counter=count, stable_prefix=_render_stable_prefix(files_text),
         cached_prefix_tokens=max(0, int(cached_prefix_tokens or 0)) if allowance else 0,
+        files_dropped=files_dropped, windows_kept=windows_kept,
     )
 
 
@@ -2626,7 +2809,9 @@ class LocalCodingWorker:
         )
         if self.last_plan is not None:
             fields.update(file_level=self.last_plan.file_level,
-                          cold_time_limited=self.last_plan.cold_time_limited)
+                          cold_time_limited=self.last_plan.cold_time_limited,
+                          files_dropped=self.last_plan.files_dropped,
+                          windows_kept=self.last_plan.windows_kept)
         self.last_run_metrics = fields
         self._log(experiment_logger, phase, "local_run_metrics",
                   summary_line(fields) + f", samples N={self.samples}", **fields)
