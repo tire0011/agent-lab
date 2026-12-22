@@ -8,7 +8,8 @@
 #                                             SPEC_TYPE SPEC_DRAFT_N_MAX SPEC_DRAFT_N_MIN
 #                                             SPEC_NGRAM_MOD_N_MIN SPEC_NGRAM_MOD_N_MAX SPEC_NGRAM_MOD_N_MATCH
 #                                             SPEC_NGRAM_SIMPLE_SIZE_N SPEC_NGRAM_SIMPLE_SIZE_M
-#                                             SPEC_NGRAM_SIMPLE_MIN_HITS CTX THREADS PARALLEL PORT MLOCK)
+#                                             SPEC_NGRAM_SIMPLE_MIN_HITS CTX THREADS PARALLEL PORT MLOCK
+#                                             SLOT_SAVE)
 #   nexus-llama-model tune MLOCK=0|1         (#974: OS tuning knob; the previous
 #                                             config is kept in
 #                                             $NEXUS_LLAMA_STATE_DIR/llama-tune.snapshot
@@ -458,6 +459,7 @@ switch)
             THREADS) [[ "$value" =~ ^[0-9]+$ && "$value" -ge 1 && "$value" -le "$(nproc)" ]] || die "THREADS must be 1-$(nproc)" ;;
             PARALLEL) [[ "$value" =~ ^[0-9]+$ && "$value" -ge 1 && "$value" -le 4 ]] || die "PARALLEL must be 1-4" ;;
             MLOCK) [[ "$value" =~ ^[01]$ ]] || die "MLOCK must be 0 or 1" ;;
+            SLOT_SAVE) [[ "$value" =~ ^[01]$ ]] || die "SLOT_SAVE must be 0 or 1" ;;
             *) die "unknown key $key" ;;
         esac
         new[$key]="$value"
