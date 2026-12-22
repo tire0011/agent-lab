@@ -212,3 +212,8 @@ os.environ["NEXUS_WEEKLY_REVIEW"] = "0"
 os.environ["NEXUS_LOG_RETENTION"] = "0"
 # Nor the outlook, which would start a real web-searching agent (modules/outlook).
 os.environ["NEXUS_OUTLOOK"] = "0"
+# Nor the automatic speed-admission probe (#1168), which would start a real
+# isolated llama-server on this machine's downloaded GGUFs (/opt/local-models
+# exists on the VM and holds real models). Its tests opt in through
+# monkeypatch/patch.dict after this file runs.
+os.environ["NEXUS_SPEED_PROBE_AUTO"] = "0"

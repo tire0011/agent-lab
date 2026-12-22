@@ -2035,37 +2035,58 @@ class NexusInitiativeService:
         except Exception as exc:  # noqa: BLE001 - never fails the tick (#1143)
             logger.warning("initiative: could not record planner suppression: %s", exc)
 
-    def _maybe_start_local_draft(self) -> None:
+    def _maybe_start_local_draft(self) -> bool:
         """#815: on a budget_exhausted / providers_cooling_down tick let the free
         local model draft the top issue that has no draft for the current main.
 
-        Best effort: a failure here never fails the tick, and nothing is sent to
-        GitHub or counted against the budget.
+        Returns True when a draft was started on this tick. Best effort: a
+        failure here never fails the tick, and nothing is sent to GitHub or
+        counted against the budget.
         """
         try:
             from modules import local_draft
             from modules.gate_preflight import main_sha
 
             if not local_draft.enabled():
-                return
+                return False
             sha = main_sha(self._preflight_repo())
             if not sha:
-                return
+                return False
             for candidate in self._issue_candidates(record_skips=False):
                 if candidate.kind != KIND_ISSUE:
                     continue
                 if local_draft.has_draft(int(candidate.ref), sha, self.db_path):
                     continue
-                if local_draft.draft_next(
+                started = local_draft.draft_next(
                     candidate, sha, self.db_path, repo_root=str(self._preflight_repo())
-                ):
+                )
+                if started:
                     logger.info(
                         "initiative: started a free local draft for issue #%s on %s",
                         candidate.ref, sha[:12],
                     )
-                return
+                return started
+            return False
         except Exception as exc:  # noqa: BLE001 - never fails the tick
             logger.warning("initiative: local draft start failed: %s", exc)
+            return False
+
+    def _maybe_start_speed_probe(self) -> None:
+        """#1168: on an idle budget-exhausted tick measure the downloaded models.
+
+        Runs the #1160 speed-admission probe in a daemon thread (at most once
+        per 24 h and per model-set change, never while a draft or replay holds
+        the CPU) so ``local_model_bakeoffs`` finally has numbers for the weekly
+        review when no local draft started. Best effort like the draft: the
+        scheduler never raises and never fails the tick.
+        """
+        try:
+            from modules.speed_probe_scheduler import maybe_start_probe
+
+            if maybe_start_probe(self.db_path):
+                logger.info("initiative: started the speed-admission probe")
+        except Exception as exc:  # noqa: BLE001 - never fails the tick
+            logger.warning("initiative: speed probe start failed: %s", exc)
 
     def _main_commit_time(self) -> datetime | None:
         """When origin/main last moved, from the local ref; ``None`` if unreadable."""
@@ -2849,7 +2870,8 @@ class NexusInitiativeService:
             # The local worker is not limited and keeps running its own work.
             earliest = min(cooling.values())
             logger.warning("initiative: all coding providers cooling down; earliest reset %s", earliest)
-            self._maybe_start_local_draft()  # #815: the free local model drafts the next issue
+            if not self._maybe_start_local_draft():  # #815: the free local model drafts first
+                self._maybe_start_speed_probe()  # #1168: otherwise measure the downloaded models
             return self._record(InitiativeDecision(
                 DECISION_PROVIDERS_COOLING_DOWN,
                 detail=json.dumps({"earliest_reset": earliest, "providers": cooling}, sort_keys=True),
@@ -2888,7 +2910,8 @@ class NexusInitiativeService:
                         self._idle_refill(tick_id)
                         extra_provider = None
             if not found:
-                self._maybe_start_local_draft()  # #815: free local draft while the budget is spent
+                if not self._maybe_start_local_draft():  # #815: free local draft while the budget is spent
+                    self._maybe_start_speed_probe()  # #1168: otherwise measure the downloaded models
                 return self._record(
                     InitiativeDecision(
                         "budget_exhausted",
