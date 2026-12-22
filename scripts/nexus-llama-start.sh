@@ -12,7 +12,7 @@
 #
 # Slot persistence (#1164): SLOT_SAVE=1 (default) passes --slot-save-path so
 # the slot KV cache survives restarts; SLOT_SAVE=0 disables it. The directory
-# comes from NEXUS_LLAMA_SLOT_DIR (default /var/lib/nexus/llama_slots).
+# comes from NEXUS_LLAMA_SLOT_DIR (default state/llama_slots/).
 
 set -euo pipefail
 
@@ -37,9 +37,9 @@ PARALLEL="1"
 PORT="8080"
 MLOCK="0"                 # #987: 1 = --mlock (pin the model in RAM), but only
                           # when the installed llama-server accepts the flag
-SLOT_SAVE="1"             # #1164: 1 = --slot-save-path (persist slot KV cache
+SLOT_SAVE="${SLOT_SAVE:-1}"             # #1164: 1 = --slot-save-path (persist slot KV cache
                           # across restarts); 0 disables it
-SLOT_SAVE_DIR="${NEXUS_LLAMA_SLOT_DIR:-/var/lib/nexus/llama_slots}"
+SLOT_SAVE_DIR="${NEXUS_LLAMA_SLOT_DIR:-state/llama_slots/}"
 
 if [[ -r "$CONF" ]]; then
     while IFS='=' read -r key value; do
@@ -63,7 +63,7 @@ if [[ -r "$CONF" ]]; then
             PARALLEL) PARALLEL="$value" ;;
             PORT) PORT="$value" ;;
             MLOCK) MLOCK="$value" ;;
-            SLOT_SAVE) SLOT_SAVE="$value" ;;
+            SLOT_SAVE) [[ "$value" != 0 ]] || SLOT_SAVE=0 ;;
         esac
     done < <(grep -E '^[A-Z_]+=' "$CONF")
 fi
@@ -75,7 +75,7 @@ if [[ "$SLOT_SAVE" != "0" ]]; then
     # #1164: persist the slot KV cache across restarts so a cold call does not
     # re-read the static prompt prefix. The directory must exist and be
     # writable by the service user; llama-server creates slot files inside it.
-    mkdir -p "$SLOT_SAVE_DIR" 2>/dev/null || \
+    mkdir -p -m 0700 "$SLOT_SAVE_DIR" 2>/dev/null || \
         echo "nexus-llama-start: cannot create $SLOT_SAVE_DIR; starting WITHOUT --slot-save-path (#1164)" >&2
     if [[ -d "$SLOT_SAVE_DIR" && -w "$SLOT_SAVE_DIR" ]]; then
         args+=(--slot-save-path "$SLOT_SAVE_DIR")

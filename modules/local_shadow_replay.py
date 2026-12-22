@@ -1082,6 +1082,17 @@ _READ_COLUMNS = (
 
 def _row_dict(row: sqlite3.Row) -> dict[str, Any]:
     data = dict(row)
+    # #1164 expose only the two measurements, including for older replay rows.
+    raw = data.pop("metrics_json", None)
+    try:
+        metrics = json.loads(raw) if raw else {}
+    except (ValueError, TypeError):
+        metrics = {}
+    if not isinstance(metrics, dict):
+        metrics = {}
+    restored = metrics.get("slot_restored")
+    data["slot_restored"] = restored if isinstance(restored, bool) else None
+    data["ttft_s"] = _metric(metrics, "ttft_s")
     data["patch_applied"] = bool(data["patch_applied"])
     data["compiled"] = bool(data["compiled"])
     if data.get("cold_time_limited") is not None:
@@ -1109,7 +1120,7 @@ def get_replay(experiment_id: str, variant: str, *, db_path: str = DEFAULT_DB_PA
     conn = _read_conn(db_path)
     try:
         row = conn.execute(
-            f"SELECT {_READ_COLUMNS} FROM local_replays WHERE experiment_id=? AND prompt_variant=? "
+            f"SELECT {_READ_COLUMNS}, metrics_json FROM local_replays WHERE experiment_id=? AND prompt_variant=? "
             "AND status != ?",
             (experiment_id, variant, STATUS_PENDING),
         ).fetchone()
@@ -1127,7 +1138,7 @@ def list_replays(limit: int = 20, *, db_path: str = DEFAULT_DB_PATH) -> list[dic
     conn = _read_conn(db_path)
     try:
         rows = conn.execute(
-            f"SELECT {_READ_COLUMNS} FROM local_replays WHERE status != ? "
+            f"SELECT {_READ_COLUMNS}, metrics_json FROM local_replays WHERE status != ? "
             "ORDER BY COALESCE(finished_at, created_at) DESC, id DESC LIMIT ?",
             (STATUS_PENDING, int(limit)),
         ).fetchall()

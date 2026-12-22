@@ -8,15 +8,18 @@ The start-script tests dry-run ``scripts/nexus-llama-start.sh`` with a fake
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import shlex
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import httpx
 
+from modules import local_shadow_replay as replay
 from modules import local_slot_cache as lsc
 from modules.local_coding_worker import (
     _SYSTEM_PROMPT,
@@ -43,6 +46,8 @@ class FakeHTTPClient:
                  id_slot: int = 0, timeout: float = 300.0) -> None:
         self.http_error = http_error
         self.model = model
+        self.model_path = "/models/real.gguf"
+        self.calls = 0
         self.id_slot = id_slot
         self.timeout = timeout
         self.server_root = "http://llama.test"
@@ -50,11 +55,22 @@ class FakeHTTPClient:
         self.transport = httpx.MockTransport(self._handle)
 
     async def _handle(self, request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json={"model_path": self.model_path})
         body = request.content.decode("utf-8", "replace")
         self.posts.append({"url": str(request.url), "body": body})
         if self.http_error is not None:
             return httpx.Response(self.http_error, text="boom")
-        return httpx.Response(200, json={"ok": True})
+        path = lsc.slot_dir() / json.loads(body)["filename"]
+        if request.url.params["action"] == "save":
+            path.write_bytes(b"saved")
+            return httpx.Response(200, json={"n_saved": 100, "n_written": 5})
+        return httpx.Response(200, json={"n_restored": 100, "n_read": path.stat().st_size})
+
+    async def complete(self, prompt, **kwargs):
+        self.calls += 1
+        self.last_stream = {"ttft_seconds": 10 / self.calls}
+        return "invalid patch"
 
     def _http(self, timeout: float) -> httpx.AsyncClient:
         return httpx.AsyncClient(timeout=timeout, transport=self.transport)
@@ -158,6 +174,19 @@ class RestoreTests(unittest.TestCase):
         result = asyncio.run(lsc.restore(client, key))
         self.assertFalse(result)
 
+    def test_filesystem_and_raising_client_properties_are_nonfatal(self):
+        key = lsc.prefix_key("prompt", "model", 8192)
+        self._write_slot(key)
+        with patch.object(Path, "is_file", side_effect=PermissionError("blocked")):
+            self.assertFalse(asyncio.run(lsc.restore(FakeHTTPClient(), key)))
+        for prop in ("server_root", "_http"):
+            client = FakeHTTPClient()
+            def broken(_):
+                raise RuntimeError("unavailable")
+            with patch.object(FakeHTTPClient, prop, property(broken), create=True):
+                self.assertFalse(asyncio.run(lsc.restore(client, key)))
+                self.assertFalse(asyncio.run(lsc.save(client, key)))
+
     def test_restore_disabled_by_env(self):
         os.environ[lsc.ENV_SLOT_CACHE_ENABLED] = "0"
         client = FakeHTTPClient()
@@ -191,7 +220,40 @@ class SaveTests(unittest.TestCase):
         self.assertEqual(len(client.posts), 1)
         post = client.posts[0]
         self.assertIn("/slots/0?action=save", post["url"])
-        self.assertIn(f"{key}.bin", post["body"])
+        self.assertRegex(json.loads(post["body"])["filename"], rf"^{key}\.[a-f0-9]{{32}}\.tmp$")
+        self.assertEqual((self.slot_dir / f"{key}.bin").read_bytes(), b"saved")
+
+    def test_interrupted_and_partial_saves_preserve_previous_snapshot(self):
+        key = lsc.prefix_key("prompt", "model", 8192)
+        final = self.slot_dir / f"{key}.bin"
+        final.write_bytes(b"previous")
+        client = FakeHTTPClient()
+
+        async def partial(request):
+            (self.slot_dir / json.loads(request.content)["filename"]).write_bytes(b"x")
+            if failure:
+                raise failure
+            return httpx.Response(200, json={"n_saved": 4, "n_written": 100})
+
+        client.transport = httpx.MockTransport(partial)
+        for failure in (None, TimeoutError(), asyncio.CancelledError()):
+            if isinstance(failure, asyncio.CancelledError):
+                with self.assertRaises(asyncio.CancelledError):
+                    asyncio.run(lsc.save(client, key))
+            else:
+                self.assertFalse(asyncio.run(lsc.save(client, key)))
+            self.assertEqual(list(self.slot_dir.iterdir()), [final])
+            self.assertEqual(final.read_bytes(), b"previous")
+        with patch.object(Path, "replace", side_effect=OSError("disk full")):
+            self.assertFalse(asyncio.run(lsc.save(FakeHTTPClient(), key)))
+        self.assertEqual(final.read_bytes(), b"previous")
+        orphan = self.slot_dir / f"{key}.{'a'*32}.tmp"
+        orphan.write_bytes(b"abandoned")
+        os.utime(orphan, (1, 1))
+        for _ in range(2):
+            self.assertTrue(asyncio.run(lsc.save(FakeHTTPClient(), key)))
+            self.assertEqual(list(self.slot_dir.iterdir()), [final])
+            self.assertEqual(final.read_bytes(), b"saved")
 
     def test_save_http_error_returns_false(self):
         client = FakeHTTPClient(http_error=404)
@@ -240,21 +302,17 @@ class CleanupStaleTests(unittest.TestCase):
 
     def test_at_most_max_files_kept(self):
         current = lsc.prefix_key("prompt", "model", 8192)
-        # Write 6 files with the current key prefix (same stem won't happen in
-        # practice; use distinct names to test the cap).
         for i in range(6):
-            self._write_slot(f"{current[:8]}_{i}")
-        # All have different stems, so all but the newest 4 are deleted.
-        import time
-        time.sleep(0.01)
+            self._write_slot(lsc.prefix_key(str(i), "model", 8192))
+        unrelated = self._write_slot("unrelated")
         self._write_slot(current)
-        deleted = lsc.cleanup_stale(current, max_files=4)
-        remaining = list(self.slot_dir.glob("*.bin"))
-        self.assertLessEqual(len(remaining), 4)
+        self.assertEqual(len(lsc.cleanup_stale(current)), 6)
+        self.assertTrue(unrelated.exists())
+        self.assertEqual(lsc.cleanup_stale(current), [])
 
     def test_cleanup_on_missing_directory_is_noop(self):
         os.environ[lsc.ENV_SLOT_DIR] = str(self.slot_dir / "nonexistent")
-        deleted = lsc.cleanup_stale("anykey")
+        deleted = lsc.cleanup_stale("a" * 64)
         self.assertEqual(deleted, [])
 
 
@@ -275,10 +333,89 @@ class WorkerIntegrationTests(unittest.TestCase):
         os.environ.clear()
         os.environ.update(self._env)
 
+    def test_full_runs_restore_failure_then_success_and_first_ttft(self):
+        client = FakeHTTPClient(http_error=500)
+        key = lsc.prefix_key(_SYSTEM_PROMPT, client.model_path, 8192)
+        (self.slot_dir / f"{key}.bin").write_bytes(b"snapshot")
+        worker = LocalCodingWorker(client=client, rates_path=self.slot_dir / "rates", patch_rounds=2)
+        db = str(self.slot_dir / "replay.db")
+        conn = replay._connect(db)
+        self.addCleanup(conn.close)
+        with patch.object(worker.rates, "medians", return_value=(20, 50)):
+            for error in (500, None):
+                client.calls = 0
+                client.http_error = error
+                counter = replay._RoundCounter()
+                worker.run(task="Write a patch", sandbox="workspace-write", working_dir=str(self.slot_dir),
+                           experiment_logger=counter)
+                variant = str(error)
+                replay._claim(conn, "exp", variant, "claim", 60)
+                outcome = replay.ReplayOutcome(metrics=replay._replay_metrics(counter.metrics, client))
+                self.assertTrue(replay._finalize(conn, "exp", variant, "claim", outcome))
+                row = replay.list_replays(db_path=db)[0]
+                self.assertEqual(row["slot_restored"], error is None)
+                self.assertEqual(row["ttft_s"], 10)
+                self.assertNotIn("metrics_json", row)
+                self.assertEqual(client.calls, 2)
+                self.assertEqual(worker.last_run_metrics["slot_restored"], error is None)
+                self.assertEqual(worker.last_run_metrics["ttft_s"], 10)
+                expected = 0 if error else asyncio.run(client.count_tokens(_SYSTEM_PROMPT))
+                self.assertEqual(worker.last_plan.cached_prefix_tokens, expected)
+
+    def test_model_switch_and_unknown_identity(self):
+        client = FakeHTTPClient()
+        worker = LocalCodingWorker(client=client)
+        asyncio.run(worker._restore_slot_cache(8192))
+        key = worker.slot_cache_key
+        (self.slot_dir / f"{key}.bin").write_bytes(b"snapshot")
+        client.model_path = "/models/other.gguf"
+        asyncio.run(worker._save_slot_cache())
+        self.assertFalse(worker._slot_saved)
+        self.assertEqual(asyncio.run(worker._restore_slot_cache(8192)), 0)
+        self.assertNotEqual(worker.slot_cache_key, key)
+        client.model_path = None
+        self.assertEqual(asyncio.run(worker._restore_slot_cache(8192)), 0)
+        self.assertFalse(worker.slot_cache_key)
+        self.assertEqual(client.posts, [])
+
+    def test_planner_timeout_refits_cold_and_preserves_missing_ttft(self):
+        client = FakeHTTPClient()
+        key = lsc.prefix_key(_SYSTEM_PROMPT, client.model_path, 8192)
+        (self.slot_dir / f"{key}.bin").write_bytes(b"snapshot")
+        worker = LocalCodingWorker(client=client, rates_path=self.slot_dir / "rates", split_tasks=True)
+        complete = client.complete
+
+        async def timeout_once(prompt, **kwargs):
+            if not client.calls:
+                client.calls += 1
+                client.last_stream = None
+                raise TimeoutError("timeout")
+            return await complete(prompt, **kwargs)
+
+        client.complete = timeout_once
+        with patch.object(worker.rates, "medians", return_value=(100, 100)):
+            worker.run(task="Write a patch", sandbox="workspace-write", working_dir=str(self.slot_dir))
+        self.assertTrue(worker.last_split.model_timed_out)
+        self.assertGreater(client.calls, 1)
+        self.assertEqual(worker.last_plan.cached_prefix_tokens, 0)
+        self.assertIsNone(worker.last_run_metrics["ttft_s"])
+
+    def test_save_retries_only_until_success(self):
+        client = FakeHTTPClient(http_error=500)
+        worker = LocalCodingWorker(client=client)
+        asyncio.run(worker._restore_slot_cache(8192))
+        asyncio.run(worker._save_slot_cache())
+        self.assertFalse(worker._slot_saved)
+        client.http_error = None
+        for _ in range(2):
+            asyncio.run(worker._save_slot_cache())
+        self.assertTrue(worker._slot_saved)
+        self.assertEqual(len(client.posts), 2)
+
     def test_successful_restore_passes_cached_prefix_tokens_to_budget(self):
         client = FakeHTTPClient()
         n_ctx = 8192
-        key = lsc.prefix_key(_SYSTEM_PROMPT, client.model, n_ctx)
+        key = lsc.prefix_key(_SYSTEM_PROMPT, client.model_path, n_ctx)
         (self.slot_dir / f"{key}.bin").write_bytes(b"fake-kv")
 
         worker = LocalCodingWorker(client=client)  # type: ignore[arg-type]
@@ -307,7 +444,7 @@ class WorkerIntegrationTests(unittest.TestCase):
     def test_failed_restore_leaves_worker_cold(self):
         client = FakeHTTPClient(http_error=500)
         n_ctx = 8192
-        key = lsc.prefix_key(_SYSTEM_PROMPT, client.model, n_ctx)
+        key = lsc.prefix_key(_SYSTEM_PROMPT, client.model_path, n_ctx)
         (self.slot_dir / f"{key}.bin").write_bytes(b"fake-kv")
 
         worker = LocalCodingWorker(client=client)  # type: ignore[arg-type]
@@ -333,7 +470,7 @@ class WorkerIntegrationTests(unittest.TestCase):
                 pass
 
         client = BrokenClient()
-        key = lsc.prefix_key(_SYSTEM_PROMPT, client.model, 8192)
+        key = lsc.prefix_key(_SYSTEM_PROMPT, client.model_path, 8192)
         (self.slot_dir / f"{key}.bin").write_bytes(b"fake-kv")
         worker = LocalCodingWorker(client=client)  # type: ignore[arg-type]
         # Must not raise; returns 0.
@@ -355,7 +492,6 @@ class StartScriptSlotSaveTests(unittest.TestCase):
             (models / "base.gguf").write_text("main")
             conf = tmp_path / "llama.env"
             conf.write_text(BASE_CONF.format(models=models) + conf_extra)
-            slot_dir = tmp_path / "slots"
             fake = tmp_path / "llama-server"
             fake.write_text('#!/usr/bin/env bash\necho "$@"\n')
             fake.chmod(0o755)
@@ -363,32 +499,25 @@ class StartScriptSlotSaveTests(unittest.TestCase):
                 "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
                 "NEXUS_LLAMA_CONF": str(conf),
                 "LLAMA_SERVER_BIN": str(fake),
-                "NEXUS_LLAMA_SLOT_DIR": str(slot_dir),
                 **(env_extra or {}),
             }
             out = subprocess.run(
                 ["bash", str(START_SCRIPT)], capture_output=True, text=True,
-                env=env, timeout=10,
+                env=env, timeout=10, cwd=tmp_path,
             )
         self.assertEqual(out.returncode, 0, out.stderr)
         return shlex.split(out.stdout), out.stderr
 
     def test_slot_save_path_present_by_default(self):
         args, _ = self._start_args()
-        self.assertIn("--slot-save-path", args)
+        self.assertEqual(args[args.index("--slot-save-path") + 1], "state/llama_slots/")
 
     def test_slot_save_path_missing_with_slot_save_0_in_conf(self):
         args, _ = self._start_args(conf_extra="SLOT_SAVE=0\n")
         self.assertNotIn("--slot-save-path", args)
 
     def test_slot_save_path_missing_with_slot_save_0_in_env(self):
-        # SLOT_SAVE=0 in the environment is not read by the script (it reads
-        # the conf file), so this tests the conf path only. The env var
-        # NEXUS_LLAMA_SLOT_DIR still controls the directory.
-        args, _ = self._start_args(
-            conf_extra="SLOT_SAVE=0\n",
-            env_extra={"NEXUS_LLAMA_SLOT_DIR": "/tmp/whatever"},
-        )
+        args, _ = self._start_args(env_extra={"SLOT_SAVE": "0"})
         self.assertNotIn("--slot-save-path", args)
 
     def test_slot_save_path_uses_configured_directory(self):
@@ -397,13 +526,6 @@ class StartScriptSlotSaveTests(unittest.TestCase):
             args, _ = self._start_args(env_extra={"NEXUS_LLAMA_SLOT_DIR": str(slot_dir)})
             idx = args.index("--slot-save-path")
             self.assertEqual(args[idx + 1], str(slot_dir))
-
-    def test_slot_save_default_in_source_is_on(self):
-        import re
-        match = re.search(r'^SLOT_SAVE="([01])"', START_SCRIPT.read_text(), re.M)
-        self.assertIsNotNone(match, "SLOT_SAVE default not found in nexus-llama-start.sh")
-        self.assertEqual(match.group(1), "1", "the default must be SLOT_SAVE=1 (#1164)")
-
 
 if __name__ == "__main__":
     unittest.main()

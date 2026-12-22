@@ -83,6 +83,18 @@ class SetupExecStartTests(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         return shlex.split(out.stdout)
 
+    def test_slot_directory_matches_worker_default(self):
+        from modules import local_slot_cache
+        from unittest.mock import patch
+
+        with patch.dict(os.environ):
+            os.environ.pop("NEXUS_LLAMA_SLOT_DIR", None)
+            self._setup()
+            directory = local_slot_cache.slot_dir()
+            self.assertEqual(directory, ROOT / "state/llama_slots")
+            self.assertTrue(directory.is_dir())
+            self.assertIn(f'Environment="NEXUS_LLAMA_SLOT_DIR={directory}/"', self.unit.read_text())
+
     def test_without_draft_env_there_is_no_draft_flag(self):
         self._setup()
         args = self._exec_start()

@@ -13,7 +13,7 @@ size, so the cap bounds disk usage).
 
 Every function logs errors and returns False/empty; nothing here ever fails
 a run. The slot directory comes from ``NEXUS_LLAMA_SLOT_DIR`` (default
-``/var/lib/nexus/llama_slots``), the same path the start script passes as
+``state/llama_slots/``), the same path the start script passes as
 ``--slot-save-path``. The whole feature is off when ``NEXUS_SLOT_CACHE`` is
 ``0``/``false``/``off``.
 """
@@ -23,13 +23,16 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import re
+import time
+import uuid
 from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
 
 ENV_SLOT_DIR = "NEXUS_LLAMA_SLOT_DIR"
-DEFAULT_SLOT_DIR = "/var/lib/nexus/llama_slots"
+DEFAULT_SLOT_DIR = "state/llama_slots/"
 ENV_SLOT_CACHE_ENABLED = "NEXUS_SLOT_CACHE"
 MAX_SLOT_FILES = 4
 _FALSE_VALUES = {"0", "false", "no", "off"}
@@ -37,12 +40,13 @@ _FALSE_VALUES = {"0", "false", "no", "off"}
 
 def enabled() -> bool:
     """Whether slot save/restore is on (``NEXUS_SLOT_CACHE``, default on)."""
-    return os.environ.get(ENV_SLOT_CACHE_ENABLED, "1").strip().lower() not in _FALSE_VALUES
+    return (os.getenv("SLOT_SAVE") != "0" and
+            os.environ.get(ENV_SLOT_CACHE_ENABLED, "1").strip().lower() not in _FALSE_VALUES)
 
 
 def slot_dir() -> Path:
     """The directory ``--slot-save-path`` points at (``NEXUS_LLAMA_SLOT_DIR``)."""
-    return Path(os.environ.get(ENV_SLOT_DIR, DEFAULT_SLOT_DIR))
+    return Path(os.getenv(ENV_SLOT_DIR) or Path(__file__).resolve().parents[1] / DEFAULT_SLOT_DIR)
 
 
 def prefix_key(system_prompt: str, model_id: str, n_ctx: int) -> str:
@@ -61,111 +65,110 @@ def prefix_key(system_prompt: str, model_id: str, n_ctx: int) -> str:
     return digest.hexdigest()
 
 
+_KEY = re.compile(r"[0-9a-f]{64}")
+_PENDING = re.compile(r"[0-9a-f]{64}\.[0-9a-f]{32}\.tmp")
+
+
+async def loaded_model(client: Any) -> str | None:
+    """Use the server's GGUF path, never the OpenAI request alias."""
+    if not enabled():
+        return None
+    try:
+        if not getattr(client, "cache_prompt", True) or getattr(client, "id_slot", 0) < 0:
+            return None
+        async with client._http(5.0) as http:
+            response = await http.get(f"{client.server_root}/props")
+        response.raise_for_status()
+        path = response.json()["model_path"]
+        if isinstance(path, str) and path.strip():
+            return path
+        raise ValueError("missing model path")
+    except Exception as exc:
+        logger.info("slot identity unavailable: %s", exc)
+        return None
+
+
 def _slot_path(key: str) -> Path:
+    if not _KEY.fullmatch(key):
+        raise ValueError("invalid slot key")
     return slot_dir() / f"{key}.bin"
 
 
-async def _slot_action(client: Any, action: str, filename: str, timeout: float = 10.0) -> bool:
-    """POST ``/slots/{id}?action={action}`` with *filename*; True on HTTP 200.
-
-    Uses the client's own HTTP factory (``_http``) so test transports are
-    honoured. Every error is logged and returns False; never raises.
-    """
-    try:
-        slot = int(getattr(client, "id_slot", 0) or 0)
-    except (TypeError, ValueError):
-        slot = 0
-    root = getattr(client, "server_root", None)
-    http_factory = getattr(client, "_http", None)
-    if not isinstance(root, str) or not root or not callable(http_factory):
-        logger.info("slot %s: client exposes no server_root/_http", action)
-        return False
-    try:
-        async with http_factory(timeout) as http:
-            resp = await http.post(
-                f"{root}/slots/{slot}?action={action}",
-                json={"filename": filename},
-            )
-        if resp.status_code != 200:
-            logger.info("slot %s: HTTP %s: %s", action, resp.status_code, resp.text[:200])
-            return False
-        return True
-    except Exception as exc:
-        logger.info("slot %s failed: %s", action, exc)
-        return False
+async def _slot_action(client: Any, action: str, path: Path, timeout: float) -> None:
+    """Validate the server acknowledgement before granting credit or publishing."""
+    slot = int(getattr(client, "id_slot", 0))
+    async with client._http(timeout) as http:
+        response = await http.post(f"{client.server_root}/slots/{slot}?action={action}",
+                                   json={"filename": path.name})
+    if response.status_code != 200:
+        raise ValueError(f"HTTP {response.status_code}: {response.text[:200]}")
+    data = response.json()
+    tokens, size = ("n_saved", "n_written") if action == "save" else ("n_restored", "n_read")
+    if (data.get("error") or data.get("filename", path.name) != path.name
+            or data.get("id_slot", slot) != slot or data[tokens] <= 0
+            or path.is_symlink() or not path.is_file()
+            or data[size] <= 0 or data[size] != path.stat().st_size):
+        raise ValueError("incomplete or mismatched slot state")
 
 
 async def restore(client: Any, key: str) -> bool:
-    """Restore the slot from ``<key>.bin`` when that file exists.
-
-    POSTs ``/slots/{id}?action=restore`` with ``{"filename": "<key>.bin"}``.
-    Returns False (without any HTTP call) when the file is missing, the
-    feature is disabled, or the server rejects the request. Never raises.
-    """
-    if not enabled():
+    """A missing or unusable slot is a cold start."""
+    try:
+        if not enabled():
+            return False
+        path = _slot_path(key)
+        if path.is_symlink() or not path.is_file() or not path.stat().st_size:
+            return False
+        await _slot_action(client, "restore", path, 10.0)
+        return True
+    except Exception as exc:
+        logger.warning("slot restore failed: %s", exc)
         return False
-    path = _slot_path(key)
-    if not path.is_file():
-        return False
-    ok = await _slot_action(client, "restore", path.name)
-    if ok:
-        logger.info("slot restored from %s", path)
-    return ok
 
 
 async def save(client: Any, key: str) -> bool:
-    """Save the slot to ``<key>.bin`` after the first successful call.
-
-    POSTs ``/slots/{id}?action=save`` with ``{"filename": "<key>.bin"}`` so
-    the slot state (holding the prefix KV cache) survives restarts. On
-    success, stale slot files are cleaned up. Never raises.
-    """
-    if not enabled():
-        return False
-    path = _slot_path(key)
+    """Only publish a complete snapshot. A late server write cannot replace it."""
+    pending = None
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        logger.info("slot save: cannot create %s: %s", path.parent, exc)
-        return False
-    ok = await _slot_action(client, "save", path.name, timeout=30.0)
-    if ok:
+        if not enabled():
+            return False
+        path = _slot_path(key)
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        pending = path.with_name(f"{key}.{uuid.uuid4().hex}.tmp")
+        await _slot_action(client, "save", pending, 30.0)
+        pending.replace(path)
         cleanup_stale(key)
-        logger.info("slot saved to %s", path)
-    return ok
+        return True
+    except Exception as exc:
+        logger.warning("slot save failed: %s", exc)
+        return False
+    finally:
+        if pending is not None:
+            try:
+                pending.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning("slot temporary cleanup failed: %s", exc)
 
 
 def cleanup_stale(current_key: str, max_files: int = MAX_SLOT_FILES) -> list[str]:
-    """Delete stale ``.bin`` files and enforce the *max_files* cap.
-
-    A file is stale when its key (the filename without ``.bin``) does not
-    match *current_key* - the system prompt, model or n_ctx changed since it
-    was saved. Among the remaining files the newest *max_files* are kept.
-    Returns the names of deleted files. Never raises.
-    """
-    deleted: list[str] = []
+    """Only one filename can match the active key, already below the cap."""
+    deleted = []
     try:
-        directory = slot_dir()
-        if not directory.is_dir():
+        current = _slot_path(current_key)
+        if not current.parent.is_dir():
             return deleted
-        bins = [p for p in directory.glob("*.bin") if p.is_file()]
-        # Stale keys first: they can never be restored for the current config.
-        for path in bins:
-            if path.stem != current_key:
-                try:
+        for path in current.parent.iterdir():
+            try:
+                # Leave concurrent saves alone. Reap abandoned writes after a crash.
+                stale = (path.suffix == ".bin" and _KEY.fullmatch(path.stem)
+                         and (path != current or max_files < 1))
+                if (not path.is_symlink() and path.is_file()
+                        and (stale or (_PENDING.fullmatch(path.name)
+                                       and path.stat().st_mtime < time.time() - 3600))):
                     path.unlink()
                     deleted.append(path.name)
-                except OSError as exc:
-                    logger.info("slot cleanup: cannot delete %s: %s", path, exc)
-        # Then enforce the cap on what is left, newest first.
-        remaining = [p for p in directory.glob("*.bin") if p.is_file()]
-        remaining.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-        for path in remaining[max_files:]:
-            try:
-                path.unlink()
-                deleted.append(path.name)
             except OSError as exc:
-                logger.info("slot cleanup: cannot delete %s: %s", path, exc)
+                logger.warning("slot cleanup failed: %s", exc)
     except Exception as exc:
-        logger.info("slot cleanup failed: %s", exc)
+        logger.warning("slot cleanup failed: %s", exc)
     return deleted

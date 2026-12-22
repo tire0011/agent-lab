@@ -101,7 +101,7 @@ from modules.llama_cpp_client import EARLY_STOP_REASONS, LlamaCppClient
 from modules.local_edit_format import EditDiff, EditFormatError, edits_to_diff
 from modules.local_model_rates import LocalModelRates, rates_from_timings
 from modules.local_run_metrics import CallRecord, RunMetrics, call_record, summary_line
-from modules.local_slot_cache import prefix_key, restore as slot_restore, save as slot_save
+from modules.local_slot_cache import loaded_model, prefix_key, restore as slot_restore, save as slot_save
 from modules.local_test_first import generate_failing_tests
 from modules.sr_grammar import build_sr_grammar, sr_grammar_enabled, usable_path
 
@@ -1018,6 +1018,8 @@ async def build_prompt_parts(essential: str, handover: str, working_dir: str, cl
         probe = await _maybe_reprobe(client, rate_store, rates, affordable_output, useful)
         probe["admitted"] = False
         if probe.get("probed") and probe.get("ok"):
+            # The probe replaced the slot, even when the original fit was warm.
+            cached_prefix_tokens = 0
             rates = rate_store.medians()
             allowance = time_budget(getattr(client, "timeout", None), max_output_tokens, rates,
                                     cached_prefix_tokens)
@@ -2086,6 +2088,7 @@ class LocalCodingWorker:
         self.slot_cache_key = ""
         self.last_ttft_s: float | None = None
         self._slot_saved = False
+        self._first_call_pending = True
 
     def run(self, *, task: str, working_dir: str, sandbox: str,
             timeout_seconds: float = 300, experiment_logger: Any | None = None,
@@ -2110,6 +2113,7 @@ class LocalCodingWorker:
         self.slot_cache_key = ""
         self.last_ttft_s = None
         self._slot_saved = False
+        self._first_call_pending = True
         # #685: another process may use the slot between runs; start cold.
         self._last_sent = None
         self._last_prefix_reuse = self._reuse_tokens = self._reuse_prompt_tokens = 0
@@ -2164,14 +2168,16 @@ class LocalCodingWorker:
         self.slot_restored = False
         self.slot_cache_key = ""
         try:
-            model_id = str(getattr(self.client, "model", "") or "")
+            model_id = await loaded_model(self.client)
+            if not model_id:
+                return 0
             key = prefix_key(_SYSTEM_PROMPT, model_id, n_ctx)
+            self._slot_model = model_id
             self.slot_cache_key = key
             if not await slot_restore(self.client, key):
                 return 0
             self.slot_restored = True
-            counter = TokenCounter(self.client)
-            return max(0, int(await counter(_SYSTEM_PROMPT)))
+            return max(0, int(await self.client.count_tokens(_SYSTEM_PROMPT)))
         except Exception as exc:
             logger.info("slot cache restore failed: %s", exc)
             return 0
@@ -2180,14 +2186,14 @@ class LocalCodingWorker:
         """Persist the slot after the first successful call of a run (#1164).
 
         Saves the slot state (which holds the prefix KV cache) to
-        ``<key>.bin`` so the next cold start can restore it. Runs at most
-        once per run; never raises.
+        ``<key>.bin`` so the next cold start can restore it. Failed writes can be retried
+        after the next matching call.
         """
         if self._slot_saved or not self.slot_cache_key:
             return
-        self._slot_saved = True
         try:
-            await slot_save(self.client, self.slot_cache_key)
+            if await loaded_model(self.client) == self._slot_model:
+                self._slot_saved = await slot_save(self.client, self.slot_cache_key)
         except Exception as exc:
             logger.info("slot cache save failed: %s", exc)
 
@@ -2277,8 +2283,7 @@ class LocalCodingWorker:
                             max_output_tokens=self.max_tokens,
                             rates=self.rates.medians(),
                             admission=True,
-                            cached_prefix_tokens=(plan.cached_prefix_tokens
-                                                  if self.slot_restored else 0),
+                            cached_prefix_tokens=0,  # planner timeout invalidated the slot
                             likely_files=self.likely_files,
                             rate_store=self.rates, on_reprobe=self._on_reprobe,
                         ))
@@ -2980,15 +2985,16 @@ class LocalCodingWorker:
                 self._metrics.record_call(self._last_call)
             # #1164: capture TTFT from the stream measurements for the run metrics.
             stream = getattr(self.client, "last_stream", None)
-            if isinstance(stream, dict):
-                ttft = stream.get("ttft_seconds")
+            if self._first_call_pending:
+                self._first_call_pending = False
+                ttft = stream.get("ttft_seconds") if isinstance(stream, dict) else None
                 if isinstance(ttft, (int, float)) and not isinstance(ttft, bool):
                     self.last_ttft_s = float(ttft)
             if outcome == "ok":
                 self.rates.record(timings)  # never raises
                 # #1164: persist the slot after the first successful call so
                 # the prefix KV cache survives restarts.
-                if not self._slot_saved and self.slot_cache_key:
+                if system == _SYSTEM_PROMPT and not self._slot_saved and self.slot_cache_key:
                     try:
                         asyncio.run(self._save_slot_cache())
                     except Exception:
