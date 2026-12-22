@@ -1343,6 +1343,9 @@ class NexusInitiativeService:
         # (adoption status "failed" with a "Review by " reason, never a
         # flattened error string that merely quotes the prefix)
         review_blocked: dict[int, set[str]] = {}
+        # issue -> experiment ids the pre-review diff-size guard stopped
+        # (#1178): a single one already marks the issue for a split.
+        diff_too_large: dict[int, set[str]] = {}
         # issues with an adoption stopped by a merge conflict; exactly one
         # such stop, the newest, is left out of the count
         conflicted: set[int] = set()
@@ -1404,6 +1407,15 @@ class NexusInitiativeService:
                     )
                     if review_size_stats.is_review_block(row["adoption_status"], row["adoption_reason"]):
                         review_blocked.setdefault(number, set()).add(str(row["experiment_id"]))
+                    # #1178: the pre-review guard stopped this attempt before
+                    # any paid review; one such stop already means "split".
+                    # The verification-stage stop sets the experiment error;
+                    # the authoritative stop right before the review (on the
+                    # integrated tree) sets the adoption reason.
+                    if review_size_stats.is_pre_review_size_stop(
+                        row["error"], row["adoption_reason"] if merge_stopped else None,
+                    ):
+                        diff_too_large.setdefault(number, set()).add(str(row["experiment_id"]))
                     if merge_stopped and _is_integration_conflict(
                         row["adoption_status"], row["adoption_reason"]
                     ):
@@ -1443,6 +1455,20 @@ class NexusInitiativeService:
             if number in blocked:
                 continue
             blocked_ids = review_blocked.get(number, set())
+            # #1178: a single pre-review diff_too_large stop already marks the
+            # issue for a split; no paid review was spent on it.
+            too_large_ids = diff_too_large.get(number, set())
+            if too_large_ids:
+                newest = max(
+                    (attempts[exp_id] for exp_id in too_large_ids if exp_id in attempts),
+                    default=None,
+                )
+                exhausted[number] = {
+                    "experiment_ids": sorted(attempts),
+                    "last_reason": (newest[1] if newest else "diff_too_large; split the issue"),
+                    "split_guard": True,
+                }
+                continue
             # #827 review: both guards are evaluated. A matching trend wins
             # (its reason and the simpler-design note), even when the size
             # guard matches too; the size reason stays for every other case.

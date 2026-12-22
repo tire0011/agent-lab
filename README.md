@@ -286,7 +286,12 @@ Available MCP tools mirror the current **read-only** Nexus API surface:
   needs_review share per bucket; `GET /review-size-stats?days=`, #821. The size
   comes from `git diff --numstat <base>` at verification; two review-blocked
   attempts both over `NEXUS_SPLIT_DIFF_LINES` (default 300) changed lines are
-  offered to the planner for a split instead of a third retry)
+  offered to the planner for a split instead of a third retry. Since #1178 a
+  diff over `NEXUS_PRE_REVIEW_MAX_DIFF_LINES` (default: the split threshold;
+  `0` turns it off) never reaches the paid review: verification and, on the
+  integrated tree right before the reviewer, adoption end `needs_review` with
+  `diff_too_large: <n> lines > <threshold>; split the issue` (an unmeasurable
+  diff ends `diff_size_unmeasured: ...`), and one such stop is `[split required]`)
 - `activity_public_list`, `activity_list`, `diagnostics_public_get`
 - `operations_catalog_get`, `operation_chains_list`, `operation_chain_get`
 - `maintenance_status_get`, `maintenance_audit_get`

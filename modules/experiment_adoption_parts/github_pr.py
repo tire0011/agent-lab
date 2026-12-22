@@ -83,7 +83,7 @@ class GitHubPrMixin:
 
     def _review_blocks(
         self, experiment_id, goal, work_ref, integration_path, elog, *, gate_findings: str = "",
-        model_written_tests: str = "",
+        model_written_tests: str = "", base_sha: str | None = None,
     ) -> str | None:
         """Review the change before the merge (#396); the reason if it is blocked.
         The result goes on the PR either way; a review that cannot run does not
@@ -104,7 +104,9 @@ class GitHubPrMixin:
                 experiment_id=experiment_id,
                 goal=str(goal or ""),
                 worktree_path=str(integration_path),
-                base_sha=self._integration_base_sha(),
+                # #1178: the base the pre-review size guard measured against,
+                # so the reviewed diff is exactly the counted one.
+                base_sha=self._integration_base_sha() if base_sha is None else base_sha,
                 **kwargs,
             )
         except Exception as exc:  # noqa: BLE001 - a broken review must not block
@@ -125,3 +127,44 @@ class GitHubPrMixin:
         if gate_findings and result.verdict != "approve":
             return no_verdict
         return None
+
+
+    def _pre_review_size_check(self, experiment_id, integration_path, elog):
+        """The pre-review diff-size guard (#1178) on the final integrated tree.
+
+        Counts ``<integration base>...HEAD`` of *integration_path* - the diff
+        :meth:`_review_blocks` sends to the paid reviewer - with the
+        :mod:`modules.review_size_stats` rule. Returns the check; its
+        ``reason`` is ``None`` when the review may start. Never raises: an
+        unexpected error is a refusal with an actionable reason.
+        """
+        from modules import review_size_stats
+
+        base_sha = ""
+        try:
+            base_sha = self._integration_base_sha()
+            check = review_size_stats.pre_review_check(str(integration_path), base_sha)
+        except Exception as exc:  # noqa: BLE001 - the guard fails closed
+            logger.warning("pre-review size check failed for %s: %s", experiment_id, exc)
+            check = review_size_stats.PreReviewCheck(
+                threshold=-1, size=None,
+                reason=(
+                    f"{review_size_stats.PRE_REVIEW_UNMEASURED_PREFIX} the pre-review size "
+                    f"check crashed ({type(exc).__name__}: {str(exc)[:200]}); no paid review "
+                    f"was started. Set {review_size_stats.PRE_REVIEW_MAX_DIFF_LINES_ENV}=0 "
+                    "to turn the check off"
+                ),
+                error=str(exc),
+            )
+        if elog is not None:
+            fields = {"threshold": check.threshold, "base_sha": base_sha}
+            if check.size is not None:
+                fields.update(diff_files=check.size.files, diff_added=check.size.added,
+                              diff_removed=check.size.removed, diff_lines=check.size.lines)
+            if check.allowed:
+                elog.info("adoption", "pre_review_size_ok",
+                          "Pre-review diff-size check passed" if check.threshold > 0
+                          else "Pre-review diff-size check is off", **fields)
+            else:
+                elog.warning("adoption", "pre_review_size_stop", check.reason, **fields)
+        return check, base_sha
