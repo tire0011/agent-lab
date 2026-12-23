@@ -165,7 +165,8 @@ class EuRepoRunner:
             pr = self._run([
                 "gh", "pr", "create", "--repo", EU_RESEARCH_REPO, "--base", "main", "--head", branch,
                 "--title", title[:120],
-                "--body", f"Step tire0011/agent-lab#{number}.\n\n"
+                "--body", f"Step tire0011/agent-lab#{number}. "
+                          f"Coding agent: {getattr(self._worker, 'provider', None) or 'unknown'}.\n\n"
                           "Tests: `python -m unittest discover -s tests` (Python 3.12) passed.",
             ])
             if pr.returncode != 0 and "already exists" not in (pr.stderr or ""):

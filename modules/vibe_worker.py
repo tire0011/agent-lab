@@ -61,6 +61,9 @@ from modules.coding_worker import (
 #: pay-per-token Mistral API worker that shares the rotation name.
 AUDIT_PROVIDER = "vibe"
 ENV_VIBE_MODEL = "AGENT_VIBE_MODEL"
+#: Owner 2026-12-23: Mistral 5 Flash for all Vibe runs. Vibe's own default was
+#: still Mistral Large 4 (3.2.9). AGENT_VIBE_MODEL overrides it.
+DEFAULT_VIBE_MODEL = "mistral-5-0-flash"
 
 _DEFAULT_MAX_OUTPUT_BYTES = 512 * 1024
 _DEFAULT_TIMEOUT_SECONDS = 1800
@@ -192,7 +195,7 @@ class VibeWorker:
         self.vibe_bin = vibe_bin or default_vibe_bin()
         self.max_output_bytes = max_output_bytes
         self._db_path = db_path
-        self.model = model or os.environ.get(ENV_VIBE_MODEL) or None
+        self.model = model or os.environ.get(ENV_VIBE_MODEL) or DEFAULT_VIBE_MODEL
 
     def run(
         self,

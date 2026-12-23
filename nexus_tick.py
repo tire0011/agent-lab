@@ -222,12 +222,13 @@ def _read_eu_candidates(repo_root: str) -> str:
     return "\n\n".join(parts)
 
 
-def _eu_repo_runner(db_path: str):
-    """Approved EU steps run in a checkout beside the database, outside /agent."""
-    from modules.codex_worker import CodexWorker
+def _eu_repo_runner(db_path: str, repo_root: str):
+    """EU steps run in a checkout beside the database, outside /agent, with the
+    same provider rotation as experiments."""
     from modules.eu_repo_runner import EuRepoRunner
+    from modules.rotating_worker import RotatingWorker
 
-    return EuRepoRunner(str(Path(db_path).resolve().parent / "repos"), CodexWorker(db_path=db_path))
+    return EuRepoRunner(str(Path(db_path).resolve().parent / "repos"), RotatingWorker(db_path, repo_root))
 
 
 def _external_issue_runner(db_path: str):
@@ -501,7 +502,7 @@ def _build_service(args) -> NexusInitiativeService:
         proposal_creator=lambda title, body: _open_proposal(args.repo_root, title, body),
         eu_candidate_reader=lambda: _read_eu_candidates(args.repo_root),
         external_issue_runner=_external_issue_runner(args.db_path) if controller else None,
-        eu_repo_runner=_eu_repo_runner(args.db_path) if controller else None,
+        eu_repo_runner=_eu_repo_runner(args.db_path, args.repo_root) if controller else None,
         issue_creator=lambda title, body: _open_part_issue(args.repo_root, title, body),
         issue_closer=lambda number, text: _close_issue(args.repo_root, number, text),
         proposal_releaser=lambda number, text: _release_proposal(args.repo_root, number, text),
