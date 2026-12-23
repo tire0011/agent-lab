@@ -1651,7 +1651,9 @@ class ExperimentLoggingIntegrationTests(unittest.TestCase):
         )
         service = self._make_watchdog_service(str(Path(self.tmp.name) / "stall.db"))
         experiment = service.create_experiment(goal="g")
-        with patch.dict(os.environ, {"NEXUS_BASELINE_RECHECK_SECONDS": "0.2"}):
+        # Long enough for Python to start and reach the test: at 0.2 s a slow CI
+        # runner ended the base run before it, so the hang looked like a regression.
+        with patch.dict(os.environ, {"NEXUS_BASELINE_RECHECK_SECONDS": "3"}):
             result = service.run_experiment(experiment.id)
 
         self.assertEqual(result.status, STATUS_NEEDS_REVIEW)
