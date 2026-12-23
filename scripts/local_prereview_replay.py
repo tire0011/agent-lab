@@ -3,7 +3,8 @@
 Usage::
 
     python scripts/local_prereview_replay.py --limit N [--via home-gpu|vm|free] [--dry-run] \
-        [--db PATH] [--repo-root PATH] [--mailbox-dir PATH] [--out PATH] [--model ID]
+        [--db PATH] [--repo-root PATH] [--mailbox-dir PATH] [--out PATH] [--model ID] \
+        [--summarize PATH...]
 
 The script opens the run store read-only (``mode=ro``, never created, never
 written), takes the last ``--limit`` review-blocked experiments (adoption
@@ -27,9 +28,15 @@ used. ``--dry-run`` only lists the cases and makes no model call.
 
 ``--out PATH`` appends one JSON line per case as soon as it is measured, so
 an interrupted run keeps what it finished (suggested path:
-``state/prereview_replay/<date>.jsonl``). On the next run with the same
-``--out``, successful answers and explicit skips are skipped
-(counted under ``resumed``) and included in the report. Failed calls are retried.
+``state/prereview_replay/<date>.jsonl``). Each entry carries ``model`` (the
+registry id of a ``--via free`` arm, else ``local``) and ``latency_s`` (the
+same value as ``seconds``). On the next run with the same ``--out``, successful
+answers and explicit skips are skipped (counted under ``resumed``) and included
+in the report. Failed calls are retried.
+
+``--summarize PATH...`` prints the per-model summary table (recall, false-alarm
+share, median latency) over one or more ``--out`` JSONL files - no database,
+no model call.
 """
 
 from __future__ import annotations
@@ -220,13 +227,15 @@ def replay(
     dry_run: bool = False,
     out_path: str | None = None,
     done_ids: set[str] | None = None,
+    model: str = "local",
 ) -> dict[str, Any]:
     """Run the replay and return the JSON report dict.
 
     *run_prompt* is called as ``run_prompt('review_draft', payload)`` and must
     return an object with ``host`` and ``answer`` (optionally ``seconds`` and
     ``completion_tokens``). With *dry_run* no case is diffed or sent: the report
-    only lists them.
+    only lists them. *model* labels each entry (registry id of a ``--via free``
+    arm, else ``local``).
 
     Read completed results from *out_path* and score them alongside new ones.
     An optional *done_ids* restricts which stored records are reused.
@@ -264,6 +273,7 @@ def replay(
         entry: dict[str, Any] = {
             "experiment_id": case.experiment_id, "issue": case.issue,
             "blocked": case.blocked, "branch": case.branch, "base": case.base,
+            "model": model,
         }
         previous = stored.get(case.experiment_id)
         if previous and (done_ids is None or case.experiment_id in done_ids):
@@ -292,6 +302,7 @@ def replay(
         tok_s = _tok_per_s(answer, elapsed, result)
         report["calls"] += 1
         entry["seconds"] = elapsed
+        entry["latency_s"] = elapsed
         entry["host"] = host
         entry["tok_per_s"] = tok_s
         entry["answer"] = answer[:2000]
@@ -446,11 +457,23 @@ def build_parser() -> argparse.ArgumentParser:
                         "it is measured; cases already in the file are skipped on "
                         "the next run (suggested: state/prereview_replay/<date>.jsonl; "
                         "default: disabled)")
+    parser.add_argument("--summarize", nargs="+", default=None, metavar="PATH",
+                        help="read one or more --out JSONL files and print the per-model "
+                        "summary table; makes no model call and needs no database")
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.summarize:
+        # Pure table over stored --out files: no database, no model call.
+        missing = [p for p in args.summarize if not Path(p).is_file()]
+        if missing:
+            print(f"error: file not found: {missing[0]}", file=sys.stderr)
+            return EXIT_ERROR
+        rows = prereview.load_rows(args.summarize)
+        print(prereview.summary_markdown(prereview.summarize(rows)))
+        return EXIT_OK
     if args.limit < 1:
         print("error: --limit must be a positive integer", file=sys.stderr)
         return EXIT_ERROR
@@ -466,7 +489,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     report = replay(blocked, clean, repo_root=args.repo_root,
                     run_prompt=ask or (lambda kind, payload: None),
                     dry_run=args.dry_run,
-                    out_path=out_path)
+                    out_path=out_path,
+                    model=args.model or "local")
     report["limit"] = args.limit
     report["via"] = args.via
     report["model"] = args.model

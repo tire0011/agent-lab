@@ -12,7 +12,9 @@ the pure, model-free half of that measurement:
   name, a constant like ``MAX_UNIT_ATTEMPTS``);
 - :func:`prompt` renders the compact review prompt, capped in bytes so the
   payload stays under the home-GPU lane's ``MAX_PAYLOAD_BYTES`` and the
-  local model's context window.
+  local model's context window;
+- :func:`summarize`, :func:`summary_markdown` and :func:`load_rows` serve the
+  ``--summarize`` CLI arm: a per-model table over stored ``--out`` rows.
 
 Nothing here calls a model or touches the network; the script
 ``scripts/local_prereview_replay.py`` does the IO.
@@ -25,6 +27,7 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from statistics import median
 
 #: Byte cap of :func:`prompt` output. The home-GPU lane rejects payloads over
 #: 64 KiB of JSON and the local model's context is a few thousand tokens, so
@@ -224,3 +227,103 @@ def append_case(path: str | Path, record: dict) -> None:
         handle.write(data)
         handle.flush()
         os.fsync(handle.fileno())
+
+
+#: Host prefix of the free-tier provider arm (#1187): ``free:<registry id>``.
+_FREE_HOST_PREFIX = "free:"
+
+
+def _row_model(row: dict) -> str:
+    """The model label of a row: its ``model`` field, or derived from the host
+    for legacy rows (``free:<id>`` names the registry id, any other host is local)."""
+    model = row.get("model")
+    if model:
+        return str(model)
+    host = str(row.get("host") or "")
+    if host.startswith(_FREE_HOST_PREFIX):
+        return host[len(_FREE_HOST_PREFIX):]
+    return "local"
+
+
+def load_rows(paths) -> list[dict]:
+    """Read every valid JSON object line of one or more JSONL files.
+
+    Unlike :func:`load_completed` this keeps duplicate ``experiment_id``s (the
+    same experiment under two models stays two rows); torn lines and missing
+    files are skipped.
+    """
+    rows = []
+    for path in paths:
+        try:
+            lines = Path(path).read_bytes().splitlines()
+        except FileNotFoundError:
+            continue
+        for line in lines:
+            try:
+                record = json.loads(line)
+            except (ValueError, UnicodeError):
+                continue
+            if isinstance(record, dict):
+                rows.append(record)
+    return rows
+
+
+def summarize(rows) -> dict[str, dict]:
+    """Aggregate stored replay rows per model (pure, no IO).
+
+    Only answered rows count (a string ``answer`` and no ``error``); skipped
+    rows are ignored. Returns ``{model: {n, recall, false_alarm_share,
+    median_latency_s}}``: ``n`` answered rows; ``recall`` = summed ``hits``
+    over summed ``findings`` of the blocked rows; ``false_alarm_share`` =
+    share of the clean rows with a truthy ``false_alarm``; ``median_latency_s``
+    = median of ``latency_s`` (legacy rows fall back to ``seconds``). A metric
+    is ``None`` when its denominator is empty.
+    """
+    groups: dict[str, dict] = {}
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("answer"), str) or "error" in row:
+            continue
+        group = groups.setdefault(
+            _row_model(row),
+            {"n": 0, "hits": 0, "findings": 0, "clean": 0, "false_alarms": 0, "lat": []},
+        )
+        group["n"] += 1
+        if row.get("blocked"):
+            group["hits"] += int(row.get("hits") or 0)
+            group["findings"] += int(row.get("findings") or 0)
+        else:
+            group["clean"] += 1
+            group["false_alarms"] += int(bool(row.get("false_alarm")))
+        latency = row.get("latency_s")
+        if not isinstance(latency, (int, float)):
+            latency = row.get("seconds")
+        if isinstance(latency, (int, float)):
+            group["lat"].append(float(latency))
+    return {
+        model: {
+            "n": group["n"],
+            "recall": group["hits"] / group["findings"] if group["findings"] else None,
+            "false_alarm_share": (group["false_alarms"] / group["clean"])
+            if group["clean"] else None,
+            "median_latency_s": median(group["lat"]) if group["lat"] else None,
+        }
+        for model, group in groups.items()
+    }
+
+
+def summary_markdown(summary: dict) -> str:
+    """Render :func:`summarize` output as a Markdown table, one row per model."""
+    def fmt(value: float | None, digits: int) -> str:
+        return "-" if value is None else f"{value:.{digits}f}"
+
+    lines = [
+        "| model | n | recall | false_alarm_share | median_latency_s |",
+        "| --- | --- | --- | --- | --- |",
+    ]
+    for model in sorted(summary):
+        row = summary[model]
+        lines.append(
+            f"| {model} | {row['n']} | {fmt(row['recall'], 3)} | "
+            f"{fmt(row['false_alarm_share'], 3)} | {fmt(row['median_latency_s'], 2)} |"
+        )
+    return "\n".join(lines)

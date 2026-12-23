@@ -13,7 +13,8 @@ and PR #861 (experiment 1fab9e6e, issue #857: mailbox reply text run as
 Python on the VM). The script tests use a fake ``run_prompt`` and a temporary
 git repo, so no model call happens. ``FreeArmTest`` (#1187) covers the
 ``--via free --model ID`` provider arm with a fake chat transport, also
-without any network.
+without any network. ``SummarizeTest``/``SummarizeCliTest`` (#1188) cover the
+per-model summary helpers and the ``--summarize`` CLI arm (no model call).
 """
 
 from __future__ import annotations
@@ -566,6 +567,23 @@ class ReplayScriptTest(unittest.TestCase):
         finally:
             replay_cli.run_prompt = original
 
+    def test_entries_store_model_and_latency_s(self):
+        """#1188: each measured entry carries model and latency_s (= seconds)."""
+        out_path = str(Path(self.tmp.name) / "replay.jsonl")
+        blocked, clean = replay_cli.load_cases(self.db, 2)
+        replay_cli.replay(blocked, clean, repo_root=self.repo,
+                          run_prompt=self._fake_run_prompt([]),
+                          out_path=out_path, model="gemini-3.8-flash")
+        rows = [json.loads(l) for l in Path(out_path).read_text().splitlines()]
+        answered = [r for r in rows if isinstance(r.get("answer"), str)]
+        self.assertEqual(3, len(answered))
+        for row in answered:
+            self.assertEqual("gemini-3.8-flash", row["model"])
+            self.assertEqual(row["seconds"], row["latency_s"])
+        skipped = next(r for r in rows if r.get("skipped"))
+        self.assertEqual("gemini-3.8-flash", skipped["model"])
+        self.assertNotIn("latency_s", skipped)  # never measured, so no latency
+
 
 class MeasurementDocRefsTest(unittest.TestCase):
     """#1100/#1066: docs/measurements/1076_prereview.md cites only existing code."""
@@ -666,6 +684,120 @@ class FreeArmTest(unittest.TestCase):
         self.assertEqual((1, 0), (report["errors"], report["calls"]))
         self.assertIsNone(report["blocked"]["recall"])  # an error, not a miss (0.0)
         self.assertIn("rate_limited", report["cases"][0]["error"])
+
+
+# #1188: fixture rows of two models for summarize()/summary_markdown():
+# gemini-3.8-flash 2 blocked (2 of 4 findings hit) + 2 clean (1 false alarm),
+# latencies 2/4/6/8; local 1 blocked (0 of 2) + 2 clean (1 false alarm),
+# latencies 10/20/30; the last two rows (a skip, an error) are ignored.
+SUMMARIZE_ROWS = [
+    {"experiment_id": "e1", "model": "gemini-3.8-flash", "blocked": True, "answer": "A",
+     "findings": 3, "hits": 1, "latency_s": 2.0},
+    {"experiment_id": "e2", "model": "gemini-3.8-flash", "blocked": True, "answer": "A",
+     "findings": 1, "hits": 1, "latency_s": 4.0},
+    {"experiment_id": "e3", "model": "gemini-3.8-flash", "blocked": False, "answer": "A",
+     "false_alarm": True, "latency_s": 6.0},
+    {"experiment_id": "e4", "model": "gemini-3.8-flash", "blocked": False, "answer": "NONE",
+     "false_alarm": False, "latency_s": 8.0},
+    {"experiment_id": "e5", "model": "local", "blocked": True, "answer": "NONE",
+     "findings": 2, "hits": 0, "latency_s": 10.0},
+    {"experiment_id": "e6", "model": "local", "blocked": False, "answer": "NONE",
+     "false_alarm": False, "latency_s": 20.0},
+    {"experiment_id": "e7", "model": "local", "blocked": False, "answer": "A",
+     "false_alarm": True, "latency_s": 30.0},
+    {"experiment_id": "e8", "model": "local", "blocked": True, "skipped": True},
+    {"experiment_id": "e9", "model": "local", "blocked": False, "error": "boom"},
+]
+
+
+class SummarizeTest(unittest.TestCase):
+    """#1188: the pure per-model summarize() and summary_markdown() helpers."""
+
+    def test_two_models_recall_false_alarm_share_and_median(self):
+        summary = prereview.summarize(SUMMARIZE_ROWS)
+        self.assertEqual({"gemini-3.8-flash", "local"}, set(summary))
+        gem = summary["gemini-3.8-flash"]
+        self.assertEqual(4, gem["n"])
+        self.assertAlmostEqual(0.5, gem["recall"])  # 2 hits / 4 findings
+        self.assertAlmostEqual(0.5, gem["false_alarm_share"])  # 1 of 2 clean rows
+        self.assertAlmostEqual(5.0, gem["median_latency_s"])  # median of 2, 4, 6, 8
+        loc = summary["local"]
+        self.assertEqual(3, loc["n"])  # the skipped and error rows are ignored
+        self.assertAlmostEqual(0.0, loc["recall"])
+        self.assertAlmostEqual(0.5, loc["false_alarm_share"])
+        self.assertAlmostEqual(20.0, loc["median_latency_s"])
+
+    def test_legacy_seconds_rows_fall_back(self):
+        rows = [
+            {"experiment_id": "l1", "host": "free:gemini-3.8-flash", "blocked": True,
+             "answer": "NONE", "findings": 2, "hits": 1, "seconds": 3.0},
+            {"experiment_id": "l2", "host": "free:gemini-3.8-flash", "blocked": False,
+             "answer": "NONE", "false_alarm": False, "seconds": 5.0},
+            {"experiment_id": "l3", "host": "home-gpu", "blocked": False,
+             "answer": "NONE", "false_alarm": True, "seconds": 7.0},
+        ]
+        summary = prereview.summarize(rows)
+        # Legacy rows derive the model from the host; latency falls back to seconds.
+        self.assertEqual({"gemini-3.8-flash", "local"}, set(summary))
+        gem = summary["gemini-3.8-flash"]
+        self.assertEqual(2, gem["n"])
+        self.assertAlmostEqual(0.5, gem["recall"])
+        self.assertAlmostEqual(0.0, gem["false_alarm_share"])
+        self.assertAlmostEqual(4.0, gem["median_latency_s"])  # median of 3.0, 5.0
+        loc = summary["local"]
+        self.assertIsNone(loc["recall"])  # no blocked rows, so no findings
+        self.assertAlmostEqual(1.0, loc["false_alarm_share"])
+        self.assertAlmostEqual(7.0, loc["median_latency_s"])
+        # Undefined metrics render as "-" in the Markdown table.
+        self.assertIn("| local | 1 | - | 1.000 | 7.00 |",
+                      prereview.summary_markdown(summary))
+
+    def test_summary_markdown_one_row_per_model(self):
+        table = prereview.summary_markdown(prereview.summarize(SUMMARIZE_ROWS))
+        self.assertEqual(
+            "| model | n | recall | false_alarm_share | median_latency_s |\n"
+            "| --- | --- | --- | --- | --- |\n"
+            "| gemini-3.8-flash | 4 | 0.500 | 0.500 | 5.00 |\n"
+            "| local | 3 | 0.000 | 0.500 | 20.00 |",
+            table,
+        )
+
+
+class SummarizeCliTest(unittest.TestCase):
+    """#1188: --summarize prints the table over --out files with no model call."""
+
+    def test_summarize_reads_files_and_makes_no_model_call(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path_a = Path(tmp) / "gemini.jsonl"
+            path_b = Path(tmp) / "local.jsonl"
+            for row in SUMMARIZE_ROWS:
+                target = path_a if row["model"] == "gemini-3.8-flash" else path_b
+                prereview.append_case(target, row)
+            # A torn tail line is ignored, like the resume reader ignores it.
+            with path_b.open("ab") as stream:
+                stream.write(b'{"experiment_id": "torn')
+
+            def boom(*args, **kwargs):
+                raise AssertionError("--summarize must not call a model")
+
+            out, err = io.StringIO(), io.StringIO()
+            with unittest.mock.patch.object(replay_cli, "make_run_prompt", boom), \
+                    unittest.mock.patch.object(replay_cli, "run_prompt", boom), \
+                    unittest.mock.patch.object(replay_cli, "run_local", boom), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                # A nonexistent --db proves the arm never opens the run store.
+                code = replay_cli.main(["--summarize", str(path_a), str(path_b),
+                                        "--db", str(Path(tmp) / "missing.db")])
+            self.assertEqual(0, code)
+            self.assertEqual("", err.getvalue())
+            table = out.getvalue()
+            self.assertIn("| gemini-3.8-flash | 4 | 0.500 | 0.500 | 5.00 |", table)
+            self.assertIn("| local | 3 | 0.000 | 0.500 | 20.00 |", table)
+            # A missing input file is an error, not a silent empty table.
+            with contextlib.redirect_stderr(err):
+                code = replay_cli.main(["--summarize", str(Path(tmp) / "nope.jsonl")])
+            self.assertEqual(replay_cli.EXIT_ERROR, code)
+            self.assertIn("file not found", err.getvalue())
 
 
 if __name__ == "__main__":
