@@ -3,7 +3,8 @@
 Usage::
 
     python scripts/local_prereview_replay.py --limit N [--via home-gpu|vm] [--dry-run] \
-        [--db PATH] [--repo-root PATH] [--mailbox-dir PATH] [--out PATH]
+        [--db PATH] [--repo-root PATH] [--mailbox-dir PATH] [--out PATH] \
+        [--provider local|gemini_free|codestral_free]
 
 The script opens the run store read-only (``mode=ro``, never created, never
 written), takes the last ``--limit`` review-blocked experiments (adoption
@@ -15,16 +16,30 @@ pre-review through :func:`modules.home_gpu_batch_lane.run_prompt` with
 ``kind='review_draft'`` - which falls back to the VM llama-server when the PC
 is off. ``--via vm`` skips the mailbox and runs the VM local model directly.
 
+``--provider`` (#1170) selects the model arm: ``local`` (default, the ``--via``
+lane above), ``gemini_free`` or ``codestral_free``. The free arms send the
+unchanged :func:`modules.prereview_replay.prompt` text through
+:mod:`modules.prereview_providers` (the ``config/models.json`` registry,
+free-cost entries only). A missing free-tier key exits with a clear
+``provider_unavailable`` message before any case runs; there is never a paid
+fallback. Each stored row carries ``provider``, ``model``, ``latency_s``, the
+hit/missed paid findings and a ``false_block`` flag (a blocking claim on a PR
+that merged without a follow-up).
+
 It prints one JSON report: recall on the blocked diffs (share of paid findings
 the local answer caught), the false-alarm share on the clean diffs (any
 blocking claim at all), how many cases were skipped, and tok/s plus the host
-used. ``--dry-run`` only lists the cases and makes no model call.
+used. ``--dry-run`` only lists the cases and makes no model call. The report
+also embeds ``summarize(cases)`` per provider and ``summary_markdown``; the
+Markdown table is printed to stderr so stdout stays one JSON document.
 
 ``--out PATH`` appends one JSON line per case as soon as it is measured, so
 an interrupted run keeps what it finished (suggested path:
 ``state/prereview_replay/<date>.jsonl``). On the next run with the same
 ``--out``, successful answers and explicit skips are skipped
-(counted under ``resumed``) and included in the report. Failed calls are retried.
+(counted under ``resumed``) and included in the report - but only rows
+measured with the same ``--provider`` are resumed, so each arm keeps its own
+measurement (use a separate ``--out`` per provider). Failed calls are retried.
 """
 
 from __future__ import annotations
@@ -44,6 +59,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from modules import prereview_replay as prereview  # noqa: E402
+from modules import prereview_providers  # noqa: E402
 from modules.home_gpu_batch_lane import (  # noqa: E402
     HOST_HOME_GPU,
     HOST_VM,
@@ -52,11 +68,18 @@ from modules.home_gpu_batch_lane import (  # noqa: E402
     run_local,
     run_prompt,
 )
+from modules.prereview_providers import (  # noqa: E402
+    PROVIDER_LOCAL,
+    PROVIDERS,
+    ProviderUnavailableError,
+)
 from modules.review_size_stats import resolve_branch_ref  # noqa: E402
 from modules.run_store.schema import DEFAULT_DB_PATH  # noqa: E402
 
 EXIT_OK = 0
 EXIT_ERROR = 1
+#: A free-tier arm whose key is not configured (#1170): no paid fallback.
+EXIT_PROVIDER_UNAVAILABLE = 2
 
 #: Adoption statuses that count as merged without a review block
 #: (modules/review_size_stats._MERGED_ADOPTION_STATUSES).
@@ -211,20 +234,30 @@ def replay(
     dry_run: bool = False,
     out_path: str | None = None,
     done_ids: set[str] | None = None,
+    provider: str = PROVIDER_LOCAL,
 ) -> dict[str, Any]:
     """Run the replay and return the JSON report dict.
 
     *run_prompt* is called as ``run_prompt('review_draft', payload)`` and must
-    return an object with ``host`` and ``answer`` (optionally ``seconds`` and
-    ``completion_tokens``). With *dry_run* no case is diffed or sent: the report
-    only lists them.
+    return an object with ``host`` and ``answer`` (optionally ``seconds``,
+    ``completion_tokens``, ``model`` and ``provider``). With *dry_run* no case
+    is diffed or sent: the report only lists them. *provider* labels every
+    stored row (#1170) and selects which stored rows are resumed.
 
     Read completed results from *out_path* and score them alongside new ones.
-    An optional *done_ids* restricts which stored records are reused.
+    An optional *done_ids* restricts which stored records are reused. Only
+    records stored with the same *provider* are resumed (rows without a
+    ``provider`` key are pre-#1170 local-arm checkpoints), so one ``--out``
+    file never mixes two arms' measurements.
     """
     stored = prereview.load_completed(out_path) if out_path and not dry_run else {}
+    stored = {
+        key: record for key, record in stored.items()
+        if str(record.get("provider") or PROVIDER_LOCAL) == provider
+    }
     report: dict[str, Any] = {
         "dry_run": bool(dry_run),
+        "provider": provider,
         "blocked": {"cases": len(blocked), "skipped": 0, "answered": 0,
                     "findings": 0, "hits": 0, "recall": None},
         "clean": {"cases": len(clean), "skipped": 0, "answered": 0,
@@ -238,12 +271,15 @@ def replay(
         "tok_per_s": None,
         "out_path": out_path,
         "cases": [],
+        "summary": {},
+        "summary_markdown": "",
     }
     if dry_run:
         for case in (*blocked, *clean):
             report["cases"].append({
                 "experiment_id": case.experiment_id, "issue": case.issue,
                 "blocked": case.blocked, "branch": case.branch, "base": case.base,
+                "provider": provider,
                 "resumed": case.experiment_id in (done_ids or ()),
             })
         return report
@@ -255,6 +291,7 @@ def replay(
         entry: dict[str, Any] = {
             "experiment_id": case.experiment_id, "issue": case.issue,
             "blocked": case.blocked, "branch": case.branch, "base": case.base,
+            "provider": provider, "model": None,
         }
         previous = stored.get(case.experiment_id)
         if previous and (done_ids is None or case.experiment_id in done_ids):
@@ -283,7 +320,11 @@ def replay(
         tok_s = _tok_per_s(answer, elapsed, result)
         report["calls"] += 1
         entry["seconds"] = elapsed
+        entry["latency_s"] = elapsed
         entry["host"] = host
+        entry["provider"] = str(getattr(result, "provider", None) or provider)
+        model = getattr(result, "model", None)
+        entry["model"] = str(model) if model else None
         entry["tok_per_s"] = tok_s
         entry["answer"] = answer[:2000]
         score(case, entry, answer)
@@ -297,17 +338,30 @@ def replay(
             entry["findings"] = len(findings)
             entry["hits"] = len(outcome.hit_findings)
             entry["hit_paths"] = sorted(outcome.hit_paths)
+            entry["hit_findings"] = [
+                f"{f.path}: {f.text}" for f in outcome.hit_findings
+            ]
             entry["missed_findings"] = [
                 f"{f.path}: {f.text}" for f in findings if f not in outcome.hit_findings
             ]
+            # A block on a paid-blocked PR is a true block, never a false one.
+            entry["false_block"] = False
         else:
             claims = prereview.local_claims(answer)
             entry["false_alarm"] = bool(claims)
+            # #1170: a blocking claim on a PR that merged without a follow-up
+            # (the clean cases) is a false block.
+            entry["false_block"] = bool(claims)
             entry["claims"] = [f"{f.path}: {f.text[:200]}" for f in claims]
 
     for case in (*blocked, *clean):
         run_case(case)
         entry = report["cases"][-1]
+        # #1170: backfill the per-row provider fields on pre-#1170 checkpoints.
+        entry.setdefault("provider", provider)
+        entry.setdefault("model", None)
+        if "latency_s" not in entry and entry.get("seconds") is not None:
+            entry["latency_s"] = entry["seconds"]
         group = report["blocked" if case.blocked else "clean"]
         if entry.get("skipped"):
             report["skipped"] += 1
@@ -316,7 +370,8 @@ def replay(
         if "error" in entry:
             continue
         # Older checkpoints may contain just the answer or lack timing.
-        required = ("hits", "findings") if case.blocked else ("false_alarm",)
+        required = (("hits", "findings", "hit_findings", "false_block")
+                    if case.blocked else ("false_alarm", "false_block"))
         if any(key not in entry for key in required):
             score(case, entry, entry["answer"])
         group["answered"] += 1
@@ -345,6 +400,10 @@ def replay(
         report["host"] = sorted(hosts)[0] if len(hosts) == 1 else ",".join(sorted(hosts))
     if tok_rates:
         report["tok_per_s"] = sum(tok_rates) / len(tok_rates)
+    # #1170: the per-provider summary (recall, false-block rate, median
+    # latency, n) plus its Markdown rendering for the issue.
+    report["summary"] = prereview.summarize(report["cases"])
+    report["summary_markdown"] = prereview.summarize_markdown(report["summary"])
     return report
 
 
@@ -373,6 +432,15 @@ def make_run_prompt(via: str, mailbox_dir: str | None) -> Callable[[str, dict[st
     return ask
 
 
+def make_provider_ask(provider: str) -> Callable[[str, dict[str, Any]], Any]:
+    """The model call for a free-tier ``--provider`` arm (#1170).
+
+    Raises :class:`ProviderUnavailableError` when the arm's free-tier key is
+    missing - before any case runs, with no paid fallback.
+    """
+    return prereview_providers.make_run_prompt(provider)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="local_prereview_replay.py",
@@ -384,7 +452,12 @@ def build_parser() -> argparse.ArgumentParser:
                         "(default: 10)")
     parser.add_argument("--via", choices=(HOST_HOME_GPU, HOST_VM), default=HOST_HOME_GPU,
                         help="home-gpu: the batch lane with VM fallback (default); "
-                        "vm: the VM local model directly")
+                        "vm: the VM local model directly (only for --provider local)")
+    parser.add_argument("--provider", choices=PROVIDERS, default=PROVIDER_LOCAL,
+                        help="model arm to replay with (#1170): local (default, via --via), "
+                        "gemini_free or codestral_free - free tiers only, through "
+                        "config/models.json; a missing key exits with provider_unavailable "
+                        "and no paid fallback")
     parser.add_argument("--dry-run", action="store_true",
                         help="only list the cases; make no model call")
     parser.add_argument("--db", default=DEFAULT_DB_PATH,
@@ -411,18 +484,32 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         blocked, clean = load_cases(args.db, args.limit)
         # --dry-run only lists the cases, so it needs no model call (and no
-        # mailbox) at all.
-        ask = None if args.dry_run else make_run_prompt(args.via, args.mailbox_dir)
+        # mailbox or provider key) at all.
+        if args.dry_run:
+            ask = None
+        elif args.provider != PROVIDER_LOCAL:
+            ask = make_provider_ask(args.provider)
+        else:
+            ask = make_run_prompt(args.via, args.mailbox_dir)
+    except ProviderUnavailableError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_PROVIDER_UNAVAILABLE
     except (FileNotFoundError, sqlite3.Error, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_ERROR
     report = replay(blocked, clean, repo_root=args.repo_root,
                     run_prompt=ask or (lambda kind, payload: None),
                     dry_run=args.dry_run,
-                    out_path=out_path)
+                    out_path=out_path,
+                    provider=args.provider)
     report["limit"] = args.limit
     report["via"] = args.via
+    report["provider"] = args.provider
     print(json.dumps(report, indent=2, default=str))
+    # The Markdown summary table goes to stderr so stdout stays one JSON
+    # document; it is also embedded as report["summary_markdown"].
+    if report.get("summary"):
+        print(report["summary_markdown"], file=sys.stderr)
     return EXIT_OK
 
 

@@ -12,7 +12,10 @@ the pure, model-free half of that measurement:
   name, a constant like ``MAX_UNIT_ATTEMPTS``);
 - :func:`prompt` renders the compact review prompt, capped in bytes so the
   payload stays under the home-GPU lane's ``MAX_PAYLOAD_BYTES`` and the
-  local model's context window.
+  local model's context window;
+- :func:`summarize` / :func:`summarize_markdown` recap the stored rows per
+  provider arm (#1170): recall on paid findings, false-block rate on merged
+  PRs, median latency and row count, as a Markdown table.
 
 Nothing here calls a model or touches the network; the script
 ``scripts/local_prereview_replay.py`` does the IO.
@@ -224,3 +227,116 @@ def append_case(path: str | Path, record: dict) -> None:
         handle.write(data)
         handle.flush()
         os.fsync(handle.fileno())
+
+
+# ---------------------------------------------------------------------------
+# #1170: per-provider summary of stored replay rows (pure, no IO).
+
+
+def _row_latency(row: dict) -> float | None:
+    """The call latency of a stored row (``latency_s``, legacy ``seconds``)."""
+    for key in ("latency_s", "seconds"):
+        value = row.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return float(value)
+    return None
+
+
+def _row_measured(row: dict) -> bool:
+    """Whether a stored row holds a real model answer (not a skip or an error)."""
+    if row.get("skipped") or "error" in row:
+        return False
+    if isinstance(row.get("answer"), str):
+        return True
+    return _row_latency(row) is not None
+
+
+def _median(values: list[float]) -> float:
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    if len(ordered) % 2:
+        return ordered[mid]
+    return (ordered[mid - 1] + ordered[mid]) / 2
+
+
+def summarize(rows) -> dict[str, dict]:
+    """Per-provider recall, false-block rate, median latency and row count.
+
+    *rows* are the case dicts ``scripts/local_prereview_replay.py`` stores
+    (one per replayed experiment): ``provider``, ``model``, ``latency_s``,
+    ``blocked`` (the PR was blocked by the paid review), ``findings``/``hits``
+    on blocked rows and ``false_block`` on merged rows. Rows without a
+    ``provider`` key are pre-#1170 local-arm checkpoints and count as
+    ``local``; skipped rows and rows with an ``error`` are not measured.
+
+    Returns ``{provider: {recall, false_block_rate, median_latency_s, n}}``
+    where ``recall`` is hits over paid findings on blocked rows,
+    ``false_block_rate`` the share of scored merged rows whose answer claims
+    a blocking problem (a false block: the PR merged without a follow-up),
+    ``median_latency_s`` the median call latency in seconds and ``n`` the
+    number of measured rows. A metric is ``None`` when its denominator is
+    empty.
+    """
+    groups: dict[str, dict] = {}
+    for row in rows or ():
+        if not isinstance(row, dict) or not _row_measured(row):
+            continue
+        provider = str(row.get("provider") or "local")
+        group = groups.setdefault(provider, {
+            "findings": 0, "hits": 0, "merged": 0, "false_blocks": 0,
+            "latencies": [], "n": 0,
+        })
+        group["n"] += 1
+        latency = _row_latency(row)
+        if latency is not None:
+            group["latencies"].append(latency)
+        if row.get("blocked"):
+            findings, hits = row.get("findings"), row.get("hits")
+            if (isinstance(findings, (int, float)) and not isinstance(findings, bool)
+                    and isinstance(hits, (int, float)) and not isinstance(hits, bool)):
+                group["findings"] += int(findings)
+                group["hits"] += int(hits)
+        elif "false_block" in row or "false_alarm" in row:
+            group["merged"] += 1
+            if row.get("false_block") or row.get("false_alarm"):
+                group["false_blocks"] += 1
+    summary = {}
+    for provider, group in groups.items():
+        findings = group["findings"]
+        merged = group["merged"]
+        latencies = group["latencies"]
+        summary[provider] = {
+            "recall": (group["hits"] / findings) if findings else None,
+            "false_block_rate": (group["false_blocks"] / merged) if merged else None,
+            "median_latency_s": _median(latencies) if latencies else None,
+            "n": group["n"],
+        }
+    return summary
+
+
+def _format_rate(value) -> str:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return f"{float(value):.3f}"
+    return "n/a"
+
+
+def _format_seconds(value) -> str:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return f"{float(value):.1f}"
+    return "n/a"
+
+
+def summarize_markdown(summary: dict) -> str:
+    """Render :func:`summarize` output as a Markdown table (postable on the issue)."""
+    lines = [
+        "| provider | n | recall | false_block_rate | median_latency_s |",
+        "| --- | --- | --- | --- | --- |",
+    ]
+    for provider in sorted(summary or {}):
+        row = summary[provider] or {}
+        lines.append(
+            f"| {provider} | {row.get('n', 0)} | {_format_rate(row.get('recall'))} "
+            f"| {_format_rate(row.get('false_block_rate'))} "
+            f"| {_format_seconds(row.get('median_latency_s'))} |"
+        )
+    return "\n".join(lines)
