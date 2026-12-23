@@ -12,7 +12,11 @@ the pure, model-free half of that measurement:
   name, a constant like ``MAX_UNIT_ATTEMPTS``);
 - :func:`prompt` renders the compact review prompt, capped in bytes so the
   payload stays under the home-GPU lane's ``MAX_PAYLOAD_BYTES`` and the
-  local model's context window.
+  local model's context window;
+- :func:`summarize` aggregates stored replay rows per model (``n``,
+  ``scored``, ``unscored``, ``recall``, ``false_alarm_share``,
+  ``median_latency_s``), counting rows that lack their score fields as
+  unscored instead of guessing them (#1188 part B, #1199).
 
 Nothing here calls a model or touches the network; the script
 ``scripts/local_prereview_replay.py`` does the IO.
@@ -21,10 +25,14 @@ Nothing here calls a model or touches the network; the script
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
+from statistics import median
+from typing import Any
 
 #: Byte cap of :func:`prompt` output. The home-GPU lane rejects payloads over
 #: 64 KiB of JSON and the local model's context is a few thousand tokens, so
@@ -224,3 +232,83 @@ def append_case(path: str | Path, record: dict) -> None:
         handle.write(data)
         handle.flush()
         os.fsync(handle.fileno())
+
+
+def _is_number(value: Any) -> bool:
+    """A finite int/float that is not a bool: ``true`` is not a count or a latency."""
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value))
+
+
+def summarize(rows: Iterable[dict]) -> dict[str, dict]:
+    """Aggregate stored replay rows per model (pure, no IO; #1188 part B, #1199).
+
+    Rows are the JSONL records written by ``scripts/local_prereview_replay.py
+    --out``; a row without a ``model`` field groups under ``'local'``.
+    Returns ``{model: {n, scored, unscored, recall, false_alarm_share,
+    median_latency_s}}``: ``n`` counts every dict row of the group and each
+    row is scored or unscored, never both:
+
+    - ``blocked is True`` with numeric ``hits`` and ``findings`` is scored;
+      ``recall`` is the summed hits over the summed findings of those rows;
+    - ``blocked is False`` with a boolean ``false_alarm`` is scored;
+      ``false_alarm_share`` is the share of those rows with ``false_alarm``
+      True;
+    - anything else - a missing ``blocked``, a clean row without
+      ``false_alarm``, a blocked row without ``hits``/``findings`` - is
+      unscored and never enters a metric denominator. This is the PR #1193
+      review block: an incomplete legacy checkpoint must not be guessed
+      into a clean row or into zero findings.
+
+    Latency is ``latency_s`` falling back to the legacy ``seconds``;
+    ``median_latency_s`` is the median over the rows that record one, None
+    when none does. A rate is None when its denominator is empty. Non-dict
+    rows are ignored.
+    """
+    groups: dict[str, dict] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        model = row.get("model")
+        group = groups.setdefault(
+            str(model) if model else "local",
+            {"n": 0, "scored": 0, "unscored": 0, "hits": 0, "findings": 0,
+             "clean": 0, "false_alarms": 0, "latencies": []},
+        )
+        group["n"] += 1
+        latency = row.get("latency_s")
+        if not _is_number(latency):
+            latency = row.get("seconds")
+        if _is_number(latency):
+            group["latencies"].append(float(latency))
+        blocked = row.get("blocked")
+        if blocked is True:
+            hits, findings = row.get("hits"), row.get("findings")
+            if _is_number(hits) and _is_number(findings):
+                group["scored"] += 1
+                group["hits"] += hits
+                group["findings"] += findings
+            else:
+                group["unscored"] += 1
+        elif blocked is False:
+            false_alarm = row.get("false_alarm")
+            if isinstance(false_alarm, bool):
+                group["scored"] += 1
+                group["clean"] += 1
+                group["false_alarms"] += int(false_alarm)
+            else:
+                group["unscored"] += 1
+        else:
+            group["unscored"] += 1
+    return {
+        model: {
+            "n": group["n"],
+            "scored": group["scored"],
+            "unscored": group["unscored"],
+            "recall": (group["hits"] / group["findings"]) if group["findings"] else None,
+            "false_alarm_share": (group["false_alarms"] / group["clean"])
+            if group["clean"] else None,
+            "median_latency_s": median(group["latencies"]) if group["latencies"] else None,
+        }
+        for model, group in groups.items()
+    }

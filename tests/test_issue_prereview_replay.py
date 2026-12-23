@@ -215,6 +215,110 @@ class ResumeHelpersTest(unittest.TestCase):
             self.assertEqual(record, loaded)
 
 
+class SummarizeTest(unittest.TestCase):
+    """#1199 (#1188 part B): pure per-model summarize(rows) over stored rows."""
+
+    def test_two_models_recall_false_alarm_share_and_median(self):
+        rows = [
+            {"model": "gemini-3.8-flash", "blocked": True, "hits": 1, "findings": 3,
+             "latency_s": 2.0},
+            {"model": "gemini-3.8-flash", "blocked": True, "hits": 2, "findings": 2,
+             "latency_s": 4.0},
+            {"model": "gemini-3.8-flash", "blocked": False, "false_alarm": True,
+             "latency_s": 6.0},
+            {"model": "gemini-3.8-flash", "blocked": False, "false_alarm": False,
+             "latency_s": 8.0},
+            {"model": "mistral-5-flash", "blocked": True, "hits": 0, "findings": 2,
+             "latency_s": 1.0},
+            {"model": "mistral-5-flash", "blocked": False, "false_alarm": False,
+             "latency_s": 3.0},
+        ]
+        summary = prereview.summarize(rows)
+        self.assertEqual({"gemini-3.8-flash", "mistral-5-flash"}, set(summary))
+        flash = summary["gemini-3.8-flash"]
+        self.assertEqual(4, flash["n"])
+        self.assertEqual(4, flash["scored"])
+        self.assertEqual(0, flash["unscored"])
+        self.assertAlmostEqual(3 / 5, flash["recall"])
+        self.assertAlmostEqual(0.5, flash["false_alarm_share"])
+        self.assertAlmostEqual(5.0, flash["median_latency_s"])
+        mistral = summary["mistral-5-flash"]
+        self.assertEqual(2, mistral["n"])
+        self.assertEqual(2, mistral["scored"])
+        self.assertEqual(0, mistral["unscored"])
+        self.assertEqual(0.0, mistral["recall"])
+        self.assertEqual(0.0, mistral["false_alarm_share"])
+        self.assertAlmostEqual(2.0, mistral["median_latency_s"])
+
+    def test_legacy_seconds_only_rows_group_under_local(self):
+        """Pre-#1198 rows carry ``seconds`` but no ``latency_s`` and no ``model``."""
+        rows = [
+            {"experiment_id": "exp-old-b", "blocked": True, "hits": 1, "findings": 1,
+             "seconds": 7.5, "answer": "NONE"},
+            {"experiment_id": "exp-old-c", "blocked": False, "false_alarm": True,
+             "seconds": 3.0, "answer": "(1) pkg/mod.py: broken"},
+        ]
+        summary = prereview.summarize(rows)
+        self.assertEqual({"local"}, set(summary))
+        local = summary["local"]
+        self.assertEqual(2, local["n"])
+        self.assertEqual(2, local["scored"])
+        self.assertEqual(0, local["unscored"])
+        self.assertAlmostEqual(1.0, local["recall"])
+        self.assertAlmostEqual(1.0, local["false_alarm_share"])
+        self.assertAlmostEqual(5.25, local["median_latency_s"])
+
+    def test_latency_s_wins_over_seconds(self):
+        rows = [{"blocked": False, "false_alarm": False, "latency_s": 2.0, "seconds": 99.0}]
+        group = prereview.summarize(rows)["local"]
+        self.assertAlmostEqual(2.0, group["median_latency_s"])
+
+    def test_missing_blocked_or_false_alarm_are_unscored_not_clean(self):
+        """PR #1193 block: incomplete legacy rows must not lower false_alarm_share."""
+        rows = [
+            # The one explicitly scored clean row: a false alarm.
+            {"model": "m", "blocked": False, "false_alarm": True, "latency_s": 1.0},
+            # Legacy checkpoint with only an answer: no blocked, no false_alarm.
+            {"model": "m", "answer": "NONE", "latency_s": 2.0},
+            # Clean row without a recorded false_alarm.
+            {"model": "m", "blocked": False, "answer": "NONE", "latency_s": 3.0},
+            # Blocked row without hits/findings.
+            {"model": "m", "blocked": True, "answer": "(1) pkg/mod.py: broken",
+             "latency_s": 4.0},
+            # blocked must be the boolean, not a truthy stand-in.
+            {"model": "m", "blocked": 1, "hits": 1, "findings": 1, "latency_s": 5.0},
+        ]
+        group = prereview.summarize(rows)["m"]
+        self.assertEqual(5, group["n"])
+        self.assertEqual(1, group["scored"])
+        self.assertEqual(4, group["unscored"])
+        # Guessing the incomplete rows as clean would give 1/3 or 1/4 here.
+        self.assertAlmostEqual(1.0, group["false_alarm_share"])
+        self.assertIsNone(group["recall"])
+        self.assertAlmostEqual(3.0, group["median_latency_s"])
+
+    def test_blocked_row_without_hits_findings_does_not_change_recall(self):
+        rows = [
+            {"model": "m", "blocked": True, "hits": 1, "findings": 2, "latency_s": 1.0},
+            {"model": "m", "blocked": True, "answer": "(1) pkg/mod.py: broken"},
+        ]
+        group = prereview.summarize(rows)["m"]
+        self.assertEqual(2, group["n"])
+        self.assertEqual(1, group["scored"])
+        self.assertEqual(1, group["unscored"])
+        self.assertAlmostEqual(0.5, group["recall"])
+
+    def test_empty_input_and_empty_denominators(self):
+        self.assertEqual({}, prereview.summarize([]))
+        group = prereview.summarize([{"blocked": True, "hits": 0, "findings": 0}])["local"]
+        self.assertEqual(1, group["n"])
+        self.assertEqual(1, group["scored"])
+        self.assertEqual(0, group["unscored"])
+        self.assertIsNone(group["recall"])  # no findings, not 0.0
+        self.assertIsNone(group["false_alarm_share"])
+        self.assertIsNone(group["median_latency_s"])
+
+
 def _git(repo, *args):
     return subprocess.run(
         ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
