@@ -36,6 +36,7 @@ from modules.no_changes_cause import (
     has_worker_failure_tokens,
     recorded_cause,
 )
+from modules.external_issue_runner import parse_target, proposal_body, without_backlinks
 from modules.nexus_planner import PROPOSAL_LABEL
 from modules.nexus_sources import issue_source
 from modules.redaction import sanitized_reason
@@ -193,6 +194,13 @@ DECISION_CLOSED_AS_DONE = "closed_as_done"
 DECISION_IDLE_REFILL = "idle_refill"
 EU_PROPOSAL_MARK = "EU direction (owner 2026-12-16)"
 EU_MAX_OPEN = 3  # owner 2026-12-18: at most 3 open EU steps
+# Owner 2026-12-23: issues of other European projects, released one by one.
+EXTERNAL_ISSUE_MARK = "External issue (owner 2026-12-23)"
+EXTERNAL_ISSUE_NOTE = (
+    EXTERNAL_ISSUE_MARK + ": this step waits for the owner (remove the "
+    "`proposal` label). Nexus then prepares a patch in its own checkout; the "
+    "owner reviews and submits it. Nothing is posted to the project."
+)
 EU_PROPOSAL_NOTE = (
     EU_PROPOSAL_MARK + ": this step runs in tire0011/ai-research-graph and "
     "Nexus merges it there when its tests pass (owner 2026-12-18: no approval "
@@ -395,6 +403,7 @@ class NexusInitiativeService:
         proposal_creator: Callable[[str, str], None] | None = None,
         eu_candidate_reader: Callable[[], str] | None = None,
         eu_repo_runner: Any | None = None,
+        external_issue_runner: Any | None = None,
         proposal_counter: Callable[[], int] | None = None,
         decision_lister: Callable[[], list[dict[str, str]]] | None = None,
         diagnostics_client: Callable[[], dict[str, Any]] | None = None,
@@ -430,6 +439,7 @@ class NexusInitiativeService:
         self._proposal_creator = proposal_creator
         self._eu_candidate_reader = eu_candidate_reader
         self._eu_repo_runner = eu_repo_runner
+        self._external_issue_runner = external_issue_runner
         # Splitting a stuck or large issue into parts (#626).
         self._issue_creator = issue_creator
         self._issue_closer = issue_closer
@@ -883,6 +893,7 @@ class NexusInitiativeService:
         self._open_proposals = 0
         self._open_proposal_titles: list[str] = []
         self._open_eu_titles: list[str] = []
+        self._external_issue_open = False
         self._exhausted_issues = []
         self._exhausted_bodies = {}
         self._exhausted_trust = {}
@@ -893,6 +904,8 @@ class NexusInitiativeService:
                 str(label.get("name") if isinstance(label, dict) else label).lower()
                 for label in issue.get("labels") or []
             }
+            if EXTERNAL_ISSUE_MARK in str(issue.get("body") or ""):
+                self._external_issue_open = True
             if EU_PROPOSAL_MARK in str(issue.get("body") or ""):
                 self._open_eu_titles.append(str(issue.get("title") or ""))
             if PROPOSAL_LABEL in labels:
@@ -2446,7 +2459,7 @@ class NexusInitiativeService:
         title = str(issue.get("title") or "")
         if PLANNER_PROPOSAL_MARK not in body or title.lower().startswith("nexus needs"):
             return False
-        if EU_PROPOSAL_MARK in body:
+        if EU_PROPOSAL_MARK in body or EXTERNAL_ISSUE_MARK in body:
             return False  # owner 2026-12-16: only the owner approves an EU step
         text = f"{title}\n{body}".lower()
         hits = [word for word in SAFEGUARD_WORDS if word in text]
@@ -3202,6 +3215,9 @@ class NexusInitiativeService:
         if candidate.kind == KIND_ISSUE:
             self._announce_plan(candidate)
             body = str(candidate.payload.get("body") or "")
+            if EXTERNAL_ISSUE_MARK in body:
+                self._run_external_issue(candidate, body)
+                return False
             if self._eu_repo_runner is not None and EU_PROPOSAL_MARK in body:
                 self._run_eu_step(candidate, body)
                 return False
@@ -3271,7 +3287,14 @@ class NexusInitiativeService:
             if not choice.proposal_title:
                 return
             title, body = choice.proposal_title, choice.proposal_body
+            if eu_candidates and parse_target(body) is not None:
+                # Owner 2026-12-23: every issue of another project is released
+                # by the owner, one open at a time.
+                if self._proposal_creator is not None and not getattr(self, "_external_issue_open", False):
+                    self._proposal_creator(without_backlinks(title), f"{proposal_body(body)}\n\n---\n{EXTERNAL_ISSUE_NOTE}")
+                return
             if eu_candidates:
+                title, body = without_backlinks(title), without_backlinks(body)
                 # Owner 2026-12-18: work on ai-research-graph needs no approval;
                 # a step that names a safeguard still waits as a proposal.
                 eu_body = f"{body}\n\n---\n{EU_PROPOSAL_NOTE}"
@@ -3307,6 +3330,15 @@ class NexusInitiativeService:
         elif self._issue_commenter is not None:
             self._issue_commenter(number, f"{WAITING_MARKER}\n{result.text}")
 
+    def _run_external_issue(self, candidate: Candidate, body: str) -> None:
+        """A released issue of another project ends as a patch for the owner."""
+        text = (
+            self._external_issue_runner.run(int(candidate.ref), candidate.title, body)
+            if self._external_issue_runner is not None else "No runner for external issues is configured."
+        )
+        if self._issue_commenter is not None:
+            self._issue_commenter(int(candidate.ref), f"{WAITING_MARKER}\n{text}")
+
     def _eu_planner_input(self) -> str:
         """Candidates plus the EU steps already open (owner 2026-12-18: #1096
         repeated #1088). "" at ``EU_MAX_OPEN`` open steps, so the plain idle
@@ -3315,6 +3347,8 @@ class NexusInitiativeService:
         if len(open_titles) >= EU_MAX_OPEN:
             return ""
         candidates = self._read_eu_candidates()
+        if candidates and getattr(self, "_external_issue_open", False):
+            candidates = "An external issue is already open: choose kind 2 this time.\n\n" + candidates
         if not candidates or not open_titles:
             return candidates
         return (

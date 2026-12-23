@@ -177,11 +177,44 @@ def _open_proposal(repo_root: str, title: str, body: str) -> None:
 _EU_RESULT_FILES = ("results/DISCOVERY.md", "results/OPPORTUNITIES.md")
 
 
-def _read_eu_candidates() -> str:
+_EU_ARTIFACT = "european-open-ai-opportunities"
+
+
+def _read_eu_wide_report(repo_root: str) -> str:
+    """The weekly report over all European projects (owner 2026-12-23). It is
+    only published as a workflow artifact, never committed."""
+    import io
+    import zipfile
+
+    from modules.nexus_planner import EU_RESEARCH_REPO
+
+    def api(path: str) -> bytes:
+        proc = subprocess.run(["gh", "api", path], cwd=repo_root, capture_output=True, timeout=60, check=False)
+        if proc.returncode != 0:
+            raise RuntimeError(proc.stderr.decode("utf-8", "replace").strip()[:300])
+        return proc.stdout
+
+    base = f"repos/{EU_RESEARCH_REPO}/actions/artifacts"
+    listed = json.loads(api(f"{base}?name={_EU_ARTIFACT}&per_page=20"))["artifacts"]
+    # Pull requests upload the same artifact; only main's report counts.
+    fresh = [a for a in listed if not a["expired"] and (a.get("workflow_run") or {}).get("head_branch") == "main"]
+    if not fresh:
+        raise RuntimeError("no current artifact")
+    newest = max(fresh, key=lambda a: a["created_at"])
+    with zipfile.ZipFile(io.BytesIO(api(f"{base}/{int(newest['id'])}/zip"))) as archive:
+        report = archive.read("OPPORTUNITIES.md").decode("utf-8", "replace")
+    return f"## All European projects ({newest['created_at'][:10]})\n{report[:5000]}"
+
+
+def _read_eu_candidates(repo_root: str) -> str:
     """The latest ai-research-graph results (owner 2026-12-16), public raw files."""
     from modules.nexus_planner import EU_RESEARCH_REPO
 
     parts = []
+    try:
+        parts.append(_read_eu_wide_report(repo_root))
+    except Exception as exc:  # noqa: BLE001 - the committed results still help
+        logger.warning("EU report over all projects unavailable: %s", exc)
     for path in _EU_RESULT_FILES:
         url = f"https://raw.githubusercontent.com/{EU_RESEARCH_REPO}/main/{path}"
         with urllib.request.urlopen(url, timeout=20) as response:  # noqa: S310 - fixed URL
@@ -195,6 +228,15 @@ def _eu_repo_runner(db_path: str):
     from modules.eu_repo_runner import EuRepoRunner
 
     return EuRepoRunner(str(Path(db_path).resolve().parent / "repos"), CodexWorker(db_path=db_path))
+
+
+def _external_issue_runner(db_path: str):
+    """Released issues of other projects: no network, so nothing can be sent."""
+    from modules.codex_worker import CodexWorker
+    from modules.external_issue_runner import ExternalIssueRunner
+
+    return ExternalIssueRunner(str(Path(db_path).resolve().parent / "repos"),
+                               CodexWorker(db_path=db_path, offline=True))
 
 
 def _open_part_issue(repo_root: str, title: str, body: str) -> int | None:
@@ -457,7 +499,8 @@ def _build_service(args) -> NexusInitiativeService:
         planner=_planner(args.repo_root, args.db_path) if controller else None,
         issue_commenter=lambda number, text: _comment_on_issue(args.repo_root, number, text),
         proposal_creator=lambda title, body: _open_proposal(args.repo_root, title, body),
-        eu_candidate_reader=_read_eu_candidates,
+        eu_candidate_reader=lambda: _read_eu_candidates(args.repo_root),
+        external_issue_runner=_external_issue_runner(args.db_path) if controller else None,
         eu_repo_runner=_eu_repo_runner(args.db_path) if controller else None,
         issue_creator=lambda title, body: _open_part_issue(args.repo_root, title, body),
         issue_closer=lambda number, text: _close_issue(args.repo_root, number, text),
