@@ -11,7 +11,9 @@ The parser fixtures are the real stored review-block reasons of PR #1020
 (experiment 2584e63f, issue #1017: the retry path bypasses MAX_UNIT_ATTEMPTS)
 and PR #861 (experiment 1fab9e6e, issue #857: mailbox reply text run as
 Python on the VM). The script tests use a fake ``run_prompt`` and a temporary
-git repo, so no model call happens.
+git repo, so no model call happens. ``FreeArmTest`` (#1187) covers the
+``--via free --model ID`` provider arm with a fake chat transport, also
+without any network.
 """
 
 from __future__ import annotations
@@ -29,8 +31,11 @@ import unittest.mock
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
+
 os.environ.setdefault("AGENT_API_KEY", "test-key")
 
+from modules import model_registry as mr  # noqa: E402
 from modules import prereview_replay as prereview  # noqa: E402
 from modules.run_store import init_db  # noqa: E402
 
@@ -571,6 +576,96 @@ class MeasurementDocRefsTest(unittest.TestCase):
         doc_path = ROOT / "docs" / "measurements" / "1076_prereview.md"
         missing = missing_refs(doc_path.read_text(encoding="utf-8"), ROOT)
         self.assertEqual([], missing)
+
+
+def _transport(status, calls, content="NONE"):
+    """#1187: a fake chat transport recording every call body; answers *status*."""
+    def send(url, headers, body):
+        calls.append(body)
+        return httpx.Response(status, json={"choices": [{"message": {"content": content}}]})
+    return send
+
+
+_FREE_CASE = replay_cli.ReplayCase(
+    "exp-b1", "861", "t", "experiment/b1", "base123", REASON_861, True)
+
+
+def _run_free_main(argv, env, status=200):
+    """#1187: main() in a full fake environment, with fake load_cases/rebuild_diff/transport.
+
+    Returns (exit code, stdout, stderr, transport call bodies)."""
+    calls = []
+    out, err = io.StringIO(), io.StringIO()
+    with unittest.mock.patch.dict(os.environ, env, clear=True), \
+            unittest.mock.patch.object(mr, "_post", _transport(status, calls)), \
+            unittest.mock.patch.object(replay_cli, "load_cases", lambda *a: ([_FREE_CASE], [])), \
+            unittest.mock.patch.object(replay_cli, "rebuild_diff", lambda *a: "DIFF"), \
+            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = replay_cli.main(argv)
+    return code, out.getvalue(), err.getvalue(), calls
+
+
+class FreeArmTest(unittest.TestCase):
+    """#1187: the ``--via free --model ID`` provider arm (fake transport, no network)."""
+
+    def test_free_arm_sends_exactly_the_vm_prompt(self):
+        calls = []
+        payload = replay_cli._payload(prereview.prompt("diff --git a/x b/x\n+1\n", "Issue #861"))
+        with unittest.mock.patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}), \
+                unittest.mock.patch.object(mr, "_post", _transport(200, calls)):
+            ask = replay_cli.make_run_prompt("free", None, "gemini-3.8-flash")
+            result = ask("review_draft", payload)
+            vm_prompts = []
+            with unittest.mock.patch.object(
+                    replay_cli, "run_local",
+                    lambda prompt, **kw: vm_prompts.append(prompt) or "VM"):
+                replay_cli.make_run_prompt("vm", None)("review_draft", payload)
+        self.assertEqual([payload["prompt"]], vm_prompts)  # the prompt the VM arm gets
+        self.assertEqual((payload["prompt"], replay_cli.DEFAULT_MAX_TOKENS),
+                         (calls[0]["messages"][0]["content"], calls[0]["max_tokens"]))
+        self.assertEqual(("free:gemini-3.8-flash", "NONE"), (result.host, result.answer))
+
+    def test_missing_key_exits_before_any_case(self):
+        env = {k: v for k, v in os.environ.items() if k != "GEMINI_API_KEY"}
+        code, out, err, calls = _run_free_main(
+            ["--via", "free", "--model", "gemini-3.8-flash"], env)
+        self.assertEqual(replay_cli.EXIT_ERROR, code)
+        self.assertIn("provider_unavailable: gemini-3.8-flash (API key GEMINI_API_KEY is not set)",
+                      err)
+        self.assertEqual(("", []), (out, calls))  # no case ran; transport never called
+
+    def test_unknown_model_exits_before_any_case(self):
+        code, out, err, calls = _run_free_main(
+            ["--via", "free", "--model", "no-such-model"],
+            {**os.environ, "GEMINI_API_KEY": "test-key"})
+        self.assertEqual(replay_cli.EXIT_ERROR, code)
+        self.assertIn("provider_unavailable: no-such-model (unknown model id)", err)
+        self.assertEqual(("", []), (out, calls))
+
+    def test_paid_model_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            models = Path(tmp) / "models.json"
+            models.write_text(json.dumps({"models": [{
+                "id": "paid-big", "base_url": "https://paid.example/v1", "model": "paid-big",
+                "api_key_env": "PAID_API_KEY", "cost": "paid"}]}), encoding="utf-8")
+            code, out, err, calls = _run_free_main(
+                ["--via", "free", "--model", "paid-big"],
+                {**os.environ, "PAID_API_KEY": "test-key", "NEXUS_MODELS_FILE": str(models)})
+        self.assertEqual(replay_cli.EXIT_ERROR, code)
+        self.assertIn("provider_unavailable: paid-big (cost paid, not free)", err)
+        self.assertEqual(("", []), (out, calls))
+
+    def test_rate_limited_counts_as_error_not_miss(self):
+        code, out, err, calls = _run_free_main(
+            ["--via", "free", "--model", "gemini-3.8-flash"],
+            {**os.environ, "GEMINI_API_KEY": "test-key"}, status=429)
+        self.assertEqual(replay_cli.EXIT_OK, code)  # per-case errors still print a report
+        report = json.loads(out)
+        self.assertEqual(("free", "gemini-3.8-flash"), (report["via"], report["model"]))
+        self.assertEqual(1, len(calls))
+        self.assertEqual((1, 0), (report["errors"], report["calls"]))
+        self.assertIsNone(report["blocked"]["recall"])  # an error, not a miss (0.0)
+        self.assertIn("rate_limited", report["cases"][0]["error"])
 
 
 if __name__ == "__main__":

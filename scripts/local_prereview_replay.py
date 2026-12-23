@@ -2,8 +2,8 @@
 
 Usage::
 
-    python scripts/local_prereview_replay.py --limit N [--via home-gpu|vm] [--dry-run] \
-        [--db PATH] [--repo-root PATH] [--mailbox-dir PATH] [--out PATH]
+    python scripts/local_prereview_replay.py --limit N [--via home-gpu|vm|free] [--dry-run] \
+        [--db PATH] [--repo-root PATH] [--mailbox-dir PATH] [--out PATH] [--model ID]
 
 The script opens the run store read-only (``mode=ro``, never created, never
 written), takes the last ``--limit`` review-blocked experiments (adoption
@@ -14,6 +14,11 @@ whose refs are gone are skipped and counted), and asks the local model for a
 pre-review through :func:`modules.home_gpu_batch_lane.run_prompt` with
 ``kind='review_draft'`` - which falls back to the VM llama-server when the PC
 is off. ``--via vm`` skips the mailbox and runs the VM local model directly.
+``--via free --model ID`` (#1187) sends the unchanged prompt text through
+:func:`modules.model_registry.chat` (free-cost entries only). An unknown id,
+non-free cost or missing key exits ``provider_unavailable: <id> (<why>)``
+before any case runs - never a paid fallback; a failed call (e.g.
+``rate_limited``) counts as an error, not a miss. Hosts are ``free:<id>``.
 
 It prints one JSON report: recall on the blocked diffs (share of paid findings
 the local answer caught), the false-alarm share on the clean diffs (any
@@ -43,6 +48,7 @@ from typing import Any, Callable, Sequence
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from modules import model_registry  # noqa: E402
 from modules import prereview_replay as prereview  # noqa: E402
 from modules.home_gpu_batch_lane import (  # noqa: E402
     HOST_HOME_GPU,
@@ -57,6 +63,9 @@ from modules.run_store.schema import DEFAULT_DB_PATH  # noqa: E402
 
 EXIT_OK = 0
 EXIT_ERROR = 1
+
+#: ``--via`` label of the free-tier provider arm (#1187); hosts are ``free:<id>``.
+HOST_FREE = "free"
 
 #: Adoption statuses that count as merged without a review block
 #: (modules/review_size_stats._MERGED_ADOPTION_STATUSES).
@@ -352,8 +361,42 @@ def _default_mailbox_dir() -> str | None:
     return os.environ.get("AGENT_MAILBOX_REPO_PATH") or None
 
 
-def make_run_prompt(via: str, mailbox_dir: str | None) -> Callable[[str, dict[str, Any]], Any]:
-    """The real model call for *via*: the home-GPU lane or the VM local model."""
+def _free_spec(model_id: str) -> model_registry.ModelSpec:
+    """The registry spec of a ``--via free`` arm (#1187), or why it cannot run."""
+    spec = next((m for m in model_registry.load_models() if m.id == model_id), None)
+    if spec is None:
+        raise ValueError(f"provider_unavailable: {model_id} (unknown model id)")
+    why = None
+    if spec.cost != "free":
+        why = f"cost {spec.cost}, not free"
+    elif not spec.available:
+        why = f"API key {spec.api_key_env} is not set"
+    if why:
+        raise ValueError(f"provider_unavailable: {model_id} ({why})")
+    return spec
+
+
+def make_run_prompt(via: str, mailbox_dir: str | None,
+                    model_id: str | None = None) -> Callable[[str, dict[str, Any]], Any]:
+    """The model call for *via*; *model_id* picks the ``--via free`` registry spec."""
+    if via == HOST_FREE:
+        if not model_id:
+            raise ValueError("--via free needs --model ID")
+        spec = _free_spec(model_id)
+
+        def ask(kind: str, payload: dict[str, Any]) -> Any:
+            result = model_registry.chat(spec, payload["prompt"],
+                                         max_tokens=payload.get("max_tokens", DEFAULT_MAX_TOKENS))
+            if not result.success:
+                # No paid fallback: a failed call raises so the replay counts
+                # an error, not a miss.
+                raise RuntimeError(f"free provider {spec.id} failed: {result.error}")
+            return LaneResult(kind, f"{HOST_FREE}:{spec.id}", result.content,
+                              payload["prompt"], None, spec.model, False)
+
+        return ask
+    if model_id:
+        raise ValueError("--model is only valid with --via free")
     if via == HOST_HOME_GPU:
         if not mailbox_dir:
             raise ValueError("--via home-gpu needs --mailbox-dir (or AGENT_MAILBOX_REPO_PATH)")
@@ -382,9 +425,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--limit", type=int, default=10, metavar="N",
                         help="last N review-blocked plus N merged-without-block experiments "
                         "(default: 10)")
-    parser.add_argument("--via", choices=(HOST_HOME_GPU, HOST_VM), default=HOST_HOME_GPU,
+    parser.add_argument("--via", choices=(HOST_HOME_GPU, HOST_VM, HOST_FREE), default=HOST_HOME_GPU,
                         help="home-gpu: the batch lane with VM fallback (default); "
-                        "vm: the VM local model directly")
+                        "vm: the VM local model directly; "
+                        "free: a free-tier provider from the model registry (--model ID)")
+    parser.add_argument("--model", default=None, metavar="ID",
+                        help="model registry id for --via free (free-cost and available, "
+                        "else provider_unavailable before any case; never a paid fallback)")
     parser.add_argument("--dry-run", action="store_true",
                         help="only list the cases; make no model call")
     parser.add_argument("--db", default=DEFAULT_DB_PATH,
@@ -412,7 +459,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         blocked, clean = load_cases(args.db, args.limit)
         # --dry-run only lists the cases, so it needs no model call (and no
         # mailbox) at all.
-        ask = None if args.dry_run else make_run_prompt(args.via, args.mailbox_dir)
+        ask = None if args.dry_run else make_run_prompt(args.via, args.mailbox_dir, args.model)
     except (FileNotFoundError, sqlite3.Error, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_ERROR
@@ -422,6 +469,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     out_path=out_path)
     report["limit"] = args.limit
     report["via"] = args.via
+    report["model"] = args.model
     print(json.dumps(report, indent=2, default=str))
     return EXIT_OK
 
