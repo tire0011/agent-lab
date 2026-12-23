@@ -5,6 +5,9 @@ experiment row (``git diff --numstat <base>``, free). This module reads them
 back:
 
 - :func:`parse_numstat` turns numstat output into the three numbers;
+- :func:`parse_numstat_files` keeps the per-file rows, and
+  :func:`top_files_summary` renders the biggest ones into the pre-review
+  ``diff_too_large`` reason (#1207);
 - :func:`size_vs_verdict` groups finished experiments by changed lines and
   reports, per bucket, how many merged, were blocked by the review or ended
   ``needs_review``;
@@ -100,6 +103,25 @@ def parse_numstat(output: str) -> DiffSize:
 def _count(value: str) -> int:
     value = value.strip()
     return int(value) if value.isdigit() else 0
+
+
+def parse_numstat_files(output: str) -> list[tuple[str, int, int]]:
+    """Per-file rows of ``git diff --numstat`` output: ``(path, added, removed)`` (#1207).
+
+    One tuple per numstat line, with the same :func:`_count` values
+    :func:`parse_numstat` sums - a binary file (``-\\t-\\tpath``) keeps its
+    entry as ``(path, 0, 0)`` - so the rows decompose :func:`parse_numstat`
+    exactly.
+    """
+    files: list[tuple[str, int, int]] = []
+    for line in (output or "").splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("\t", 2)
+        if len(parts) < 3:
+            continue
+        files.append((parts[2], _count(parts[0]), _count(parts[1])))
+    return files
 
 
 def bucket_of(lines: int) -> str:
@@ -216,9 +238,33 @@ def pre_review_max_diff_lines() -> int:
         return split_diff_lines()
 
 
-def pre_review_diff_too_large_reason(lines: int, threshold: int) -> str:
-    """The needs_review reason when a verified diff is over the threshold (#1178)."""
-    return f"{PRE_REVIEW_TOO_LARGE_PREFIX} {lines} lines > {threshold}; split the issue"
+def top_files_summary(files: Iterable[tuple[str, int, int]], limit: int = 5) -> str:
+    """The biggest files of a diff as ``path:+added/-removed`` (#1207).
+
+    Sorted by changed lines (added + removed), largest first; files beyond
+    *limit* collapse into a ``(+N more)`` tail.
+    """
+    rows = sorted(files, key=lambda row: (-(row[1] + row[2]), row[0]))
+    parts = [f"{path}:+{added}/-{removed}" for path, added, removed in rows[:limit]]
+    if len(rows) > limit:
+        parts.append(f"(+{len(rows) - limit} more)")
+    return ", ".join(parts)
+
+
+def pre_review_diff_too_large_reason(
+    lines: int, threshold: int, files: Iterable[tuple[str, int, int]] | None = None,
+) -> str:
+    """The needs_review reason when a verified diff is over the threshold (#1178).
+
+    With *files* (the per-file numstat rows, #1207) the reason names the
+    biggest files so the planner splits along the real diff; the text still
+    starts with :data:`PRE_REVIEW_TOO_LARGE_PREFIX`, so
+    :func:`is_pre_review_size_stop` keeps recognizing it.
+    """
+    reason = f"{PRE_REVIEW_TOO_LARGE_PREFIX} {lines} lines > {threshold}; split the issue"
+    if files:
+        reason += f" [biggest: {top_files_summary(files)}]"
+    return reason
 
 
 # Reason prefixes of the pre-review guard (#1178). A too-large stop marks the
@@ -248,8 +294,14 @@ def review_diff_numstat_args(base_sha: str) -> list[str]:
     return ["show", "--numstat", "--no-color", "--format=", "HEAD"]
 
 
-def measure_review_diff(worktree_path: str, base_sha: str, *, timeout: int = 60) -> DiffSize:
-    """Count the review diff of *worktree_path* with :func:`parse_numstat`.
+def measure_review_diff(
+    worktree_path: str, base_sha: str, *, timeout: int = 60,
+) -> tuple[DiffSize, list[tuple[str, int, int]]]:
+    """Measure the review diff of *worktree_path* in one git run (#1207).
+
+    Returns the :func:`parse_numstat` size and the :func:`parse_numstat_files`
+    rows parsed from the same numstat output, so the pre-review reason can
+    name the biggest files without measuring twice.
 
     Raises (``subprocess`` or ``OSError``) when git cannot measure it; the
     caller decides - the pre-review guard never treats that as "small".
@@ -258,7 +310,8 @@ def measure_review_diff(worktree_path: str, base_sha: str, *, timeout: int = 60)
         ["git", "-C", str(worktree_path), *review_diff_numstat_args(base_sha)],
         capture_output=True, text=True, timeout=timeout, check=True,
     )
-    return parse_numstat(proc.stdout or "")
+    output = proc.stdout or ""
+    return parse_numstat(output), parse_numstat_files(output)
 
 
 @dataclass(frozen=True)
@@ -287,7 +340,10 @@ def pre_review_check(
     Disabled (threshold 0): always allowed, nothing is measured. Enabled: the
     diff is measured (one retry); a diff over *threshold* or a measurement
     that keeps failing is refused - the guard fails closed, so an unknown
-    size never reaches the paid review.
+    size never reaches the paid review. The *measure* hook returns a
+    :class:`DiffSize` or a ``(DiffSize, files)`` tuple like
+    :func:`measure_review_diff`; a tuple's files ride along into the
+    too-large reason (#1207).
     """
     threshold = pre_review_max_diff_lines() if threshold is None else threshold
     if threshold <= 0:
@@ -296,12 +352,17 @@ def pre_review_check(
     last_error = ""
     for _ in range(PRE_REVIEW_MEASURE_ATTEMPTS):
         try:
-            size = measure(worktree_path, base_sha)
+            measured = measure(worktree_path, base_sha)
+            # The hook returns a DiffSize, or a (DiffSize, files) tuple like
+            # measure_review_diff (#1207); a plain size keeps the old reason.
+            size, files = measured if isinstance(measured, tuple) else (measured, None)
         except Exception as exc:  # noqa: BLE001 - every failure is reported, never "small"
             last_error = f"{type(exc).__name__}: {exc}".strip()
             continue
         if size.lines > threshold:
-            return PreReviewCheck(threshold, size, pre_review_diff_too_large_reason(size.lines, threshold))
+            return PreReviewCheck(
+                threshold, size, pre_review_diff_too_large_reason(size.lines, threshold, files),
+            )
         return PreReviewCheck(threshold, size, None)
     reason = (
         f"{PRE_REVIEW_UNMEASURED_PREFIX} git could not count the diff against "
