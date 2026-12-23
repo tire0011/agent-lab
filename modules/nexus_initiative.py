@@ -165,6 +165,9 @@ _EMPTY_DIFF_GUARD_MAX_ENDS = 2
 EMPTY_DIFF_GUARD_MARKER = "<!-- nexus-empty-diff-guard -->"
 # The planner split an issue into parts (#626); detail holds the part numbers.
 DECISION_SPLIT = "split"
+# #1184: the pre-start size forecast exceeded the split threshold, so no paid
+# run was started; the issue is marked split-required for the planner.
+DECISION_FORECAST_SPLIT = "forecast_split_required"
 _MAX_SPLIT_DEPTH = 2
 _SPLIT_MARKER = "<!-- nexus-split-depth: {depth} -->"
 _SPLIT_DEPTH_RE = re.compile(r"<!-- nexus-split-depth: (\d+) -->")
@@ -898,6 +901,14 @@ class NexusInitiativeService:
         self._exhausted_bodies = {}
         self._exhausted_trust = {}
         unapproved_skips = self._unapproved_issue_skips()
+        # #1184: the pre-start forecast history, read once per scan when the
+        # gate is on (a backtest measured precision >= 0.7); empty otherwise.
+        forecast_history = (
+            review_size_stats.file_size_history(self._conn)
+            if review_size_stats.forecast_gate_enabled()
+            else []
+        )
+        forecast_skips = self._forecast_split_skips()
         for issue in issues:
             number = issue.get("number")
             labels = {
@@ -1011,6 +1022,38 @@ class NexusInitiativeService:
                 candidate.payload["done_probe"] = (
                     f"Done probe: {result.verdict} ({result.ratio:.0%} found)"
                 )
+            # #1184: a forecast over the split threshold stops the paid start
+            # before it happens. The issue is marked split-required (like the
+            # #821 split guard) so the planner splits it on a free tick; no
+            # GitHub write of its own, the split comments later.
+            forecast = self._forecast_block(raw_body, forecast_history)
+            if forecast is not None:
+                reason = review_size_stats.forecast_split_reason(forecast.lines)
+                self._exhausted_issues.append({
+                    "number": int(number),
+                    "title": raw_title[:200],
+                    "last_reason": reason,
+                    "split_guard": True,
+                })
+                self._exhausted_bodies[int(number)] = raw_body
+                self._exhausted_trust[int(number)] = author_trusted
+                body_hash = _sha256(raw_body.encode("utf-8"))
+                if record_skips and (str(number), body_hash) not in forecast_skips:
+                    self._record(
+                        InitiativeDecision(
+                            DECISION_FORECAST_SPLIT,
+                            candidate=Candidate(KIND_ISSUE, str(number), raw_title[:200], reason),
+                            detail=json.dumps({
+                                "issue_hash": body_hash,
+                                "forecast_lines": forecast.lines,
+                                "basis": forecast.basis,
+                            }),
+                            tick_id=uuid.uuid4().hex,
+                        )
+                    )
+                    forecast_skips.add((str(number), body_hash))
+                logger.info("initiative: issue #%s not started: %s", number, reason)
+                continue
             candidates.append(candidate)
         if record_skips:
             # Heal a split whose creation was interrupted (#821 review); the
@@ -1548,6 +1591,45 @@ class NexusInitiativeService:
         if not review_size_stats.split_guard_applies(sizes, threshold):
             return None
         return review_size_stats.split_guard_reason(sizes, threshold)
+
+    def _forecast_block(
+        self, body: str, history: list[dict[str, Any]]
+    ) -> review_size_stats.Forecast | None:
+        """#1184: the size forecast when it blocks the paid start, else ``None``.
+
+        Judged only when the gate is on (a backtest measured precision >= 0.7,
+        :func:`review_size_stats.forecast_gate_enabled`). A forecast over
+        ``split_diff_lines()`` stops the start *before* any paid work; an
+        issue whose body states an explicit size cap is never blocked - its
+        author already bounded the work.
+        """
+        if not review_size_stats.forecast_gate_enabled():
+            return None
+        threshold = review_size_stats.split_diff_lines()
+        forecast = review_size_stats.forecast_diff_lines(body, history)
+        if forecast.lines <= threshold:
+            return None
+        if review_size_stats.explicit_size_cap(body) is not None:
+            return None
+        return forecast
+
+    def _forecast_split_skips(self) -> set[tuple[str, str]]:
+        """``(issue, body hash)`` already recorded as forecast split-required (#1184)."""
+        try:
+            rows = self._conn.execute(
+                "SELECT source_ref, detail FROM nexus_initiative_log WHERE decision = ?",
+                (DECISION_FORECAST_SPLIT,),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return set()
+        found: set[tuple[str, str]] = set()
+        for row in rows:
+            try:
+                detail = json.loads(row["detail"] or "{}")
+            except ValueError:
+                continue
+            found.add((str(row["source_ref"]), str(detail.get("issue_hash") or "")))
+        return found
 
     def _trend_guard_reason(self, number: int, blocked_ids: set[str]) -> str | None:
         """The split reason when the review findings did not shrink (#827).

@@ -10,6 +10,9 @@ back:
   ``needs_review``;
 - :func:`split_guard_applies` is the planner-side rule: two review-blocked
   attempts that were both large are not retried a third time but split;
+- :func:`forecast_diff_lines` (#1184) estimates an issue's diff lines from
+  its body and earlier experiments *before* a paid start, so a start that
+  could not pass the size limit never happens;
 - :func:`backfill_diff_sizes` fills the numbers for older rows from branches
   that still exist.
 
@@ -19,7 +22,9 @@ Nothing here writes to GitHub.
 from __future__ import annotations
 
 import os
+import re
 import sqlite3
+import statistics
 import subprocess
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -410,3 +415,261 @@ def backfill_diff_sizes(db: Any, repo_root: str) -> dict[str, int]:
         if owned:
             conn.close()
     return {"filled": filled, "missing": missing, "skipped": skipped}
+
+
+# ---------------------------------------------------------------------------
+# #1184: size forecast before a paid start.
+#
+# The #1178 guard only acts after the paid worker has written the code. The
+# forecast below estimates the diff lines of an issue from its body and from
+# earlier experiments *before* the start, deterministically and without a
+# model, so a start that could not pass the size limit never happens. The
+# gate is on only after a backtest (scripts/diff_forecast_backtest.py)
+# measured a precision of at least FORECAST_GATE_MIN_PRECISION, so few small
+# issues get split for no reason.
+# ---------------------------------------------------------------------------
+
+FORECAST_GATE_PRECISION_ENV = "NEXUS_FORECAST_GATE_PRECISION"
+FORECAST_GATE_MIN_PRECISION = 0.7
+
+# Heuristic line allowances of the forecast when no earlier experiment touched
+# the same named files. Calibrated by the backtest, not by a model.
+_FORECAST_BASE_LINES = 40
+_FORECAST_LINES_PER_ITEM = 60
+_FORECAST_LINES_PER_FILE = 40
+_FORECAST_LINES_PER_FUNCTION = 25
+
+# A named file: a path with at least one slash and an extension, or a bare
+# filename with a known code/markup extension. "e.g.", "1.2" and "v2.0" do not
+# match (the extension must start with a letter); a sentence-ending period
+# after the name does not hide it, but a longer dotted name is not cut short.
+_FILE_TOKEN_RE = re.compile(
+    r"(?<![\w/.-])(?:[\w.-]+/)+[\w.-]+\.[A-Za-z][A-Za-z0-9]{0,9}(?![\w/-]|\.\w)"
+    r"|(?<![\w/.-])[\w-]+\.(?:py|pyi|ts|tsx|js|jsx|json|md|yml|yaml|toml|sql|sh|bash|css|html|go|rs|java|rb|php|c|h|cpp|hpp|txt|cfg|ini|xml)(?![\w/-]|\.\w)"
+)
+# A named function: a declaration ("def foo", "function foo"), a snake_case
+# call ("forecast_diff_lines(") or an empty-parens call ("foo()"). English
+# prose like "fix (the bug)" matches none of these.
+_FUNCTION_TOKEN_RE = re.compile(
+    r"\b(?:def|function|fn|func|sub)\s+([A-Za-z_]\w*)"
+    r"|\b([a-z][a-z0-9]*(?:_[a-z0-9]+)+)\s*\("
+    r"|\b([A-Za-z_]\w*)\(\s*\)"
+)
+# A separate change item: a bullet line or an "and also" clause.
+_BULLET_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+\S", re.M)
+_AND_ALSO_RE = re.compile(r"\band also\b", re.I)
+# Explicit size caps in the body. The first pattern is the test-line cap
+# ("tests kept to 120 lines"); the others bound the whole change.
+_TEST_CAP_RE = re.compile(r"\btests?\b[^.\n]{0,60}?\b(\d+)\s*lines?\b", re.I)
+_SIZE_CAP_RES = (
+    _TEST_CAP_RE,
+    re.compile(r"\b(?:diff|patch|changes?|pull request|PR)\b[^.\n]{0,60}?\b(\d+)\s*lines?\b", re.I),
+    re.compile(
+        r"\b(?:under|below|at most|max(?:imum)?|no more than|less than|up to|within|"
+        r"cap(?:ped)?(?:\s+at)?|limit(?:ed)?\s+to|keep(?:ing)?(?:\s+it)?\s+to)\s*"
+        r"(?:to\s+)?(\d+)\s*lines?\b",
+        re.I,
+    ),
+)
+# The stored patch names each touched file in a "diff --git a/x b/y" header.
+_DIFF_GIT_RE = re.compile(r"^diff --git a/(.+?) b/", re.M)
+
+
+@dataclass(frozen=True, slots=True)
+class SizeFeatures:
+    """The forecast features extracted from an issue body (#1184)."""
+
+    files: tuple[str, ...]
+    functions: tuple[str, ...]
+    items: int
+    test_cap: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class Forecast:
+    """The estimated changed lines of an issue and why (#1184)."""
+
+    lines: int
+    basis: str
+
+
+def _distinct(matches: Iterable[str]) -> tuple[str, ...]:
+    seen: list[str] = []
+    for match in matches:
+        if match not in seen:
+            seen.append(match)
+    return tuple(seen)
+
+
+def extract_size_features(issue_body: Any) -> SizeFeatures:
+    """The forecast features of an issue body: named files and functions, the
+    number of separate change items (bullets and 'and also' clauses), and an
+    explicit test-line cap ("tests kept to 120 lines"). Pure and deterministic.
+    """
+    body = str(issue_body or "")
+    files = _distinct(match.group(0) for match in _FILE_TOKEN_RE.finditer(body))
+    functions = _distinct(
+        next(group for group in match.groups() if group)
+        for match in _FUNCTION_TOKEN_RE.finditer(body)
+    )
+    items = len(_BULLET_RE.findall(body)) + len(_AND_ALSO_RE.findall(body))
+    cap = _TEST_CAP_RE.search(body)
+    return SizeFeatures(
+        files=files,
+        functions=functions,
+        items=items,
+        test_cap=int(cap.group(1)) if cap else None,
+    )
+
+
+def explicit_size_cap(issue_body: Any) -> int | None:
+    """The smallest explicit line cap the body states, or ``None``.
+
+    Covers test-line caps ("tests kept to 120 lines"), diff caps ("keep the
+    diff under 200 lines") and plain bounds ("at most 300 lines"). An issue
+    with an explicit cap is never blocked by the forecast gate (#1184): its
+    author already bounded the work.
+    """
+    body = str(issue_body or "")
+    caps = [int(match.group(1)) for pattern in _SIZE_CAP_RES for match in pattern.finditer(body)]
+    return min(caps) if caps else None
+
+
+def _history_entry(entry: Any) -> tuple[Iterable[str], int | None]:
+    """Normalize one history entry: a ``{"files", "lines"}`` mapping or a
+    ``(files, lines)`` pair."""
+    if isinstance(entry, dict):
+        files, lines = entry.get("files"), entry.get("lines")
+    else:
+        try:
+            files, lines = entry
+        except (TypeError, ValueError):
+            return (), None
+    try:
+        lines = int(lines) if lines is not None else None
+    except (TypeError, ValueError):
+        lines = None
+    return files or (), lines
+
+
+def forecast_diff_lines(issue_body: Any, history: Iterable[Any] | None) -> Forecast:
+    """Estimate the changed lines an issue's diff will have, before any start.
+
+    Pure and deterministic; calls no model. *history* holds earlier
+    experiments as ``{"files": [...], "lines": n}`` mappings (or
+    ``(files, lines)`` pairs), newest last or first - the order does not
+    matter. When earlier experiments touched one of the files the body names,
+    the forecast is the median of their stored changed lines; otherwise it is
+    a heuristic from the body's features (change items, named files, named
+    functions). An explicit size cap in the body bounds the estimate.
+    """
+    features = extract_size_features(issue_body)
+    named = set(features.files)
+    matching: list[int] = []
+    shared: set[str] = set()
+    for entry in history or ():
+        files, lines = _history_entry(entry)
+        if lines is None or not named:
+            continue
+        touched = {str(f) for f in files}
+        overlap = named & touched
+        if overlap:
+            matching.append(lines)
+            shared |= overlap
+    if matching:
+        lines = int(statistics.median(matching))
+        basis = (
+            f"median changed lines of {len(matching)} earlier experiment(s) touching the same "
+            f"named file(s): {', '.join(sorted(shared))}"
+        )
+    else:
+        lines = (
+            _FORECAST_BASE_LINES
+            + _FORECAST_LINES_PER_ITEM * features.items
+            + _FORECAST_LINES_PER_FILE * len(features.files)
+            + _FORECAST_LINES_PER_FUNCTION * len(features.functions)
+        )
+        basis = (
+            f"heuristic from the body: {features.items} change item(s), "
+            f"{len(features.files)} named file(s), {len(features.functions)} named function(s)"
+        )
+    cap = explicit_size_cap(issue_body)
+    if cap is not None:
+        # The per-item allowance is what usually balloons (each item drags
+        # code and tests along); an explicit cap bounds that growth, so the
+        # estimate drops the item term and keeps the structural terms.
+        bounded = (
+            cap
+            + _FORECAST_BASE_LINES
+            + _FORECAST_LINES_PER_FILE * len(features.files)
+            + _FORECAST_LINES_PER_FUNCTION * len(features.functions)
+        )
+        if bounded < lines:
+            lines = bounded
+            basis += f"; bounded by the explicit cap of {cap} lines in the body"
+    return Forecast(lines=max(0, lines), basis=basis)
+
+
+def forecast_split_reason(lines: int, threshold: int | None = None) -> str:
+    """The split-required reason when the forecast exceeds the threshold (#1184)."""
+    threshold = split_diff_lines() if threshold is None else threshold
+    return f"forecast {lines} lines > {threshold} before start"
+
+
+def forecast_gate_enabled() -> bool:
+    """Whether the pre-start forecast gate is on (#1184).
+
+    On only when the backtest measured a precision of at least
+    ``FORECAST_GATE_MIN_PRECISION``; the measured precision is set through
+    ``NEXUS_FORECAST_GATE_PRECISION``. Unset or below the minimum: off.
+    """
+    raw = os.environ.get(FORECAST_GATE_PRECISION_ENV, "").strip()
+    if not raw:
+        return False
+    try:
+        return float(raw) >= FORECAST_GATE_MIN_PRECISION
+    except ValueError:
+        return False
+
+
+def diff_text_files(diff_text: Any) -> tuple[str, ...]:
+    """The paths a stored diff patch touched, from its ``diff --git`` headers."""
+    return _distinct(match.group(1) for match in _DIFF_GIT_RE.finditer(str(diff_text or "")))
+
+
+def file_size_history(db: Any, *, limit: int = 500) -> list[dict[str, Any]]:
+    """Finished, sized experiments with the files their stored diff touched.
+
+    Read-only. Each entry is ``{"id", "files", "lines", "ended_at"}``: the
+    files come from the stored patch (``diff_text``), the changed lines from
+    the stored numstat size (#821). Newest first, at most *limit* rows; rows
+    without a stored patch or size are left out.
+    """
+    conn, owned = _connect(db)
+    try:
+        conn.row_factory = sqlite3.Row
+        try:
+            rows = conn.execute(
+                "SELECT id, diff_text, diff_added, diff_removed, ended_at FROM experiments "
+                "WHERE ended_at IS NOT NULL AND diff_added IS NOT NULL AND diff_removed IS NOT NULL "
+                "AND COALESCE(diff_text, '') != '' "
+                "ORDER BY ended_at DESC LIMIT ?",
+                (max(1, int(limit)),),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return []
+    finally:
+        if owned:
+            conn.close()
+    history: list[dict[str, Any]] = []
+    for row in rows:
+        files = diff_text_files(row["diff_text"])
+        if not files:
+            continue
+        history.append({
+            "id": str(row["id"]),
+            "files": files,
+            "lines": int(row["diff_added"]) + int(row["diff_removed"]),
+            "ended_at": str(row["ended_at"] or ""),
+        })
+    return history
