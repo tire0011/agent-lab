@@ -8,6 +8,7 @@ is posted anywhere else.
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -61,7 +62,9 @@ def task_prompt(number: int, title: str, body: str) -> str:
         f"You work in a checkout of {EU_RESEARCH_REPO}. Make the change this "
         "approved step asks for, with tests, and keep it small. Follow the "
         "repository's README, CONTRIBUTING.md and RESEARCH_DECISION_GATES.md. "
-        "Do not contact anyone, open issues or post comments. Leave the change "
+        "Do not contact anyone, open issues or post comments. Do not change "
+        ".github/workflows: the push would be rejected. If the step needs a "
+        "workflow change, describe it in docs/ instead. Leave the change "
         "uncommitted: do not commit, push or open a pull request; Nexus runs the "
         "tests, opens the pull request and merges it when they pass.\n\n"
         f"Step (agent-lab #{number}): {title}\n\n{body}"
@@ -167,11 +170,18 @@ class EuRepoRunner:
             ])
             if pr.returncode != 0 and "already exists" not in (pr.stderr or ""):
                 return EuStepResult(False, f"Branch `{branch}` is pushed, but the pull request failed: {_tail(pr.stderr)}")
-            url = pr.stdout.strip() if pr.returncode == 0 else f"branch `{branch}`"
-            merge = self._run(["gh", "pr", "merge", branch, "--repo", EU_RESEARCH_REPO,
-                               "--match-head-commit", candidate, "--squash", "--delete-branch"])
+            found = re.search(r"https://github\.com/\S+/pull/(\d+)", f"{pr.stdout}\n{pr.stderr}")
+            if found is None:
+                return EuStepResult(False, f"Branch `{branch}` is pushed, but its pull request was not found.")
+            url = found.group(0)
+            # REST, not `gh pr merge`: the VM's gh has no --match-head-commit
+            # (#1152). `sha` makes GitHub refuse any head but the tested one.
+            merge = self._run(["gh", "api", "-X", "PUT", f"repos/{EU_RESEARCH_REPO}/pulls/{found.group(1)}/merge",
+                               "-f", f"sha={candidate}", "-f", "merge_method=squash"])
             if merge.returncode != 0:
                 return EuStepResult(False, f"Pull request {url} is open, but the merge failed: {_tail(merge.stderr)}")
+            # Best effort: a branch left behind is harmless.
+            self._run(["gh", "api", "-X", "DELETE", f"repos/{EU_RESEARCH_REPO}/git/refs/heads/{branch}"])
             return EuStepResult(True, f"Merged into {EU_RESEARCH_REPO} after its tests passed: {url}")
         except Exception as exc:  # noqa: BLE001 - reported on the issue
             return EuStepResult(False, f"The step could not run in {EU_RESEARCH_REPO}: {exc}")
