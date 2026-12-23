@@ -12,7 +12,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from threading import Timer
 
-from modules import timing_check
+from modules import review_size_stats, timing_check
 from modules.experiment_adoption_parts.core import STATUS_ADOPTED, STATUS_FAILED, STATUS_READY_FOR_REVIEW
 from modules.experiment_evaluation import ChangedFiles, evaluate_implementation
 from modules.experiment_handover import HANDOVER_HEADING
@@ -206,6 +206,55 @@ def _repair(adoption, tree, head, base, summary, experiment_id, elog, remaining,
     raise RuntimeError(failure)
 
 
+def _pre_review_size_check(tree: Path, base: str, candidate: str, experiment_id: str, elog):
+    """The #1178 pre-review diff-size guard on the repaired candidate tree (#1180).
+
+    Counts ``git diff <base> <candidate>`` - the tree diff the paid follow-up
+    review would be sent: publish_final_tree commits the candidate tree on top
+    of the reviewed head, and the follow-up review diffs ``<base> HEAD`` - with
+    the :mod:`modules.review_size_stats` rule. Returns the check; its
+    ``reason`` is ``None`` when the paid review may start. Never raises: an
+    unexpected error is a refusal with an actionable reason (fail closed).
+    """
+
+    def measure(worktree_path: str, base_sha: str) -> review_size_stats.DiffSize:
+        proc = subprocess.run(
+            ["git", "-C", worktree_path, "diff", "--numstat", "--no-color",
+             "--no-ext-diff", "--no-textconv", base_sha, candidate],
+            capture_output=True, text=True, timeout=60, check=True,
+        )
+        return review_size_stats.parse_numstat(proc.stdout or "")
+
+    try:
+        check = review_size_stats.pre_review_check(str(tree), base, measure=measure)
+    except Exception as exc:  # noqa: BLE001 - the guard fails closed
+        logger.warning(
+            "local review fix: pre-review size check crashed for %s: %s", experiment_id, exc,
+        )
+        check = review_size_stats.PreReviewCheck(
+            threshold=-1, size=None,
+            reason=(
+                f"{review_size_stats.PRE_REVIEW_UNMEASURED_PREFIX} the pre-review size "
+                f"check crashed ({type(exc).__name__}: {str(exc)[:200]}); no paid review "
+                f"was started. Set {review_size_stats.PRE_REVIEW_MAX_DIFF_LINES_ENV}=0 "
+                "to turn the check off"
+            ),
+            error=str(exc),
+        )
+    if elog is not None:
+        fields = {"threshold": check.threshold, "base_sha": base}
+        if check.size is not None:
+            fields.update(diff_files=check.size.files, diff_added=check.size.added,
+                          diff_removed=check.size.removed, diff_lines=check.size.lines)
+        if check.allowed:
+            elog.info("adoption", "pre_review_size_ok",
+                      "Pre-review diff-size check passed" if check.threshold > 0
+                      else "Pre-review diff-size check is off", **fields)
+        else:
+            elog.warning("adoption", "pre_review_size_stop", check.reason, **fields)
+    return check
+
+
 def try_local_review_fix(adoption, experiment_id: str) -> tuple[bool, str]:
     """Return whether the retry was handled and any diagnostics for the paid coder."""
     record = adoption.get(experiment_id)
@@ -289,6 +338,23 @@ def try_local_review_fix(adoption, experiment_id: str) -> tuple[bool, str]:
                     if _git(root, "rev-parse", "origin/main").strip() != base:
                         raise RuntimeError("main moved during local verification")
                     remaining()
+                    # #1180: the repaired candidate tree is the diff the paid
+                    # follow-up review would see. Over the review-size
+                    # threshold - or unmeasurable while the guard is on - no
+                    # push and no paid review: the stop is recorded with the
+                    # #1178 reason, so the initiative marks the issue for a
+                    # split instead of spending a paid retry.
+                    size_check = _pre_review_size_check(tree, base, candidate, experiment_id, elog)
+                    if not size_check.allowed:
+                        outcome = "size_stop"
+                        reason = sanitized_reason(size_check.reason)
+                        adoption._set_status(
+                            experiment_id, STATUS_FAILED, reason=reason, updated_at=_utcnow_iso(),
+                        )
+                        adoption._report_issue_progress(
+                            experiment_id, "needs_review", f"Reason: {reason}"
+                        )
+                        return True, ""
                     published = tracking.publish_final_tree(
                         ref, integrated_commit_sha=candidate, worktree_path=str(tree),
                         experiment_id=experiment_id, expected_head_sha=head,
