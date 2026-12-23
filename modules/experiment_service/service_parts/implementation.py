@@ -701,6 +701,7 @@ class ImplementationMixin:
             worktree_path,
             elog,
             github_work_tracking=github_work_tracking,
+            worker_final_message=getattr(implementation_result, "final_message", None),
         )
         # #917: an empty publishable diff after a non-failed implementation gets
         # one same-experiment re-dispatch before the attempt is burned.
@@ -891,6 +892,7 @@ class ImplementationMixin:
                 experiment_id, worktree_path, elog,
                 github_work_tracking=github_work_tracking,
                 repair_iteration=repair_iteration,
+                worker_final_message=getattr(repair_result, "final_message", None),
             )
             if result.status != STATUS_FAILED:
                 return result
@@ -1029,6 +1031,7 @@ class ImplementationMixin:
         return self._verify(
             experiment_id, worktree_path, elog,
             github_work_tracking=github_work_tracking,
+            worker_final_message=getattr(retry_result, "final_message", None),
         )
 
     def _free_tier_handoff_candidates(self) -> list[str]:
@@ -1174,6 +1177,7 @@ class ImplementationMixin:
         return self._verify(
             experiment_id, worktree_path, elog,
             github_work_tracking=github_work_tracking,
+            worker_final_message=getattr(handoff_result, "final_message", None),
         )
 
     def _checkpoint_interrupted_work(

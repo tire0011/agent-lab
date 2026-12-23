@@ -79,6 +79,27 @@ from .core import (
     _test_file_for_id,
 )
 
+# #1202: the worker is told to write this marker with 2-4 part titles when the
+# task cannot fit the pre-review diff budget; the titles ride along on the
+# pre_review_diff_too_large event so the planner's split step can reuse them.
+SPLIT_NEEDED_MARKER = "SPLIT_NEEDED:"
+
+
+def parse_split_needed(text: Any) -> list[str]:
+    """The part titles of a worker's ``SPLIT_NEEDED:`` line, or ``[]``.
+
+    Pure parsing of the final message (#1202): the first line containing the
+    marker wins; the titles after it are separated by commas, semicolons or
+    pipes. A missing marker, or a marker with no titles, returns ``[]``.
+    """
+    for line in str(text or "").splitlines():
+        index = line.find(SPLIT_NEEDED_MARKER)
+        if index < 0:
+            continue
+        rest = line[index + len(SPLIT_NEEDED_MARKER):]
+        return [title for title in (part.strip() for part in re.split(r"[,;|]", rest)) if title]
+    return []
+
 
 # Slow-machine check (#681/#689): on unless explicitly "0".
 TIMING_CHECK_ENV_VAR = "NEXUS_TIMING_CHECK"
@@ -1677,6 +1698,7 @@ class VerificationMixin:
         abort_on_test_stall: bool = False,
         allow_timing_model_calls: bool = True,
         verification_kind: str = "verification",
+        worker_final_message: str | None = None,
     ) -> Experiment:
         if elog is None:
             elog = self.get_experiment_logger(experiment_id)
@@ -2163,11 +2185,20 @@ class VerificationMixin:
                 elif size.lines > threshold:
                     final_status = STATUS_NEEDS_REVIEW
                     error = pre_review_diff_too_large_reason(size.lines, threshold)
+                    # #1202: when the worker already declared the diff unfit
+                    # (SPLIT_NEEDED in its final message), its part titles ride
+                    # along on the event so the planner's split step can reuse
+                    # them instead of guessing.
+                    split_parts = parse_split_needed(worker_final_message)
+                    extra = (
+                        {"split_parts_json": json.dumps(split_parts)} if split_parts else {}
+                    )
                     elog.warning(
                         "verifying", "pre_review_diff_too_large",
                         error,
                         diff_lines=size.lines,
                         threshold=threshold,
+                        **extra,
                     )
 
         self._record_verification_run(
