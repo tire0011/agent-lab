@@ -172,14 +172,44 @@ class InitiativeTests(unittest.TestCase):
 
 
 class WideReportTests(unittest.TestCase):
+    reviewed: list = []
+    pages: dict = {}
+
+    def test_the_planner_reads_what_people_wrote(self):
+        # 2026-12-23: two people had offered to fix a "solvable" issue, and the
+        # best one was filed as "unclear".
+        card = lambda number, status: {"repository": "acme/widget", "issue_number": number,  # noqa: E731
+                                       "solvability": {"status": status}}
+        self.reviewed = [card(1, "unclear"), card(2, "solvable"), card(3, "excluded"), card(4, "solvable"),
+                         {"repository": "acme/widget", "issue_number": 5, "solvability": None}]
+        issue = {"title": "Crash", "state": "open", "body": "It\nbreaks", "comments": 1, "assignees": []}
+        comment = {"user": {"login": "bob"}, "author_association": "NONE", "body": "I will fix this"}
+        self.pages = {"repos/acme/widget/issues/1": {**issue, "comments": 0},
+                      "repos/acme/widget/issues/2": issue,
+                      "repos/acme/widget/issues/2/comments?per_page=100": [comment]}
+        with self._api([self._artifact(1, 22)]):
+            text = nexus_tick._read_eu_wide_report(".")
+        self.assertLess(text.index("widget#2"), text.index("widget#1"))
+        self.assertIn("It breaks", text)
+        self.assertIn("bob (NONE", text)
+        self.assertIn("I will fix this", text)
+        self.assertFalse([p for p in self.paths if p.endswith(("issues/3", "issues/5"))])
+        prompt = planning_prompt([], idle=True, eu_candidates=text)
+        self.assertIn("already offered to work on it", prompt)
+
     def _api(self, artifacts):
         data = io.BytesIO()
         with zipfile.ZipFile(data, "w") as archive:
             archive.writestr("OPPORTUNITIES.md", "- kyutai-labs/moshi")
+            archive.writestr("opportunities.json", json.dumps({"all_reviewed": self.reviewed}))
         self.paths = []
 
         def run(argv, **kwargs):
             self.paths.append(argv[2])
+            if argv[2] in self.pages:
+                return subprocess.CompletedProcess(argv, 0, json.dumps(self.pages[argv[2]]).encode(), b"")
+            if "/issues/" in argv[2]:
+                return subprocess.CompletedProcess(argv, 1, b"", b"HTTP 404")
             out = data.getvalue() if argv[2].endswith("/zip") else json.dumps({"artifacts": artifacts}).encode()
             return subprocess.CompletedProcess(argv, 0, out, b"")
 
@@ -194,7 +224,7 @@ class WideReportTests(unittest.TestCase):
                         self._artifact(4, 24, expired=True)]):
             text = nexus_tick._read_eu_wide_report(".")
         self.assertIn("kyutai-labs/moshi", text)
-        self.assertTrue(self.paths[-1].endswith("/2/zip"))
+        self.assertTrue(any(p.endswith("/2/zip") for p in self.paths))
 
     def test_without_it_the_committed_results_still_count(self):
         page = mock.MagicMock()
