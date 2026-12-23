@@ -30,6 +30,8 @@ an interrupted run keeps what it finished (suggested path:
 ``state/prereview_replay/<date>.jsonl``). On the next run with the same
 ``--out``, successful answers and explicit skips are skipped
 (counted under ``resumed``) and included in the report. Failed calls are retried.
+Each stored case records ``model`` (the ``--via free`` registry id, else
+``local``) and ``latency_s`` (the same value as ``seconds``) (#1198).
 """
 
 from __future__ import annotations
@@ -220,13 +222,16 @@ def replay(
     dry_run: bool = False,
     out_path: str | None = None,
     done_ids: set[str] | None = None,
+    model: str | None = None,
 ) -> dict[str, Any]:
     """Run the replay and return the JSON report dict.
 
     *run_prompt* is called as ``run_prompt('review_draft', payload)`` and must
     return an object with ``host`` and ``answer`` (optionally ``seconds`` and
     ``completion_tokens``). With *dry_run* no case is diffed or sent: the report
-    only lists them.
+    only lists them. *model* is the registry id of a ``--via free`` run; every
+    entry records it (or ``'local'``) as ``model`` and, once answered,
+    ``latency_s`` - the same value as ``seconds`` (#1198).
 
     Read completed results from *out_path* and score them alongside new ones.
     An optional *done_ids* restricts which stored records are reused.
@@ -264,6 +269,7 @@ def replay(
         entry: dict[str, Any] = {
             "experiment_id": case.experiment_id, "issue": case.issue,
             "blocked": case.blocked, "branch": case.branch, "base": case.base,
+            "model": model or "local",
         }
         previous = stored.get(case.experiment_id)
         if previous and (done_ids is None or case.experiment_id in done_ids):
@@ -291,7 +297,13 @@ def replay(
         host = str(getattr(result, "host", "") or "")
         tok_s = _tok_per_s(answer, elapsed, result)
         report["calls"] += 1
-        entry["seconds"] = elapsed
+        # The lane-reported generation time wins when the result carries one;
+        # the production arms return LaneResult, which has no ``seconds``, so
+        # they keep the measured wall time.
+        reported = getattr(result, "seconds", None)
+        entry["seconds"] = (float(reported) if isinstance(reported, (int, float))
+                            else elapsed)
+        entry["latency_s"] = entry["seconds"]
         entry["host"] = host
         entry["tok_per_s"] = tok_s
         entry["answer"] = answer[:2000]
@@ -466,7 +478,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     report = replay(blocked, clean, repo_root=args.repo_root,
                     run_prompt=ask or (lambda kind, payload: None),
                     dry_run=args.dry_run,
-                    out_path=out_path)
+                    out_path=out_path,
+                    model=args.model)
     report["limit"] = args.limit
     report["via"] = args.via
     report["model"] = args.model

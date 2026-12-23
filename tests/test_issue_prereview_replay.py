@@ -343,6 +343,23 @@ class ReplayScriptTest(unittest.TestCase):
         self.assertEqual("home-gpu", report["host"])
         self.assertAlmostEqual(50.0, report["tok_per_s"])
 
+    def test_entry_records_model_and_latency_s(self):
+        """#1198: each entry stores the registry id and latency_s == seconds."""
+        blocked, clean = replay_cli.load_cases(self.db, 2)
+
+        def fake(kind, payload):
+            return SimpleNamespace(host="free:gemini-3.8-flash", answer="NONE",
+                                   seconds=2.5)
+
+        report = replay_cli.replay(blocked, clean, repo_root=self.repo, run_prompt=fake,
+                                   model="gemini-3.8-flash")
+        answered = [c for c in report["cases"] if not c.get("skipped") and "error" not in c]
+        self.assertEqual(3, len(answered))
+        for case in answered:
+            self.assertEqual("gemini-3.8-flash", case["model"])
+            self.assertEqual(2.5, case["latency_s"])
+            self.assertEqual(case["seconds"], case["latency_s"])
+
     def test_main_end_to_end_with_fake_run_prompt(self):
         calls = []
         original = replay_cli.run_prompt
@@ -364,6 +381,27 @@ class ReplayScriptTest(unittest.TestCase):
         self.assertAlmostEqual(0.5, report["clean"]["false_alarm_share"])
         self.assertEqual(1, report["skipped"])
         self.assertEqual(3, len(calls))
+
+    def test_main_without_model_records_local_on_each_entry(self):
+        """#1198: a run without --model gives model 'local' on every entry."""
+        calls = []
+        original = replay_cli.run_prompt
+        replay_cli.run_prompt = self._fake_run_prompt(calls)
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                code = replay_cli.main([
+                    "--limit", "2", "--db", self.db, "--repo-root", self.repo,
+                    "--via", "home-gpu", "--mailbox-dir", self.tmp.name,
+                ])
+        finally:
+            replay_cli.run_prompt = original
+        self.assertEqual(0, code)
+        report = json.loads(out.getvalue())
+        self.assertIsNone(report["model"])
+        self.assertEqual(4, len(report["cases"]))
+        for case in report["cases"]:
+            self.assertEqual("local", case["model"])
 
     def test_missing_ref_skipped_not_a_miss(self):
         blocked, clean = replay_cli.load_cases(self.db, 2)
@@ -666,6 +704,18 @@ class FreeArmTest(unittest.TestCase):
         self.assertEqual((1, 0), (report["errors"], report["calls"]))
         self.assertIsNone(report["blocked"]["recall"])  # an error, not a miss (0.0)
         self.assertIn("rate_limited", report["cases"][0]["error"])
+
+    def test_free_run_records_registry_id_on_each_entry(self):
+        """#1198: a ``--via free`` run stores the registry id and latency_s."""
+        code, out, err, calls = _run_free_main(
+            ["--via", "free", "--model", "gemini-3.8-flash"],
+            {**os.environ, "GEMINI_API_KEY": "test-key"})
+        self.assertEqual(replay_cli.EXIT_OK, code)
+        report = json.loads(out)
+        self.assertEqual(1, len(report["cases"]))
+        case = report["cases"][0]
+        self.assertEqual("gemini-3.8-flash", case["model"])
+        self.assertEqual(case["seconds"], case["latency_s"])
 
 
 if __name__ == "__main__":
