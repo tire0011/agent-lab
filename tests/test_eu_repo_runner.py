@@ -14,6 +14,7 @@ from modules.nexus_initiative import EU_PROPOSAL_MARK, WAITING_MARKER
 from tests.test_nexus_initiative import InitiativeFixture
 
 PR_URL = "https://github.com/tire0011/ai-research-graph/pull/90"
+MERGE = ["gh", "api", "-X", "PUT"]
 
 
 class FakeWorker:
@@ -66,7 +67,9 @@ class FakeGit:
             if self.pr_exists:
                 return subprocess.CompletedProcess(argv, 1, "", f"a pull request already exists: {PR_URL}")
             out = PR_URL + "\n"
-        elif argv[:3] == ["gh", "pr", "merge"] and not self.merge_ok:
+        elif argv[:3] == ["gh", "pr", "merge"]:  # the VM's gh (#1152)
+            return subprocess.CompletedProcess(argv, 1, "", "unknown flag: --match-head-commit")
+        elif argv[:4] == ["gh", "api", "-X", "PUT"] and not self.merge_ok:
             return subprocess.CompletedProcess(argv, 1, "", "base branch policy prohibits the merge")
         return subprocess.CompletedProcess(argv, rc, out, "FAILED test_x" if rc else "")
 
@@ -99,10 +102,11 @@ class EuRepoRunnerTests(unittest.TestCase):
         self.assertIn(f"{git.head}:refs/heads/nexus/agent-lab-1088", push)
         [pr] = git.ran(["gh", "pr", "create"])
         self.assertIn("tire0011/ai-research-graph", pr)
-        [merge] = git.ran(["gh", "pr", "merge"])
-        self.assertEqual(merge[merge.index("--match-head-commit") + 1], git.head)
-        self.assertIn("--squash", merge)
-        self.assertIn("tire0011/ai-research-graph", merge)
+        [merge] = git.ran(MERGE)
+        self.assertEqual(merge[4], "repos/tire0011/ai-research-graph/pulls/90/merge")
+        self.assertIn(f"sha={git.head}", merge)
+        self.assertIn("merge_method=squash", merge)
+        self.assertIn(".github/workflows", worker.calls[0][0])
 
     def test_test_caches_are_never_committed(self):
         # 2026-12-18: ai-research-graph#84 carried ~100 __pycache__ files.
@@ -127,7 +131,7 @@ class EuRepoRunnerTests(unittest.TestCase):
         self.assertFalse(self.last.merged)
         self.assertEqual(git.ran(["git", "push"]), [])
         self.assertEqual(git.ran(["gh", "pr", "create"]), [])
-        self.assertEqual(git.ran(["gh", "pr", "merge"]), [])
+        self.assertEqual(git.ran(MERGE), [])
 
     def test_no_change_and_a_failed_run_are_reported(self):
         self.assertIn("made no change", self._run(FakeGit(changed=False))[0])
@@ -175,8 +179,8 @@ class EuRepoRunnerTests(unittest.TestCase):
         git = FakeGit(pr_exists=True, merge_ok=False)
         self._run(git)
         self.assertFalse(self.last.merged)
-        [merge] = git.ran(["gh", "pr", "merge"])
-        self.assertEqual(merge[merge.index("--match-head-commit") + 1], git.head)
+        [merge] = git.ran(MERGE)
+        self.assertIn(f"sha={git.head}", merge)
 
     def test_interrupted_steps_stop_before_next_action(self):
         for step in ("commit", "unittest", "push", "create", "merge"):
@@ -184,14 +188,14 @@ class EuRepoRunnerTests(unittest.TestCase):
                 git = FakeGit()
 
                 def interrupt(argv, **kwargs):
-                    if step in argv:
+                    if step in argv or (step == "merge" and argv[:4] == MERGE):
                         raise subprocess.TimeoutExpired(argv, 30)
                     return git(argv, **kwargs)
 
                 self._run(interrupt)
                 self.assertFalse(self.last.merged)
                 self.assertIn("timed out", self.last.text)
-                self.assertFalse(git.ran(["gh", "pr", "merge"]))
+                self.assertFalse(git.ran(MERGE))
                 if step in ("commit", "unittest"):
                     self.assertFalse(git.ran(["git", "push"]))
                 if step == "push":
