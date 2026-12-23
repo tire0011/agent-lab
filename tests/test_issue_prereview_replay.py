@@ -319,6 +319,106 @@ class SummarizeTest(unittest.TestCase):
         self.assertIsNone(group["median_latency_s"])
 
 
+class SummaryMarkdownTest(unittest.TestCase):
+    """#1200 (#1188 part C): summary_markdown renders a header plus one row per model."""
+
+    def test_header_and_one_row_per_model(self):
+        rows = [
+            {"model": "gemini-3.8-flash", "blocked": True, "hits": 1, "findings": 3,
+             "latency_s": 2.0},
+            {"model": "gemini-3.8-flash", "blocked": False, "false_alarm": True,
+             "latency_s": 4.0},
+            {"model": "mistral-5-flash", "blocked": True, "hits": 2, "findings": 2,
+             "latency_s": 1.0},
+        ]
+        lines = prereview.summary_markdown(prereview.summarize(rows)).splitlines()
+        # Header, separator, then exactly one row per model (sorted by name).
+        self.assertEqual(4, len(lines))
+        for column in ("model", "n", "scored", "unscored", "recall",
+                       "false_alarm_share", "median_latency_s"):
+            self.assertIn(column, lines[0])
+        self.assertTrue(all(cell == "---" for cell in
+                            [c.strip() for c in lines[1].split("|") if c.strip()]))
+        self.assertEqual(
+            "| gemini-3.8-flash | 2 | 2 | 0 | 0.333 | 1.000 | 3.000 |", lines[2])
+        self.assertEqual(
+            "| mistral-5-flash | 1 | 1 | 0 | 1.000 | - | 1.000 |", lines[3])
+
+    def test_none_metrics_render_as_dash(self):
+        table = prereview.summary_markdown(prereview.summarize(
+            [{"model": "m", "blocked": True, "hits": 0, "findings": 0}]))
+        self.assertEqual("| m | 1 | 1 | 0 | - | - | - |", table.splitlines()[2])
+
+    def test_empty_summary_is_header_only(self):
+        lines = prereview.summary_markdown({}).splitlines()
+        self.assertEqual(2, len(lines))
+        self.assertIn("model", lines[0])
+
+
+class SummarizeFlagTest(unittest.TestCase):
+    """#1200: ``--summarize PATH...`` prints the table and never builds a client."""
+
+    def _write_jsonl(self, path, records):
+        with open(path, "w", encoding="utf-8") as stream:
+            for record in records:
+                stream.write(json.dumps(record) + "\n")
+
+    def test_main_summarize_prints_both_models_without_any_client(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            f1 = str(Path(tmp) / "a.jsonl")
+            f2 = str(Path(tmp) / "b.jsonl")
+            self._write_jsonl(f1, [
+                {"experiment_id": "e1", "model": "gemini-3.8-flash", "blocked": True,
+                 "hits": 1, "findings": 2, "latency_s": 2.0, "answer": "(1) x.py: bad"},
+                {"experiment_id": "e2", "model": "gemini-3.8-flash", "blocked": False,
+                 "false_alarm": False, "latency_s": 4.0, "answer": "NONE"},
+            ])
+            self._write_jsonl(f2, [
+                {"experiment_id": "e3", "model": "mistral-5-flash", "blocked": True,
+                 "hits": 0, "findings": 1, "latency_s": 1.0, "answer": "NONE"},
+            ])
+            out = io.StringIO()
+            with unittest.mock.patch.object(replay_cli, "make_run_prompt") as make_mock, \
+                    unittest.mock.patch.object(replay_cli, "run_prompt") as lane_mock, \
+                    unittest.mock.patch.object(replay_cli, "run_local") as local_mock, \
+                    unittest.mock.patch.object(mr, "chat") as chat_mock, \
+                    unittest.mock.patch.object(replay_cli, "load_cases") as cases_mock, \
+                    contextlib.redirect_stdout(out):
+                code = replay_cli.main(["--summarize", f1, f2])
+            self.assertEqual(replay_cli.EXIT_OK, code)
+            text = out.getvalue()
+            self.assertIn("gemini-3.8-flash", text)
+            self.assertIn("mistral-5-flash", text)
+            self.assertIn("false_alarm_share", text)
+            self.assertIn("median_latency_s", text)
+            # No run store opened, no prompt built, no model client constructed.
+            for mock in (make_mock, lane_mock, local_mock, chat_mock, cases_mock):
+                mock.assert_not_called()
+
+    def test_later_file_wins_per_experiment_id(self):
+        """A resumed run's file layered over an earlier one must not double count."""
+        with tempfile.TemporaryDirectory() as tmp:
+            f1 = str(Path(tmp) / "a.jsonl")
+            f2 = str(Path(tmp) / "b.jsonl")
+            self._write_jsonl(f1, [
+                {"experiment_id": "e1", "model": "m", "blocked": True,
+                 "hits": 1, "findings": 2, "answer": "(1) x.py: bad"},
+            ])
+            self._write_jsonl(f2, [
+                {"experiment_id": "e1", "model": "m", "blocked": True,
+                 "hits": 2, "findings": 2, "answer": "(1) x.py: bad"},
+                {"experiment_id": "e2", "model": "m", "blocked": False,
+                 "false_alarm": True, "answer": "(1) y.py: bad"},
+            ])
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = replay_cli.main(["--summarize", f1, f2])
+            self.assertEqual(replay_cli.EXIT_OK, code)
+            # e1 counted once (the later file's record), plus e2: n = 2.
+            self.assertIn("| m | 2 | 2 | 0 | 1.000 | 1.000 | - |", out.getvalue())
+
+
+
 def _git(repo, *args):
     return subprocess.run(
         ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],

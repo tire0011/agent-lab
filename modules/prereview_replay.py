@@ -16,7 +16,9 @@ the pure, model-free half of that measurement:
 - :func:`summarize` aggregates stored replay rows per model (``n``,
   ``scored``, ``unscored``, ``recall``, ``false_alarm_share``,
   ``median_latency_s``), counting rows that lack their score fields as
-  unscored instead of guessing them (#1188 part B, #1199).
+  unscored instead of guessing them (#1188 part B, #1199);
+- :func:`summary_markdown` renders that per-model summary as a markdown
+  table, one row per model (#1188 part C, #1200).
 
 Nothing here calls a model or touches the network; the script
 ``scripts/local_prereview_replay.py`` does the IO.
@@ -312,3 +314,37 @@ def summarize(rows: Iterable[dict]) -> dict[str, dict]:
         }
         for model, group in groups.items()
     }
+
+
+#: Columns of the :func:`summary_markdown` table, after the model name.
+SUMMARY_COLUMNS = ("n", "scored", "unscored", "recall", "false_alarm_share",
+                   "median_latency_s")
+
+
+def _markdown_cell(value: Any) -> str:
+    """One table cell: ``-`` for None (an empty denominator), floats at 3 decimals."""
+    if value is None:
+        return "-"
+    if isinstance(value, float):
+        return f"{value:.3f}"
+    return str(value)
+
+
+def summary_markdown(summary: dict[str, dict]) -> str:
+    """Render a :func:`summarize` result as a markdown table (#1188 part C, #1200).
+
+    One header row, one separator row and one row per model (sorted by model
+    name), with the columns ``model``, ``n``, ``scored``, ``unscored``,
+    ``recall``, ``false_alarm_share`` and ``median_latency_s``. A metric with
+    an empty denominator (None) renders as ``-``. An empty summary yields
+    just the header and separator. Pure string building, no IO.
+    """
+    lines = [
+        "| model | " + " | ".join(SUMMARY_COLUMNS) + " |",
+        "| --- | " + " | ".join("---" for _ in SUMMARY_COLUMNS) + " |",
+    ]
+    for model in sorted(summary):
+        group = summary[model]
+        cells = [_markdown_cell(group.get(column)) for column in SUMMARY_COLUMNS]
+        lines.append(f"| {model} | " + " | ".join(cells) + " |")
+    return "\n".join(lines)

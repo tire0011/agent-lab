@@ -32,6 +32,12 @@ an interrupted run keeps what it finished (suggested path:
 (counted under ``resumed``) and included in the report. Failed calls are retried.
 Each stored case records ``model`` (the ``--via free`` registry id, else
 ``local``) and ``latency_s`` (the same value as ``seconds``) (#1198).
+
+``--summarize PATH...`` (#1200) reads one or more ``--out`` JSONL files with
+:func:`modules.prereview_replay.load_completed`, merges their records (a
+later file wins per ``experiment_id``), prints the per-model markdown table
+of :func:`modules.prereview_replay.summary_markdown` and exits before any
+client is built - no database is opened and no model call is made.
 """
 
 from __future__ import annotations
@@ -458,11 +464,35 @@ def build_parser() -> argparse.ArgumentParser:
                         "it is measured; cases already in the file are skipped on "
                         "the next run (suggested: state/prereview_replay/<date>.jsonl; "
                         "default: disabled)")
+    parser.add_argument("--summarize", nargs="+", metavar="PATH", default=None,
+                        help="read one or more --out JSONL files, print the per-model "
+                        "summary table (n, scored, unscored, recall, false_alarm_share, "
+                        "median_latency_s) and exit before any client is built")
     return parser
+
+
+def summarize_files(paths: Sequence[str]) -> str:
+    """The markdown summary table over one or more ``--out`` JSONL files (#1200).
+
+    Each file is read with :func:`prereview.load_completed` (torn writes and
+    old errors ignored); records merge by ``experiment_id`` with a later file
+    winning, so a resumed run's file can be layered over an earlier one
+    without double counting. Pure reading and string building: no database,
+    no client, no model call.
+    """
+    records: dict[str, dict] = {}
+    for path in paths:
+        records.update(prereview.load_completed(path))
+    return prereview.summary_markdown(prereview.summarize(records.values()))
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.summarize:
+        # --summarize only reads --out files and prints the table: it exits
+        # here, before the run store is opened or any client is built.
+        print(summarize_files(args.summarize))
+        return EXIT_OK
     if args.limit < 1:
         print("error: --limit must be a positive integer", file=sys.stderr)
         return EXIT_ERROR
