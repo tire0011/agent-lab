@@ -249,16 +249,12 @@ def load_rows(paths) -> list[dict]:
     """Read every valid JSON object line of one or more JSONL files.
 
     Unlike :func:`load_completed` this keeps duplicate ``experiment_id``s (the
-    same experiment under two models stays two rows); torn lines and missing
-    files are skipped.
+    same experiment under two models stays two rows). Torn lines are skipped. File errors propagate
+    so the CLI cannot silently report a partial comparison.
     """
     rows = []
     for path in paths:
-        try:
-            lines = Path(path).read_bytes().splitlines()
-        except FileNotFoundError:
-            continue
-        for line in lines:
+        for line in Path(path).read_bytes().splitlines():
             try:
                 record = json.loads(line)
             except (ValueError, UnicodeError):
@@ -290,7 +286,9 @@ def summarize(rows) -> dict[str, dict]:
     """
     groups: dict[str, dict] = {}
     for row in rows:
-        if not isinstance(row, dict) or not isinstance(row.get("answer"), str) or "error" in row:
+        if not isinstance(row, dict) or row.get("skipped") or "error" in row:
+            continue
+        if not isinstance(row.get("answer"), str):
             continue
         group = groups.setdefault(
             _row_model(row),

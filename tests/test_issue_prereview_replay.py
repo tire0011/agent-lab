@@ -871,6 +871,31 @@ class SummarizeTest(unittest.TestCase):
 class SummarizeCliTest(unittest.TestCase):
     """#1188: --summarize prints the table over --out files with no model call."""
 
+    def test_partial_read_failure_then_repeat_with_legacy_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first, second = Path(tmp) / "first", Path(tmp) / "second"
+            prereview.append_case(first, dict(answer="alarm", blocked=False, false_alarm=True))
+            prereview.append_case(first, dict(answer="legacy", seconds=3))
+            prereview.append_case(first, dict(answer="unknown", blocked=False))
+            prereview.append_case(first, dict(answer="stale", skipped=True,
+                                              blocked=False, false_alarm=False))
+            args = ["--summarize", str(first), str(second)]
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(replay_cli.EXIT_ERROR, replay_cli.main(args))
+            self.assertEqual("", out.getvalue())
+
+            prereview.append_case(second, dict(answer="unknown", false_alarm=False))
+            with second.open("ab") as stream:
+                stream.write(b'{"answer":"interrupted')
+            original = first.read_bytes(), second.read_bytes()
+            for _ in range(2):
+                with contextlib.redirect_stdout(io.StringIO()) as table:
+                    self.assertEqual(replay_cli.EXIT_OK, replay_cli.main(args))
+                self.assertEqual("| local | 4 | - | 1.000 | 3.00 |",
+                                 table.getvalue().splitlines()[-1])
+                self.assertEqual(original, (first.read_bytes(), second.read_bytes()))
+
     def test_summarize_reads_files_and_makes_no_model_call(self):
         with tempfile.TemporaryDirectory() as tmp:
             path_a = Path(tmp) / "gemini.jsonl"

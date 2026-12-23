@@ -467,11 +467,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.summarize:
         # Pure table over stored --out files: no database, no model call.
-        missing = [p for p in args.summarize if not Path(p).is_file()]
-        if missing:
-            print(f"error: file not found: {missing[0]}", file=sys.stderr)
+        try:
+            rows = prereview.load_rows(args.summarize)
+        except OSError as exc:
+            message = "file not found" if isinstance(exc, FileNotFoundError) else "cannot read input"
+            print(f"error: {message}: {exc}", file=sys.stderr)
             return EXIT_ERROR
-        rows = prereview.load_rows(args.summarize)
         print(prereview.summary_markdown(prereview.summarize(rows)))
         return EXIT_OK
     if args.limit < 1:
