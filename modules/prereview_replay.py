@@ -278,6 +278,15 @@ def summarize(rows) -> dict[str, dict]:
     share of the clean rows with a truthy ``false_alarm``; ``median_latency_s``
     = median of ``latency_s`` (legacy rows fall back to ``seconds``). A metric
     is ``None`` when its denominator is empty.
+
+    Legacy checkpoints may contain only an ``answer`` with no ``blocked``,
+    ``hits``/``findings`` or ``false_alarm`` fields. Such rows count toward
+    ``n`` and ``median_latency_s`` but are excluded from the ``recall`` and
+    ``false_alarm_share`` denominators: a metric only sees rows that
+    explicitly record the fields it aggregates (``blocked is True`` with
+    numeric ``hits`` and ``findings`` for recall; ``blocked is False`` with a
+    boolean ``false_alarm`` for false_alarm_share). This keeps incomplete
+    legacy rows from silently lowering either rate.
     """
     groups: dict[str, dict] = {}
     for row in rows:
@@ -288,12 +297,18 @@ def summarize(rows) -> dict[str, dict]:
             {"n": 0, "hits": 0, "findings": 0, "clean": 0, "false_alarms": 0, "lat": []},
         )
         group["n"] += 1
-        if row.get("blocked"):
-            group["hits"] += int(row.get("hits") or 0)
-            group["findings"] += int(row.get("findings") or 0)
-        else:
-            group["clean"] += 1
-            group["false_alarms"] += int(bool(row.get("false_alarm")))
+        blocked = row.get("blocked")
+        if blocked is True:
+            hits = row.get("hits")
+            findings = row.get("findings")
+            if isinstance(hits, (int, float)) and isinstance(findings, (int, float)):
+                group["hits"] += int(hits)
+                group["findings"] += int(findings)
+        elif blocked is False:
+            false_alarm = row.get("false_alarm")
+            if isinstance(false_alarm, bool):
+                group["clean"] += 1
+                group["false_alarms"] += int(false_alarm)
         latency = row.get("latency_s")
         if not isinstance(latency, (int, float)):
             latency = row.get("seconds")

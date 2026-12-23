@@ -762,6 +762,111 @@ class SummarizeTest(unittest.TestCase):
             table,
         )
 
+    def test_incomplete_legacy_checkpoint_rows_do_not_skew_rates(self):
+        """Regression (#1188 review): a legacy row with only an ``answer`` (no
+        ``blocked``, ``false_alarm``, ``hits`` or ``findings``) must not lower
+        ``false_alarm_share`` or ``recall`` by being counted as a clean row
+        with no false alarm or a blocked row with zero hits."""
+        rows = [
+            # Two explicitly clean rows: one false alarm out of two.
+            {"experiment_id": "c1", "model": "local", "blocked": False,
+             "answer": "A", "false_alarm": True, "latency_s": 1.0},
+            {"experiment_id": "c2", "model": "local", "blocked": False,
+             "answer": "NONE", "false_alarm": False, "latency_s": 2.0},
+            # One explicitly blocked row: 1 hit out of 2 findings.
+            {"experiment_id": "b1", "model": "local", "blocked": True,
+             "answer": "A", "hits": 1, "findings": 2, "latency_s": 3.0},
+            # Legacy checkpoint: only an answer, no scoring fields at all.
+            {"experiment_id": "legacy1", "model": "local", "answer": "NONE",
+             "latency_s": 4.0},
+            {"experiment_id": "legacy2", "model": "local", "answer": "A",
+             "seconds": 5.0},
+            # Blocked but missing hits/findings: must not add 0/0 to recall.
+            {"experiment_id": "b2", "model": "local", "blocked": True,
+             "answer": "NONE", "latency_s": 6.0},
+            # Clean but missing false_alarm: must not enter the denominator.
+            {"experiment_id": "c3", "model": "local", "blocked": False,
+             "answer": "NONE", "latency_s": 7.0},
+        ]
+        summary = prereview.summarize(rows)
+        loc = summary["local"]
+        # n counts every answered row (7), including the incomplete legacy ones.
+        self.assertEqual(7, loc["n"])
+        # recall: only the one fully-scored blocked row counts (1/2).
+        self.assertAlmostEqual(0.5, loc["recall"])
+        # false_alarm_share: only the two fully-scored clean rows count (1/2).
+        self.assertAlmostEqual(0.5, loc["false_alarm_share"])
+        # median_latency_s still uses every row that has a latency.
+        self.assertAlmostEqual(4.0, loc["median_latency_s"])
+
+    def test_non_bool_false_alarm_and_non_numeric_hits_are_excluded(self):
+        """Rows whose scoring fields have the wrong type are excluded from the
+        metric denominators rather than coerced (int 1 is not bool True)."""
+        rows = [
+            {"experiment_id": "x1", "model": "m", "blocked": False,
+             "answer": "A", "false_alarm": 1, "latency_s": 1.0},
+            {"experiment_id": "x2", "model": "m", "blocked": False,
+             "answer": "A", "false_alarm": True, "latency_s": 2.0},
+            {"experiment_id": "x3", "model": "m", "blocked": True,
+             "answer": "A", "hits": "2", "findings": 4, "latency_s": 3.0},
+            {"experiment_id": "x4", "model": "m", "blocked": True,
+             "answer": "A", "hits": 1, "findings": 2, "latency_s": 4.0},
+            {"experiment_id": "x5", "model": "m", "blocked": 1,
+             "answer": "A", "hits": 5, "findings": 5, "latency_s": 5.0},
+        ]
+        summary = prereview.summarize(rows)
+        m = summary["m"]
+        self.assertEqual(5, m["n"])
+        # Only x2 has a real boolean false_alarm: 1/1 = 1.0, not 2/2.
+        self.assertAlmostEqual(1.0, m["false_alarm_share"])
+        # Only x4 has numeric hits+findings: 1/2, not (1+5)/(2+5) or with "2".
+        self.assertAlmostEqual(0.5, m["recall"])
+
+    def test_summarize_is_deterministic_regardless_of_row_order(self):
+        """Re-running --summarize (or reading rows out of order after an
+        interrupted append) must give the same table: sums and medians do not
+        depend on input order."""
+        forward = prereview.summarize(SUMMARIZE_ROWS)
+        backward = prereview.summarize(list(reversed(SUMMARIZE_ROWS)))
+        shuffled = prereview.summarize(
+            [SUMMARIZE_ROWS[i] for i in (3, 0, 7, 1, 8, 2, 5, 4, 6)])
+        self.assertEqual(forward, backward)
+        self.assertEqual(forward, shuffled)
+        self.assertEqual(
+            prereview.summary_markdown(forward),
+            prereview.summary_markdown(shuffled),
+        )
+
+    def test_summarize_empty_and_non_dict_rows(self):
+        self.assertEqual({}, prereview.summarize([]))
+        self.assertEqual({}, prereview.summarize([None, "x", 42, []]))
+        # Rows without a string answer or with an error are ignored entirely.
+        rows = [
+            {"experiment_id": "e1", "model": "m", "blocked": False,
+             "false_alarm": True, "latency_s": 1.0},
+            {"experiment_id": "e2", "model": "m", "answer": None,
+             "blocked": False, "false_alarm": True},
+            {"experiment_id": "e3", "model": "m", "answer": "A", "error": "boom",
+             "blocked": False, "false_alarm": True},
+        ]
+        self.assertEqual({}, prereview.summarize(rows))
+
+    def test_summarize_all_legacy_rows_gives_none_rates(self):
+        """When every row is an incomplete legacy checkpoint, the rate
+        denominators are empty and the metrics are None (rendered as '-')."""
+        rows = [
+            {"experiment_id": "l1", "model": "local", "answer": "NONE", "seconds": 1.0},
+            {"experiment_id": "l2", "model": "local", "answer": "A", "seconds": 3.0},
+        ]
+        summary = prereview.summarize(rows)
+        loc = summary["local"]
+        self.assertEqual(2, loc["n"])
+        self.assertIsNone(loc["recall"])
+        self.assertIsNone(loc["false_alarm_share"])
+        self.assertAlmostEqual(2.0, loc["median_latency_s"])
+        self.assertIn("| local | 2 | - | - | 2.00 |",
+                      prereview.summary_markdown(summary))
+
 
 class SummarizeCliTest(unittest.TestCase):
     """#1188: --summarize prints the table over --out files with no model call."""
