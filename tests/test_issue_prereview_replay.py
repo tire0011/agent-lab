@@ -356,14 +356,35 @@ class SummaryMarkdownTest(unittest.TestCase):
 
 
 class SummarizeFlagTest(unittest.TestCase):
-    """#1200: ``--summarize PATH...`` prints the table and never builds a client."""
+    """#1200: ``--summarize PATH...`` prints the table and never builds a client.
+
+    Regression tests for the e84fd44e review blocks: records must not merge
+    by ``experiment_id`` alone (two models replayed over the same cases share
+    that id, so the later file used to overwrite the earlier model's rows),
+    and a missing path must be an error on stderr, not a silently empty table.
+    """
 
     def _write_jsonl(self, path, records):
         with open(path, "w", encoding="utf-8") as stream:
             for record in records:
                 stream.write(json.dumps(record) + "\n")
 
+    def _run_summarize(self, argv):
+        """main(argv) with every client/prompt entry point patched to fail."""
+        out, err = io.StringIO(), io.StringIO()
+        with unittest.mock.patch.object(replay_cli, "make_run_prompt") as make_mock, \
+                unittest.mock.patch.object(replay_cli, "run_prompt") as lane_mock, \
+                unittest.mock.patch.object(replay_cli, "run_local") as local_mock, \
+                unittest.mock.patch.object(mr, "chat") as chat_mock, \
+                unittest.mock.patch.object(replay_cli, "load_cases") as cases_mock, \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = replay_cli.main(argv)
+        for mock in (make_mock, lane_mock, local_mock, chat_mock, cases_mock):
+            mock.assert_not_called()
+        return code, out.getvalue(), err.getvalue()
+
     def test_main_summarize_prints_both_models_without_any_client(self):
+        """Two models over the SAME case ids: neither file may overwrite the other."""
         with tempfile.TemporaryDirectory() as tmp:
             f1 = str(Path(tmp) / "a.jsonl")
             f2 = str(Path(tmp) / "b.jsonl")
@@ -373,30 +394,29 @@ class SummarizeFlagTest(unittest.TestCase):
                 {"experiment_id": "e2", "model": "gemini-3.8-flash", "blocked": False,
                  "false_alarm": False, "latency_s": 4.0, "answer": "NONE"},
             ])
+            # Same experiment_ids as f1, other model: the e84fd44e block case.
             self._write_jsonl(f2, [
-                {"experiment_id": "e3", "model": "mistral-5-flash", "blocked": True,
+                {"experiment_id": "e1", "model": "mistral-5-flash", "blocked": True,
                  "hits": 0, "findings": 1, "latency_s": 1.0, "answer": "NONE"},
+                {"experiment_id": "e2", "model": "mistral-5-flash", "blocked": False,
+                 "false_alarm": True, "latency_s": 3.0, "answer": "(1) y.py: bad"},
             ])
-            out = io.StringIO()
-            with unittest.mock.patch.object(replay_cli, "make_run_prompt") as make_mock, \
-                    unittest.mock.patch.object(replay_cli, "run_prompt") as lane_mock, \
-                    unittest.mock.patch.object(replay_cli, "run_local") as local_mock, \
-                    unittest.mock.patch.object(mr, "chat") as chat_mock, \
-                    unittest.mock.patch.object(replay_cli, "load_cases") as cases_mock, \
-                    contextlib.redirect_stdout(out):
-                code = replay_cli.main(["--summarize", f1, f2])
+            code, text, err = self._run_summarize(["--summarize", f1, f2])
             self.assertEqual(replay_cli.EXIT_OK, code)
-            text = out.getvalue()
-            self.assertIn("gemini-3.8-flash", text)
-            self.assertIn("mistral-5-flash", text)
-            self.assertIn("false_alarm_share", text)
-            self.assertIn("median_latency_s", text)
-            # No run store opened, no prompt built, no model client constructed.
-            for mock in (make_mock, lane_mock, local_mock, chat_mock, cases_mock):
-                mock.assert_not_called()
+            self.assertEqual("", err)
+            lines = text.splitlines()
+            # Header, separator, one row per model (sorted by name).
+            self.assertEqual(4, len(lines))
+            self.assertIn("false_alarm_share", lines[0])
+            self.assertIn("median_latency_s", lines[0])
+            self.assertEqual(
+                "| gemini-3.8-flash | 2 | 2 | 0 | 0.500 | 0.000 | 3.000 |", lines[2])
+            self.assertEqual(
+                "| mistral-5-flash | 2 | 2 | 0 | 0.000 | 1.000 | 2.000 |", lines[3])
 
-    def test_later_file_wins_per_experiment_id(self):
-        """A resumed run's file layered over an earlier one must not double count."""
+    def test_later_file_wins_per_experiment_id_and_model(self):
+        """A resumed run's file layered over an earlier one of the SAME model
+        must not double count (the merge key is the (experiment_id, model) pair)."""
         with tempfile.TemporaryDirectory() as tmp:
             f1 = str(Path(tmp) / "a.jsonl")
             f2 = str(Path(tmp) / "b.jsonl")
@@ -410,12 +430,105 @@ class SummarizeFlagTest(unittest.TestCase):
                 {"experiment_id": "e2", "model": "m", "blocked": False,
                  "false_alarm": True, "answer": "(1) y.py: bad"},
             ])
-            out = io.StringIO()
-            with contextlib.redirect_stdout(out):
-                code = replay_cli.main(["--summarize", f1, f2])
+            code, text, _ = self._run_summarize(["--summarize", f1, f2])
             self.assertEqual(replay_cli.EXIT_OK, code)
             # e1 counted once (the later file's record), plus e2: n = 2.
-            self.assertIn("| m | 2 | 2 | 0 | 1.000 | 1.000 | - |", out.getvalue())
+            self.assertIn("| m | 2 | 2 | 0 | 1.000 | 1.000 | - |", text)
+
+    def test_missing_path_exits_error_without_table(self):
+        """A mistyped path is an error on stderr, never a header-only table."""
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = str(Path(tmp) / "typo.jsonl")
+            code, text, err = self._run_summarize(["--summarize", missing])
+            self.assertEqual(replay_cli.EXIT_ERROR, code)
+            self.assertEqual("", text)  # no table at all
+            self.assertIn("error:", err)
+            self.assertIn(missing, err)
+            self.assertIn("not found", err)
+
+    def test_missing_path_among_valid_ones_exits_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            good = str(Path(tmp) / "a.jsonl")
+            self._write_jsonl(good, [
+                {"experiment_id": "e1", "model": "m", "blocked": False,
+                 "false_alarm": False, "answer": "NONE"},
+            ])
+            missing = str(Path(tmp) / "gone.jsonl")
+            code, text, err = self._run_summarize(["--summarize", good, missing])
+            self.assertEqual(replay_cli.EXIT_ERROR, code)
+            self.assertEqual("", text)
+            self.assertIn(missing, err)
+
+    def test_directory_path_exits_error(self):
+        """A directory is not a readable JSONL file either."""
+        with tempfile.TemporaryDirectory() as tmp:
+            code, text, err = self._run_summarize(["--summarize", tmp])
+            self.assertEqual(replay_cli.EXIT_ERROR, code)
+            self.assertEqual("", text)
+            self.assertIn("not found", err)
+
+    def test_torn_and_invalid_lines_are_skipped_without_crashing(self):
+        """An interrupted run leaves a torn tail; error records and non-dict
+        lines are ignored; legacy rows without a model group under 'local'."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "torn.jsonl"
+            path.write_bytes(
+                b'{"experiment_id": "e1", "model": "m", "blocked": true, "hits": 1,'
+                b' "findings": 2, "latency_s": 2.0, "answer": "(1) x.py: bad"}\n'
+                b'not json at all\n'
+                b'null\n'
+                b'{"experiment_id": "e2", "error": "boom"}\n'
+                b'{"experiment_id": "e4", "blocked": false, "false_alarm": true,'
+                b' "answer": "NONE"}\n'
+                b'{"experiment_id": "e3", "model": "m", "blocked": tr'  # torn tail
+            )
+            code, text, err = self._run_summarize(["--summarize", str(path)])
+            self.assertEqual(replay_cli.EXIT_OK, code)
+            self.assertEqual("", err)
+            lines = text.splitlines()
+            self.assertEqual(4, len(lines))  # header, separator, local, m
+            self.assertEqual("| local | 1 | 1 | 0 | - | 1.000 | - |", lines[2])
+            self.assertEqual("| m | 1 | 1 | 0 | 0.500 | - | 2.000 |", lines[3])
+
+    def test_read_failure_exits_error_without_traceback(self):
+        """An IO error while reading (e.g. permissions) is a clean EXIT_ERROR."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "a.jsonl")
+            self._write_jsonl(path, [
+                {"experiment_id": "e1", "model": "m", "blocked": False,
+                 "false_alarm": False, "answer": "NONE"},
+            ])
+            out, err = io.StringIO(), io.StringIO()
+            with unittest.mock.patch.object(
+                    prereview, "load_completed",
+                    side_effect=PermissionError("denied")), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = replay_cli.main(["--summarize", path])
+            self.assertEqual(replay_cli.EXIT_ERROR, code)
+            self.assertEqual("", out.getvalue())
+            self.assertIn("error:", err.getvalue())
+            self.assertIn("denied", err.getvalue())
+
+    def test_rerun_on_same_files_is_idempotent(self):
+        """Running --summarize twice prints the same table both times."""
+        with tempfile.TemporaryDirectory() as tmp:
+            f1 = str(Path(tmp) / "a.jsonl")
+            f2 = str(Path(tmp) / "b.jsonl")
+            self._write_jsonl(f1, [
+                {"experiment_id": "e1", "model": "gemini-3.8-flash", "blocked": True,
+                 "hits": 1, "findings": 2, "latency_s": 2.0, "answer": "(1) x.py: bad"},
+            ])
+            self._write_jsonl(f2, [
+                {"experiment_id": "e1", "model": "mistral-5-flash", "blocked": True,
+                 "hits": 2, "findings": 2, "latency_s": 1.0, "answer": "(1) x.py: bad"},
+            ])
+            first = self._run_summarize(["--summarize", f1, f2])
+            second = self._run_summarize(["--summarize", f1, f2])
+            self.assertEqual(replay_cli.EXIT_OK, first[0])
+            self.assertEqual(first, second)
+            # The files are only read, never written.
+            self.assertEqual(1, len(Path(f1).read_text().splitlines()))
+            self.assertEqual(1, len(Path(f2).read_text().splitlines()))
 
 
 
