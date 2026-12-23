@@ -24,7 +24,8 @@ free-cost entries only). A missing free-tier key exits with a clear
 ``provider_unavailable`` message before any case runs; there is never a paid
 fallback. Each stored row carries ``provider``, ``model``, ``latency_s``, the
 hit/missed paid findings and a ``false_block`` flag (a blocking claim on a PR
-that merged without a follow-up).
+that merged without a follow-up; merged PRs whose review opened a ``Review
+follow-up for #N`` issue are marked ``followed_up`` and never count).
 
 It prints one JSON report: recall on the blocked diffs (share of paid findings
 the local answer caught), the false-alarm share on the clean diffs (any
@@ -51,7 +52,7 @@ import sqlite3
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -112,6 +113,9 @@ class ReplayCase:
     base: str
     reason: str
     blocked: bool
+    #: A merged case whose review opened a follow-up issue (#1170): a
+    #: blocking claim on it is not a false block.
+    followed_up: bool = False
 
 
 def connect_read_only(db_path: str) -> sqlite3.Connection:
@@ -183,6 +187,17 @@ def load_cases(db_path: str, limit: int) -> tuple[list[ReplayCase], list[ReplayC
                     LIMIT ?""",
                 (*MERGED_ADOPTION_STATUSES, limit),
             ).fetchall()
+        ]
+        followed = prereview.followed_up_issues(
+            row["goal"] for row in conn.execute(
+                """SELECT goal FROM experiments
+                   WHERE goal LIKE '%follow-up for #%'
+                      OR goal LIKE '%outside change from review of #%'"""
+            ).fetchall()
+        )
+        clean = [
+            replace(case, followed_up=True) if case.issue in followed else case
+            for case in clean
         ]
         return blocked, clean
     finally:
@@ -350,8 +365,10 @@ def replay(
             claims = prereview.local_claims(answer)
             entry["false_alarm"] = bool(claims)
             # #1170: a blocking claim on a PR that merged without a follow-up
-            # (the clean cases) is a false block.
-            entry["false_block"] = bool(claims)
+            # is a false block; a merge whose review opened a follow-up issue
+            # had real deferred findings, so a claim there is not.
+            entry["followed_up"] = case.followed_up
+            entry["false_block"] = bool(claims) and not case.followed_up
             entry["claims"] = [f"{f.path}: {f.text[:200]}" for f in claims]
 
     for case in (*blocked, *clean):
@@ -371,7 +388,7 @@ def replay(
             continue
         # Older checkpoints may contain just the answer or lack timing.
         required = (("hits", "findings", "hit_findings", "false_block")
-                    if case.blocked else ("false_alarm", "false_block"))
+                    if case.blocked else ("false_alarm", "false_block", "followed_up"))
         if any(key not in entry for key in required):
             score(case, entry, entry["answer"])
         group["answered"] += 1

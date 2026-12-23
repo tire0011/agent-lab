@@ -232,6 +232,25 @@ def append_case(path: str | Path, record: dict) -> None:
 # ---------------------------------------------------------------------------
 # #1170: per-provider summary of stored replay rows (pure, no IO).
 
+#: The issue titles the adoption opens for deferred review findings
+#: (modules/experiment_adoption_parts/github_pr._open_review_follow_ups).
+_FOLLOW_UP = re.compile(
+    r"(?:Review follow-up for|outside change from review of)\s+#(\d+)", re.IGNORECASE
+)
+
+
+def followed_up_issues(goals) -> set[str]:
+    """Issue numbers that got a review follow-up, from experiment goal texts.
+
+    A merged PR whose review deferred findings into a ``Review follow-up for
+    #N`` issue did not merge *without* a follow-up, so a blocking claim on it
+    is not a false block (#1170).
+    """
+    issues: set[str] = set()
+    for goal in goals or ():
+        issues.update(_FOLLOW_UP.findall(str(goal or "")))
+    return issues
+
 
 def _row_latency(row: dict) -> float | None:
     """The call latency of a stored row (``latency_s``, legacy ``seconds``)."""
@@ -298,7 +317,10 @@ def summarize(rows) -> dict[str, dict]:
                 group["hits"] += int(hits)
         elif "false_block" in row or "false_alarm" in row:
             group["merged"] += 1
-            if row.get("false_block") or row.get("false_alarm"):
+            # false_block wins: a claim on a followed-up merge is a false
+            # alarm but not a false block; pre-#1170 rows only have false_alarm.
+            flag = row["false_block"] if "false_block" in row else row.get("false_alarm")
+            if flag:
                 group["false_blocks"] += 1
     summary = {}
     for provider, group in groups.items():

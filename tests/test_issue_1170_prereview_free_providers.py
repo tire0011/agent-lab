@@ -19,6 +19,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import sqlite3
 import os
 import subprocess
 import sys
@@ -281,6 +282,24 @@ class SummarizeTest(unittest.TestCase):
         summary = prereview.summarize(rows)
         self.assertAlmostEqual(1 / 3, summary["gemini_free"]["false_block_rate"])
 
+    def test_false_block_wins_over_false_alarm(self):
+        """A followed-up merge: false alarm, but not a false block."""
+        rows = [
+            {"provider": "gemini_free", "latency_s": 1.0, "blocked": False,
+             "answer": CLAIM_ANSWER, "false_alarm": True, "false_block": False,
+             "followed_up": True},
+        ]
+        self.assertAlmostEqual(0.0, prereview.summarize(rows)["gemini_free"]["false_block_rate"])
+
+    def test_followed_up_issues_parses_follow_up_titles(self):
+        goals = [
+            "GitHub Issue #1176: Review follow-up for #1174\n\nbody",
+            "GitHub Issue #1200: decision or outside change from review of #1160",
+            "GitHub Issue #1170: Free-tier pre-review arm",
+            None,
+        ]
+        self.assertEqual({"1174", "1160"}, prereview.followed_up_issues(goals))
+
     def test_blocked_row_claim_is_not_a_false_block(self):
         rows = [
             {"provider": "gemini_free", "latency_s": 1.0, "blocked": True,
@@ -493,6 +512,27 @@ class ProviderReplayTest(unittest.TestCase):
         self.assertIn("| provider | n | recall | false_block_rate | median_latency_s |",
                       report["summary_markdown"])
         self.assertIn("| gemini_free |", report["summary_markdown"])
+
+    def test_merged_pr_with_review_follow_up_is_not_a_false_block(self):
+        """A claim on a merge whose review opened a follow-up issue is real."""
+        conn = sqlite3.connect(self.db)
+        _insert(conn, "exp-f1", goal="GitHub Issue #950: Review follow-up for #900",
+                issue=950, branch="", base="", status="adopted", reason="merged",
+                ended="2026-08-13T10:00:00+00:00")
+        conn.commit()
+        conn.close()
+        blocked, clean = replay_cli.load_cases(self.db, 5)
+        self.assertEqual({"900": True}, {c.issue: c.followed_up for c in clean})
+        report = replay_cli.replay(
+            blocked, clean, repo_root=self.repo,
+            run_prompt=self._fake_ask([], {"#900": CLAIM_ANSWER}),
+            provider="gemini_free",
+        )
+        clean_entry = next(c for c in report["cases"] if c["experiment_id"] == "exp-c1")
+        self.assertTrue(clean_entry["followed_up"])
+        self.assertTrue(clean_entry["false_alarm"])
+        self.assertFalse(clean_entry["false_block"])
+        self.assertAlmostEqual(0.0, report["summary"]["gemini_free"]["false_block_rate"])
 
     def test_provider_arm_gets_exactly_the_prompt_the_local_arm_gets(self):
         blocked, clean = replay_cli.load_cases(self.db, 5)
