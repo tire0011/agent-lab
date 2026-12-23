@@ -51,7 +51,11 @@ EU_RULE = (
     "Solve ONE open issue of a project listed there, best of all from the "
     'solvable tasks. Put the line "Target: owner/repo#123" alone on the first '
     "line of the body. It must be clearly described, small, and testable on a "
-    "CPU without special hardware, data or access. Vary the projects. The "
+    "CPU without special hardware, data or access. Judge by the issue texts "
+    "and comments quoted below, not by the title or by the report's label. "
+    "Skip an issue when somebody already offered to work on it, when the "
+    "maintainers have not settled what they want, or when its text is not "
+    "quoted. If none fits, choose kind 2. Vary the projects. The "
     "result is a patch the owner reviews and submits; nothing is posted there.\n"
     "2. Improve tire0011/ai-research-graph so it finds such issues better. "
     "This runs there, and Nexus merges it when its tests pass.\n"
@@ -60,7 +64,7 @@ EU_RULE = (
     "it. Nothing is posted anywhere else.\n\n"
 )
 EU_RESEARCH_REPO = "tire0011/ai-research-graph"
-_EU_CANDIDATE_CHARS = 9000
+_EU_CANDIDATE_CHARS = 20000
 
 _BODY_CHARS = 600
 _REASON_CHARS = 300
