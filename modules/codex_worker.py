@@ -176,7 +176,11 @@ class CodexWorker:
         max_output_bytes: int = _DEFAULT_MAX_OUTPUT_BYTES,
         db_path: str | None = None,
         model: str | None = None,
+        offline: bool = False,
     ) -> None:
+        # offline: workspace-write without network and without escalation, for
+        # work in other people's projects (modules/external_issue_runner).
+        self.offline = offline
         self.codex_bin = codex_bin
         self.max_output_bytes = max_output_bytes
         self._db_path = db_path
@@ -357,7 +361,10 @@ class CodexWorker:
         # --approve-for-me for workspace-write, only --sandbox otherwise. In
         # read-only mode writes are blocked outright; danger-full-access uses
         # --dangerously-bypass-approvals-and-sandbox only when explicitly requested.
-        if sandbox == "workspace-write":
+        if self.offline and sandbox == "workspace-write":
+            cmd += ["--sandbox", sandbox, "-c", 'approval_policy="never"',
+                    "-c", "sandbox_workspace_write.network_access=false"]
+        elif sandbox == "workspace-write":
             cmd.append("--approve-for-me")
         else:
             cmd += ["--sandbox", sandbox]

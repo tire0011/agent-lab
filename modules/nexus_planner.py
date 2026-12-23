@@ -45,17 +45,22 @@ IDLE_RULE = (
 EU_RULE = (
     'No open issue is workable right now, so "issue" is null. This time your '
     '"proposal" is NOT about yourself: make it one small, concrete step that '
-    "helps open European AI research, based on one candidate from EU RESEARCH "
-    "CANDIDATES below or on improving tire0011/ai-research-graph so it finds "
-    "such candidates better. In the body answer briefly, with source links: "
-    "what decision is pending, what already exists, the smallest useful next "
-    "action, and what would show the step is not worth it. The step runs as a "
-    "change in tire0011/ai-research-graph that Nexus merges when its tests "
-    "pass, so it must stay inside that repository: nothing is posted anywhere "
-    "else.\n\n"
+    "helps open European AI research. The goal is to speed it up by solving "
+    "small issues in many projects. Choose one of two kinds:\n"
+    "1. (preferred, unless EU RESEARCH CANDIDATES says one is already open) "
+    "Solve ONE open issue of a project listed there, best of all from the "
+    'solvable tasks. Put the line "Target: owner/repo#123" alone on the first '
+    "line of the body. It must be clearly described, small, and testable on a "
+    "CPU without special hardware, data or access. Vary the projects. The "
+    "result is a patch the owner reviews and submits; nothing is posted there.\n"
+    "2. Improve tire0011/ai-research-graph so it finds such issues better. "
+    "This runs there, and Nexus merges it when its tests pass.\n"
+    "In the body answer briefly: what is needed, what already exists, the "
+    "smallest useful next action, and what would show the step is not worth "
+    "it. Nothing is posted anywhere else.\n\n"
 )
 EU_RESEARCH_REPO = "tire0011/ai-research-graph"
-_EU_CANDIDATE_CHARS = 6000
+_EU_CANDIDATE_CHARS = 9000
 
 _BODY_CHARS = 600
 _REASON_CHARS = 300
