@@ -20,6 +20,8 @@ back:
   body's backticked file paths and function names, change items and explicit
   cap plus caller-passed history - pure, no model, no DB, not wired in yet
   (#1213);
+- :func:`backtest` backtests :func:`forecast_diff_lines` purely over
+  ``(experiment_id, ended_at, body, real_lines)`` rows (#1225);
 - :func:`backfill_diff_sizes` fills the numbers for older rows from branches
   that still exist.
 
@@ -511,6 +513,49 @@ def forecast_diff_lines(issue_body: Any, history: Iterable[tuple[Any, Any]]) -> 
     if cap is not None and cap < lines:
         return Forecast(cap, f"explicit cap of {cap} lines lowered the forecast of {lines} ({basis})")
     return Forecast(lines, basis)
+
+
+def backtest(rows: Iterable[tuple[Any, Any, Any, Any]], threshold: int = 300) -> dict[str, Any]:
+    """Backtest :func:`forecast_diff_lines` over finished experiments, purely (#1225).
+
+    *rows* are ``(experiment_id, ended_at, body, real_lines)`` tuples; they are
+    sorted by *ended_at* here, so the caller's order does not matter. Each row
+    is forecast from only the earlier rows - a row never sees its own or a
+    later row's history. An earlier row enters the history as
+    ``(backticked_files(body), real_lines)``: the files its own issue body
+    named are the only file information a pure row carries, and unreadable
+    ``real_lines`` values are skipped by :func:`forecast_diff_lines` itself.
+    ``above`` means strictly over *threshold*, like the pre-review guard.
+    Returns tp/fp/fn/tn, precision and recall (None when the denominator is 0)
+    and the median absolute error of the forecast vs the real lines.
+    No DB, no CLI, no model call.
+    """
+    ordered = sorted(rows, key=lambda row: row[1])
+    tp = fp = fn = tn = 0
+    errors: list[int] = []
+    for index, (_, _, body, real_lines) in enumerate(ordered):
+        history = [(backticked_files(other[2]), other[3]) for other in ordered[:index]]
+        forecast = forecast_diff_lines(body, history).lines
+        real = int(real_lines)
+        errors.append(abs(forecast - real))
+        if forecast > threshold:
+            if real > threshold:
+                tp += 1
+            else:
+                fp += 1
+        elif real > threshold:
+            fn += 1
+        else:
+            tn += 1
+    forecast_above, real_above = tp + fp, tp + fn
+    return {
+        "threshold": threshold,
+        "rows": len(ordered),
+        "tp": tp, "fp": fp, "fn": fn, "tn": tn,
+        "precision": tp / forecast_above if forecast_above else None,
+        "recall": tp / real_above if real_above else None,
+        "median_abs_error": median(errors) if errors else None,
+    }
 
 
 def review_diff_numstat_args(base_sha: str) -> list[str]:
