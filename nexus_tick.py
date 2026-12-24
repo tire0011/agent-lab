@@ -326,18 +326,19 @@ def _list_open_pull_requests(repo_root: str) -> list[dict]:
     return list(json.loads(proc.stdout or "[]"))
 
 
-def _close_stale_pull_request(repo_root: str, pr: int, issue: int, text: str) -> bool:
-    """Close *pr* only after confirming *issue* is closed; ``False`` otherwise."""
-    proc = subprocess.run(
-        ["gh", "issue", "view", str(issue), "--json", "state"],
-        cwd=repo_root, capture_output=True, text=True, timeout=60, check=False,
-    )
-    if proc.returncode != 0 or str(json.loads(proc.stdout or "{}").get("state")).upper() != "CLOSED":
-        return False
+def _close_stale_pull_request(repo_root: str, pr: int, issue: int, text: str, split: bool = False) -> bool:
+    """Close *pr* of a *split* issue, or after confirming *issue* is closed; ``False`` otherwise."""
+    if not split:
+        proc = subprocess.run(
+            ["gh", "issue", "view", str(issue), "--json", "state"],
+            cwd=repo_root, capture_output=True, text=True, timeout=60, check=False,
+        )
+        if proc.returncode != 0 or str(json.loads(proc.stdout or "{}").get("state")).upper() != "CLOSED":
+            return False
     # Like issues: comment first, then close; the branch is not deleted.
     _gh(repo_root, ["pr", "comment", str(pr), "--body", text])
     _gh(repo_root, ["pr", "close", str(pr)])
-    _events.append(f"Closed PR #{pr}: issue #{issue} is closed")
+    _events.append(f"Closed PR #{pr}: issue #{issue} is {'split' if split else 'closed'}")
     return True
 
 
@@ -545,7 +546,8 @@ def _build_service(args) -> NexusInitiativeService:
         issue_closer=lambda number, text: _close_issue(args.repo_root, number, text),
         proposal_releaser=lambda number, text: _release_proposal(args.repo_root, number, text),
         pr_lister=lambda: _list_open_pull_requests(args.repo_root),
-        stale_pr_closer=lambda pr, issue, text: _close_stale_pull_request(args.repo_root, pr, issue, text),
+        stale_pr_closer=lambda pr, issue, text, split: _close_stale_pull_request(
+            args.repo_root, pr, issue, text, split),
         proposal_counter=lambda: _count_open_proposals(args.repo_root),
         decision_lister=lambda: _owner_decisions(args.repo_root),
         diagnostics_client=_service_diagnostics,

@@ -416,7 +416,7 @@ class NexusInitiativeService:
         issue_closer: Callable[[int, str], None] | None = None,
         proposal_releaser: Callable[[int, str], None] | None = None,
         pr_lister: Callable[[], list[dict[str, Any]]] | None = None,
-        stale_pr_closer: Callable[[int, int, str], bool] | None = None,
+        stale_pr_closer: Callable[[int, int, str, bool], bool] | None = None,
         reflection_sweep: Callable[..., Any] | None = None,
         reflection_timeout_seconds: float | None = None,
         lessons_sweep: Callable[..., Any] | None = None,
@@ -2848,8 +2848,10 @@ class NexusInitiativeService:
                          update=True)
 
     def _close_stale_pull_requests(self, open_numbers: set[int]) -> None:
-        """Close open Nexus PRs (branch ``nexus/<issue>-...``) whose issue is closed.
+        """Close open Nexus PRs (branch ``nexus/<issue>-...``) whose issue is closed or split.
 
+        A split issue stays open until its parts are done, but they replace
+        its PR as soon as all of them exist.
         The open-issue list is capped, so a PR whose issue is missing from it
         is only a suspect: the closer confirms the issue is really closed
         before it touches the PR. The branch is kept.
@@ -2861,21 +2863,33 @@ class NexusInitiativeService:
         except Exception as exc:  # noqa: BLE001 - housekeeping must not stop the tick
             logger.warning("initiative: pull request lookup failed: %s", exc)
             return
+        split_into: dict[int, list[int]] = {}
+        for parent, (_tick_id, detail) in self._splits().items():
+            children = [int(n) for n in detail.get("children") or []]
+            if children and len(children) >= len(self._split_plan(detail) or children):
+                split_into[parent] = children
         closed = 0
         for pull in pulls:
             match = _NEXUS_BRANCH_RE.match(str(pull.get("headRefName") or ""))
             if match is None or pull.get("number") is None:
                 continue
             issue = int(match.group(1))
-            if issue in open_numbers:
+            children = split_into.get(issue)
+            if issue in open_numbers and not children:
                 continue
-            try:
-                done = self._stale_pr_closer(
-                    int(pull["number"]), issue,
+            if children:
+                text = (
+                    f"Issue #{issue} was split into {', '.join(f'#{n}' for n in children)}, which "
+                    "replace this pull request. Closed by Nexus; the branch is kept."
+                )
+            else:
+                text = (
                     f"Issue #{issue} is closed, so this pull request is no longer needed: its "
                     "work was finished elsewhere (split parts, a later attempt) or the issue "
-                    "was dropped. Closed by Nexus; the branch is kept.",
+                    "was dropped. Closed by Nexus; the branch is kept."
                 )
+            try:
+                done = self._stale_pr_closer(int(pull["number"]), issue, text, bool(children))
             except Exception as exc:  # noqa: BLE001 - tried again next tick
                 logger.warning("initiative: could not close PR #%s: %s", pull.get("number"), exc)
                 continue
