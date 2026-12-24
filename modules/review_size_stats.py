@@ -16,6 +16,9 @@ back:
   ``needs_review``;
 - :func:`split_guard_applies` is the planner-side rule: two review-blocked
   attempts that were both large are not retried a third time but split;
+- :func:`forecast_diff_lines` forecasts an issue's changed lines from the
+  body's backticked names, change items and explicit cap plus caller-passed
+  history - pure, no model, no DB, not wired in yet (#1213);
 - :func:`backfill_diff_sizes` fills the numbers for older rows from branches
   that still exist.
 
@@ -30,6 +33,7 @@ import sqlite3
 import subprocess
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from statistics import median
 from typing import Any, Iterable
 
 # Upper bounds (inclusive) of the changed-line buckets; the last is open.
@@ -330,6 +334,113 @@ def files_mentioned_in(files: Iterable[Any], *texts: Any) -> list[str]:
     if not mentioned:
         mentioned = [path for path in paths if os.path.basename(path) in haystack]
     return mentioned or paths
+
+
+@dataclass(frozen=True, slots=True)
+class Forecast:
+    """The forecast changed lines and which feature drove the number (#1213)."""
+
+    lines: int
+    basis: str
+
+
+# Fallback changed-lines estimate per change item when no earlier experiment
+# touched the named files (#1213).
+FORECAST_LINES_PER_ITEM = 60
+
+_BACKTICK_RE = re.compile(r"`([^`\n]+)`")
+_CHANGE_ITEM_RE = re.compile(r"^\s*(?:\d+[.)]|[-*+])\s+\S", re.MULTILINE)
+_CAP_RE = re.compile(
+    r"(?:at most|no more than|up to|kept to|limited to|capped at|cap of|"
+    r"max(?:imum)?(?: of)?|under|within|below|budget of|limit of|less than|fewer than)"
+    r"\s+(\d+)\s*[-\s]?lines?"
+    r"|(\d+)\s*[-\s]?lines?\s+(?:cap|limit|budget|max|maximum)",
+    re.IGNORECASE,
+)
+
+
+def backticked_names(issue_body: Any) -> list[str]:
+    """The distinct backticked file paths and function names of a body (#1213)."""
+    names: list[str] = []
+    for match in _BACKTICK_RE.finditer(str(issue_body or "")):
+        name = match.group(1).strip()
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+def count_change_items(issue_body: Any) -> int:
+    """The number of numbered or bulleted lines in a body (#1213)."""
+    return len(_CHANGE_ITEM_RE.findall(str(issue_body or "")))
+
+
+def explicit_line_cap(issue_body: Any) -> int | None:
+    """The explicit line cap of a body ('at most N lines', 'kept to N lines'), if any (#1213)."""
+    match = _CAP_RE.search(str(issue_body or ""))
+    if not match:
+        return None
+    return int(match.group(1) or match.group(2))
+
+
+def _touches_named_file(files: Any, names: list[str]) -> bool:
+    """True when a history entry's files overlap the backticked names (#1213).
+
+    Full paths win, then basenames - the same matching :func:`files_mentioned_in`
+    uses, so `review_size_stats.py` matches ``modules/review_size_stats.py``.
+    """
+    if isinstance(files, str):
+        files = [files]
+    name_set = set(names)
+    for path in files or []:
+        path = str(path).strip()
+        if path and (path in name_set or os.path.basename(path) in name_set):
+            return True
+    return False
+
+
+def forecast_diff_lines(issue_body: Any, history: Iterable[tuple[Any, Any]]) -> Forecast:
+    """Forecast an issue's changed lines, deterministically (#1213, part A of #1184).
+
+    Pure: no model call and no DB - *history* is the caller's plain list of
+    ``(files, lines)`` tuples. The number is driven by, in order:
+
+    - the median changed lines of the history entries that touched a file
+      named in backticks in the body;
+    - failing that, a per-item estimate: the change-item count (numbered or
+      bulleted lines) times :data:`FORECAST_LINES_PER_ITEM`, floored at one
+      item;
+    - an explicit cap ("at most N lines", "tests kept to N lines") lowers
+      either number to N.
+
+    ``basis`` says which feature drove the number. Not wired in anywhere yet.
+    """
+    body = str(issue_body or "")
+    names = backticked_names(body)
+    matching: list[int] = []
+    for files, lines in history or []:
+        try:
+            value = int(lines)
+        except (TypeError, ValueError):
+            continue
+        if _touches_named_file(files, names):
+            matching.append(value)
+    if matching:
+        lines = int(median(matching))
+        basis = (
+            f"history median of {len(matching)} earlier experiment(s) "
+            f"that touched the same named files"
+        )
+    else:
+        items = count_change_items(body)
+        lines = max(items, 1) * FORECAST_LINES_PER_ITEM
+        basis = (
+            f"per-item estimate: {items} change item(s) x {FORECAST_LINES_PER_ITEM} lines"
+            f" (minimum one item; no earlier experiment touched the named files)"
+        )
+    cap = explicit_line_cap(body)
+    if cap is not None and cap < lines:
+        return Forecast(cap, f"explicit cap of {cap} lines lowered the forecast of {lines} ({basis})")
+    return Forecast(lines, basis)
 
 
 def review_diff_numstat_args(base_sha: str) -> list[str]:
