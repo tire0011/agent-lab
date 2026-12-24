@@ -69,8 +69,7 @@ def test_code_changes_refused_byte_identical(repo, search, replacement):
 
 
 def test_test_file_trim_rejected_although_harmless(repo):
-    """Owner rule: even a comment-only cut in a test file (all tests would stay
-    green) is refused, and the fingerprint proves nothing protected changed."""
+    """Owner rule: even a harmless comment cut in a test file is refused."""
     fingerprint = protected_fingerprint(str(repo))
     ok, detail = apply_trim(str(repo), _block("tests/test_f.py", "# c\n"), ["tests/test_f.py"])
     assert not ok and "protected" in detail
@@ -81,9 +80,11 @@ def test_test_file_trim_rejected_although_harmless(repo):
 
 def test_protected_paths():
     for path in ("tests/test_x.py", "test/helper.py", "pkg/conftest.py", "pytest.ini",
-                 "pyproject.toml", "pkg/foo_test.py", "./tests/x.py"):
+                 "pyproject.toml", "pkg/foo_test.py", "./tests/x.py",
+                 "testing/x.py", "pkg/test_utils/x.py"):
         assert diff_trim.is_protected_path(path), path
     assert not diff_trim.is_protected_path("modules/contest.py")
+    assert not diff_trim.is_protected_path("modules/latest.py")
 
 
 def test_garbage_and_partial_invalid_write_nothing(repo):
@@ -146,3 +147,20 @@ def test_write_crash_restores_or_raises(repo, monkeypatch):
     calls[:] = ["x", "x"]  # next write (f.py) succeeds, g.py fails, restore of f.py fails
     with pytest.raises(diff_trim.TrimRestoreError):
         apply_trim(str(repo), out, ["f.py", "g.py"])
+
+
+def test_interrupt_mid_write_restores_and_reraises(repo, monkeypatch):
+    out = _block("f.py", "    # why\n") + _block("g.py", "# g\n")
+    before = {p: (repo / p).read_bytes() for p in ("f.py", "g.py")}
+    real, calls = Path.write_bytes, []
+
+    def interrupted(self, data):
+        calls.append(self.name)
+        if len(calls) == 2:
+            raise KeyboardInterrupt
+        return real(self, data)
+
+    monkeypatch.setattr(Path, "write_bytes", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        apply_trim(str(repo), out, ["f.py", "g.py"])
+    assert {p: (repo / p).read_bytes() for p in before} == before

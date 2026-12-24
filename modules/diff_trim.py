@@ -1,11 +1,6 @@
-"""Near-miss diff trim (#1209), part 1: prompt and safe apply.
-
-Owner rule (2026-12-23) is enforced in code, not only in the prompt: test files
-and test configuration are off limits, and a trimmed Python file must have the
-same AST as before once docstrings are ignored. So only comments, blank lines,
-docstrings and reformatting can go; no check, validation, logging or error
-handling can be cut or weakened. Nothing is written unless every block passes.
-"""
+"""Near-miss diff trim (#1209), part 1: prompt and safe apply. The owner rule
+(2026-12-23) is enforced in code: test files/config are off limits and a trimmed
+.py file must keep its AST minus docstrings, so no check can be cut."""
 
 from __future__ import annotations
 
@@ -22,7 +17,7 @@ _ROOT_CONFIGS = {"pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml",
 
 
 class TrimRestoreError(RuntimeError):
-    """A failed trim could not restore the original bytes; the worktree needs recovery."""
+    """A failed trim could not restore the original bytes."""
 
 
 def is_protected_path(path: str) -> bool:
@@ -30,7 +25,7 @@ def is_protected_path(path: str) -> bool:
     p = path.replace("\\", "/").lower().lstrip("./")
     name, parts = p.rsplit("/", 1)[-1], p.split("/")
     return (name.startswith("test_") or "_test." in name or name == "conftest.py"
-            or "test" in parts or "tests" in parts or name in _ROOT_CONFIGS)
+            or any(part.startswith("test") for part in parts[:-1]) or name in _ROOT_CONFIGS)
 
 
 def protected_fingerprint(worktree: str) -> dict[str, str]:
@@ -74,9 +69,8 @@ def _code_shape(source: str) -> str:
 
 def apply_trim(worktree: str, model_output: str, eligible: Iterable[str]) -> tuple[bool, str]:
     """Apply SEARCH/REPLACE blocks; (ok, detail). On any refusal nothing is written.
-    Targets must be existing, non-protected ``.py`` files of the original diff
-    (*eligible*) inside the worktree, with no symlink anywhere on the path; an
-    empty SEARCH is refused; each SEARCH must match exactly once."""
+    Targets: existing, non-protected, symlink-free ``.py`` files in *eligible*
+    (the original diff); SEARCH must be non-empty and match exactly once."""
     root = Path(worktree).resolve()
     eligible = set(eligible)
     try:
@@ -109,7 +103,7 @@ def apply_trim(worktree: str, model_output: str, eligible: Iterable[str]) -> tup
         for path, text in after.items():
             written.append(path)
             (root / path).write_bytes(text.encode("utf-8"))
-    except Exception as exc:
+    except BaseException as exc:  # interrupts too: never leave a half-applied trim
         for path in written:
             try:
                 (root / path).write_bytes(before[path])
@@ -118,5 +112,7 @@ def apply_trim(worktree: str, model_output: str, eligible: Iterable[str]) -> tup
                 restored = False
             if not restored:
                 raise TrimRestoreError(f"could not restore {path} after failed trim") from exc
+        if not isinstance(exc, Exception):
+            raise
         return False, f"write failed, original restored: {exc}"
     return True, f"applied {len(blocks)} block(s) to {len(after)} file(s)"
