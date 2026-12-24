@@ -98,6 +98,29 @@ class VerificationNumstatTests(unittest.TestCase):
         # The real index stays untouched: the size is measured in a throwaway index.
         self.assertIn("?? new.py", git(self.repo, "status", "--short"))
 
+    def test_a_retry_counts_only_its_difference_to_main(self):
+        # First attempt: 40 lines on a branch; main moves on by 50 lines.
+        main = git(self.repo, "rev-parse", "--abbrev-ref", "HEAD").strip()
+        git(self.repo, "checkout", "-q", "-b", "work")
+        Path(self.repo, "old.py").write_text("x = 1\n" * 40)
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "first attempt")
+        first_attempt = git(self.repo, "rev-parse", "HEAD").strip()
+        git(self.repo, "checkout", "-q", main)
+        Path(self.repo, "main.py").write_text("y = 1\n" * 50)
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "main moves on")
+        git(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        # Retry: starts on the first attempt, merges main, drops most of old.py.
+        git(self.repo, "checkout", "-q", "work")
+        git(self.repo, "merge", "-q", "--no-edit", main)
+        Path(self.repo, "old.py").write_text("x = 1\n" * 5)
+
+        size, files = self._measure(first_attempt)
+
+        self.assertEqual((size.files, size.added, size.removed), (1, 5, 0))
+        self.assertEqual(files, [("old.py", 5, 0)])
+
     def test_an_unknown_base_gives_no_size(self):
         self.assertIsNone(self._measure("0" * 40))
 

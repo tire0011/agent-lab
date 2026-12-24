@@ -1461,6 +1461,10 @@ class VerificationMixin:
     ) -> tuple[DiffSize, list[tuple[str, int, int]]] | None:
         """``git diff --numstat <base>`` of the staged worktree (#821); free.
 
+        The base is where the branch left ``origin/main``, like the diff the
+        paid reviewer sees. A retry starts on the previous attempt's commit, so
+        its own start commit would count merged main changes and undone lines.
+
         Staged in a throwaway index like :meth:`_verification_diff`, so new
         files count too. Returns ``(size, per-file rows)`` (#1207). ``None``
         (stored as NULL) when it cannot be measured; the size never changes a verdict.
@@ -1476,6 +1480,9 @@ class VerificationMixin:
                         args, cwd=worktree_path, env=index_env, elog=elog, phase="verifying",
                     )
 
+                fork = git(["merge-base", "refs/remotes/origin/main", "HEAD"])
+                if fork.returncode == 0 and fork.stdout.strip():
+                    base = fork.stdout.strip()
                 git(["read-tree", "HEAD"]).check_returncode()
                 git(["add", "-A"]).check_returncode()
                 proc = git(["diff", "--cached", "--numstat", "--no-color", base])
