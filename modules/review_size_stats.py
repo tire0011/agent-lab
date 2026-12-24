@@ -28,6 +28,7 @@ Nothing here writes to GitHub.
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import sqlite3
@@ -355,6 +356,9 @@ _BACKTICK_RE = re.compile(r"`([^`\n]+)`")
 _FUNC_SPAN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(.*\))?$")
 # A bare file name whose extension starts with a letter (`x.py`, not `3.14`).
 _FILE_SPAN_RE = re.compile(r"^[A-Za-z0-9_.\-]+\.[A-Za-z][A-Za-z0-9]*$")
+# A separator span that starts like a real path (`/x`, `./x`, `../x`, `~/x`,
+# `C:\x`); bare words joined by a separator, like `and/or`, are prose (#1219).
+_PATH_ANCHOR_RE = re.compile(r"^(?:[A-Za-z]:[\\/]|[/~.])")
 # Numbered or bulleted change items; horizontal whitespace only, so an empty
 # marker never borrows the next line's content (#1213 review fix).
 _CHANGE_ITEM_RE = re.compile(r"^[ \t]*(?:\d+[.)]|[-*+])[ \t]+\S", re.MULTILINE)
@@ -372,13 +376,21 @@ def _classify_span(span: str) -> tuple[str, str] | None:
 
     Only actual file paths and function names count: commands, quoted
     literals, numbers and flags are excluded, and `foo`, `foo()` and `foo(x)`
-    normalize to the one function name `foo` (#1213 review fix).
+    normalize to the one function name `foo` (#1213 review fix). A span with
+    a path separator is a path only when a component looks like a file name
+    (`modules/x.py`) or the span is anchored (`/x`, `./x`, `C:\\x`), so
+    prose like `and/or` or `input/output` is not a path (#1219).
     """
     span = span.strip()
     if not span:
         return None
     if "/" in span or "\\" in span:
-        return None if any(ch.isspace() for ch in span) else ("file", span)
+        if any(ch.isspace() for ch in span):
+            return None
+        parts = [part for part in re.split(r"[/\\]", span) if part]
+        if _PATH_ANCHOR_RE.match(span) or any(_FILE_SPAN_RE.match(part) for part in parts):
+            return ("file", span)
+        return None
     match = _FUNC_SPAN_RE.match(span)
     if match:
         return ("function", match.group(1))
@@ -458,7 +470,8 @@ def forecast_diff_lines(issue_body: Any, history: Iterable[tuple[Any, Any]]) -> 
     ``(files, lines)`` tuples. The number is driven by, in order:
 
     - the median changed lines of the history entries that touched a file
-      path named in backticks in the body (function names never match);
+      path named in backticks in the body (function names never match),
+      rounded half up so a .5 median is not truncated down (#1219);
     - failing that, a per-item estimate: the change-item count (numbered or
       bulleted lines) times :data:`FORECAST_LINES_PER_ITEM`, floored at one
       item;
@@ -479,7 +492,10 @@ def forecast_diff_lines(issue_body: Any, history: Iterable[tuple[Any, Any]]) -> 
         if _touches_named_file(files, named_files):
             matching.append(value)
     if matching:
-        lines = int(median(matching))
+        # Round half up, not int() truncation: an even-count median ending in
+        # .5 goes to the nearest integer instead of deterministically down
+        # (#1219).
+        lines = math.floor(median(matching) + 0.5)
         basis = (
             f"history median of {len(matching)} earlier experiment(s) "
             f"that touched the same named files"
