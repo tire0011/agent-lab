@@ -747,3 +747,16 @@ def backfill_diff_sizes(db: Any, repo_root: str) -> dict[str, int]:
         if owned:
             conn.close()
     return {"filled": filled, "missing": missing, "skipped": skipped}
+
+
+def is_near_miss(lines: int, threshold: int, factor: float | None = None) -> bool:
+    """True when *lines* lands just over *threshold* - a near miss (#1241).
+
+    Factor from ``NEXUS_NEAR_MISS_FACTOR`` (default 1.5); 0 or invalid off.
+    """
+    if factor is None:
+        try:
+            factor = float(os.getenv("NEXUS_NEAR_MISS_FACTOR", "1.5"))
+        except ValueError:
+            factor = 0.0
+    return factor > 0 and threshold > 0 and threshold < lines <= threshold * factor
