@@ -250,20 +250,6 @@ def pre_review_max_diff_lines() -> int:
         return split_diff_lines()
 
 
-# Near-miss salvage (#1209, #1241): within this factor over the threshold a diff gets a free trim pass; 0 turns it off.
-NEAR_MISS_FACTOR_ENV = "NEXUS_NEAR_MISS_FACTOR"
-
-
-def is_near_miss(lines: int, threshold: int, factor: float | None = None) -> bool:
-    """Over *threshold* but within *factor* x it; 0 (arg or env) turns it off."""
-    if factor is None:
-        try:
-            factor = float(os.environ.get(NEAR_MISS_FACTOR_ENV) or 1.5)
-        except ValueError:
-            factor = 1.5
-    return threshold > 0 and factor > 0 and threshold < lines <= threshold * factor
-
-
 def top_files_summary(files: Iterable[tuple[str, int, int]], limit: int = 5) -> str:
     """The biggest files of a diff as ``path:+added/-removed`` (#1207).
 
@@ -761,3 +747,12 @@ def backfill_diff_sizes(db: Any, repo_root: str) -> dict[str, int]:
         if owned:
             conn.close()
     return {"filled": filled, "missing": missing, "skipped": skipped}
+
+
+def is_near_miss(lines: int, threshold: int, factor: float | None = None) -> bool:
+    if factor is None:
+        try:
+            factor = float(os.getenv("NEXUS_NEAR_MISS_FACTOR", "1.5"))
+        except ValueError:
+            factor = 1.5
+    return threshold > 0 and threshold < lines <= threshold * factor
