@@ -2257,6 +2257,11 @@ class NexusInitiativeService:
         found = list(self._integration_candidates()) if self.adoption_service is not None else []
         if self.controller is not None:
             issues = self._issue_candidates(record_skips=record_skips)
+            if _gate_preflight_enabled():
+                # 2026-12-24: the one review retry was blocked by a preflight
+                # and hid seven workable issues all night. Judge the blocked
+                # ones only when nothing else is left.
+                issues = self._without_preflight_blocked(issues) or issues
             retries = [c for c in issues if c.reason == REVIEW_RETRY_REASON]
             if retries:
                 # Review findings go straight back to the coder, before new work.
@@ -2937,7 +2942,9 @@ class NexusInitiativeService:
                 if _FRESH_ADOPTION in c.reason and not self._adoption_dispatched_before(c.ref)
             ]
             if self.controller:
-                found += [c for c in self._issue_candidates() if c.reason == REVIEW_RETRY_REASON]
+                retries = [c for c in self._issue_candidates() if c.reason == REVIEW_RETRY_REASON]
+                # A blocked retry must not use up the tick of an extra start.
+                found += self._without_preflight_blocked(retries) if _gate_preflight_enabled() else retries
             if not found and self.controller:
                 # Provider-specific extra budget (mailbox ``extra_budget_<provider>``):
                 # new work that is pinned to that provider.
