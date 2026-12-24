@@ -292,9 +292,12 @@ def is_pre_review_size_stop(*reasons: Any) -> bool:
 
 
 def prior_code_note(branch: Any, pr_number: Any, files: Iterable[Any]) -> str:
-    """The split-part note pointing at a size-stopped attempt's code (#1216).
+    """The split-part note pointing at a size-stopped attempt's code (#1216, #1230).
 
     Pure formatting; empty without a branch. Unknown PR or paths are omitted.
+    The branch is a read-only reference (#1230): the note must not read as a
+    branch directive, so it names no "on ... branch" phrase and tells the part
+    to work on a fresh branch from main and copy only the needed hunks.
     """
     branch = str(branch or "").strip()
     if not branch:
@@ -306,9 +309,9 @@ def prior_code_note(branch: Any, pr_number: Any, files: Iterable[Any]) -> str:
     paths = [str(path).strip() for path in files if str(path or "").strip()]
     scoped = f" -- {' '.join(paths)}" if paths else ""
     return (
-        f"**Earlier attempt's code (stopped only on size):** branch `{branch}`{pr}. "
-        f"Start from it: `git diff origin/main...origin/{branch}{scoped}`, "
-        f"keep only what this part asks for, and cut the rest."
+        f"**Earlier attempt's code (size stop only), read-only ref `{branch}`{pr}. "
+        f"Work on a fresh branch from main; copy only the needed hunks. "
+        f"See the earlier diff: `git diff origin/main...origin/{branch}{scoped}`."
     )
 
 
