@@ -88,9 +88,13 @@ class VerificationNumstatTests(unittest.TestCase):
         Path(self.repo, "logo.bin").write_bytes(b"\x00\x09\x09\x09")  # uncommitted binary
         Path(self.repo, "new.py").write_text("x = 1\ny = 2\n")  # untracked
 
-        size = self._measure(self.base)
+        measured = self._measure(self.base)
+        size, files = measured
 
         self.assertEqual((size.files, size.added, size.removed), (3, 4, 1))
+        # #1207: the per-file rows decompose the summed size.
+        self.assertEqual(sum(a for _, a, _ in files), size.added)
+        self.assertEqual(sum(r for _, _, r in files), size.removed)
         # The real index stays untouched: the size is measured in a throwaway index.
         self.assertIn("?? new.py", git(self.repo, "status", "--short"))
 

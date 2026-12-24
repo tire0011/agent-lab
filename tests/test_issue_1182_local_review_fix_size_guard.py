@@ -35,6 +35,8 @@ def test_over_threshold_repair_stops_before_publish_and_paid_review(retry, monke
     call = retry.adoption._set_status.call_args
     assert call.args[1] == "failed"
     assert call.kwargs["reason"].startswith("diff_too_large:")
+    # #1207: the reason names the biggest files so the planner splits along them.
+    assert "[biggest: other.py:+6/-1, values.py:+6/-1]" in call.kwargs["reason"]
     progress = retry.adoption._report_issue_progress.call_args
     assert progress.args[1] == "needs_review"
     assert "diff_too_large:" in progress.args[2]
