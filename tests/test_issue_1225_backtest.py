@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import unittest
 from datetime import datetime, timezone
+from unittest import mock
 
 from modules import review_size_stats as rss
 
@@ -40,6 +41,13 @@ class BacktestTest(unittest.TestCase):
         self.assertEqual(report["median_abs_error"], 295.0)  # of 40, 700, 10, 550
         # The caller's order must not matter: sorted by ended_at inside.
         self.assertEqual(rss.backtest(list(reversed(ROWS))), report)
+        # Direct check: each row's history is exactly the earlier rows' lines.
+        seen: list[list[int]] = []
+        real = rss.forecast_diff_lines
+        with mock.patch.object(rss, "forecast_diff_lines",
+                               side_effect=lambda b, h: seen.append([x[1] for x in h]) or real(b, h)):
+            rss.backtest(ROWS)
+        self.assertEqual(seen, [[], [100], [100, 800], [100, 800, 350]])
 
     def test_empty_rows_have_none_ratios(self) -> None:
         report = rss.backtest([])
