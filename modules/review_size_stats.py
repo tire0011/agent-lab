@@ -250,6 +250,23 @@ def pre_review_max_diff_lines() -> int:
         return split_diff_lines()
 
 
+# Near-miss salvage (#1209, #1241): a diff at most this factor over the
+# threshold gets a free local trim pass before the split stop. 0 turns it off.
+NEAR_MISS_FACTOR_ENV = "NEXUS_NEAR_MISS_FACTOR"
+
+
+def is_near_miss(lines: int, threshold: int, factor: float | None = None) -> bool:
+    """Over *threshold* but within *factor* x it (#1209); factor 0 turns the
+    feature off. *factor* defaults to ``NEXUS_NEAR_MISS_FACTOR`` (default 1.5);
+    an invalid value falls back to the default."""
+    if factor is None:
+        try:
+            factor = float(os.environ.get(NEAR_MISS_FACTOR_ENV, "").strip() or 1.5)
+        except ValueError:
+            factor = 1.5
+    return threshold > 0 and factor > 0 and threshold < lines <= threshold * factor
+
+
 def top_files_summary(files: Iterable[tuple[str, int, int]], limit: int = 5) -> str:
     """The biggest files of a diff as ``path:+added/-removed`` (#1207).
 
