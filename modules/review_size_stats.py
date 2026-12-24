@@ -8,6 +8,9 @@ back:
 - :func:`parse_numstat_files` keeps the per-file rows, and
   :func:`top_files_summary` renders the biggest ones into the pre-review
   ``diff_too_large`` reason (#1207);
+- :func:`prior_code_note` renders the split-part note that points at a
+  size-stopped attempt's branch, with :func:`stop_reason_files` and
+  :func:`files_mentioned_in` picking each part's paths (#1216);
 - :func:`size_vs_verdict` groups finished experiments by changed lines and
   reports, per bucket, how many merged, were blocked by the review or ended
   ``needs_review``;
@@ -22,6 +25,7 @@ Nothing here writes to GitHub.
 from __future__ import annotations
 
 import os
+import re
 import sqlite3
 import subprocess
 from dataclasses import dataclass
@@ -279,6 +283,53 @@ PRE_REVIEW_MEASURE_ATTEMPTS = 2
 def is_pre_review_size_stop(*reasons: Any) -> bool:
     """True when any of *reasons* is a pre-review ``diff_too_large`` stop."""
     return any(str(reason or "").startswith(PRE_REVIEW_TOO_LARGE_PREFIX) for reason in reasons)
+
+
+def prior_code_note(branch: Any, pr_number: Any, files: Iterable[Any]) -> str:
+    """The split-part note pointing at a size-stopped attempt's code (#1216).
+
+    Pure formatting; empty without a branch. Unknown PR or paths are omitted.
+    """
+    branch = str(branch or "").strip()
+    if not branch:
+        return ""
+    try:
+        pr = f", PR #{int(pr_number)}" if pr_number is not None and str(pr_number).strip() else ""
+    except (TypeError, ValueError):
+        pr = ""
+    paths = [str(path).strip() for path in files if str(path or "").strip()]
+    scoped = f" -- {' '.join(paths)}" if paths else ""
+    return (
+        f"**Earlier attempt's code (stopped only on size):** branch `{branch}`{pr}. "
+        f"Start from it: `git diff origin/main...origin/{branch}{scoped}`, "
+        f"keep only what this part asks for, and cut the rest."
+    )
+
+
+def stop_reason_files(reason: Any) -> list[str]:
+    """The paths a size-stop reason names: ``[biggest: a.py:+3/-1]`` -> ``["a.py"]`` (#1216)."""
+    match = re.search(r"\[biggest:\s*([^\]]*)\]", str(reason or ""))
+    if not match:
+        return []
+    paths: list[str] = []
+    for item in match.group(1).split(","):
+        path = item.strip().rsplit(":+", 1)[0].strip()
+        if path and not path.startswith("(") and path not in paths:
+            paths.append(path)
+    return paths
+
+
+def files_mentioned_in(files: Iterable[Any], *texts: Any) -> list[str]:
+    """The paths of *files* that *texts* mention, or all of them when none do (#1216).
+
+    Full paths win over basename mentions; a part naming nothing keeps all.
+    """
+    paths = [str(path).strip() for path in files if str(path or "").strip()]
+    haystack = " ".join(str(text or "") for text in texts)
+    mentioned = [path for path in paths if path in haystack]
+    if not mentioned:
+        mentioned = [path for path in paths if os.path.basename(path) in haystack]
+    return mentioned or paths
 
 
 def review_diff_numstat_args(base_sha: str) -> list[str]:

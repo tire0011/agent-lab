@@ -425,6 +425,10 @@ class NexusInitiativeService:
         # 'simpler design' note from the free local model, or None. Best
         # effort: the split runs without the note when the call fails.
         split_note_writer: Callable[[int, str, str], str | None] | None = None,
+        # #1216: (branch) -> True when the branch still exists on origin; a
+        # split part gets the prior-code note only then. Default: git
+        # ls-remote; a failed probe means no note.
+        origin_branch_probe: Callable[[str], bool] | None = None,
     ) -> None:
         self.db_path = str(db_path)
         self.experiment_service = experiment_service
@@ -448,6 +452,9 @@ class NexusInitiativeService:
         # issue is not asked again on every tick).
         self._split_note_writer = split_note_writer
         self._split_notes: dict[tuple[int, str, str, str], str] = {}
+        # #1216: how a split checks that a size-stopped attempt's branch
+        # still exists on origin before its parts point at that code.
+        self._origin_branch_probe = origin_branch_probe
         # Open Nexus PRs whose issue is closed (split parts done, owner closed
         # it) are closed too, so finished work does not leave PRs behind.
         self._pr_lister = pr_lister
@@ -2595,6 +2602,115 @@ class NexusInitiativeService:
             logger.info("initiative: not splitting #%s: %s", parent, verdict.reason)
         return verdict.allowed
 
+    def _last_size_stop(self, parent: int) -> tuple[str, int | None, list[str]] | None:
+        """#1216: (branch, PR, files) when the parent's last end was a size stop.
+
+        The newest ended experiment linked to *parent* must show a pre-review
+        ``diff_too_large`` stop (experiment error or adoption reason, #1178)
+        and name a branch; the files are the paths its reason lists (#1207).
+        """
+        newest: tuple[str, sqlite3.Row] | None = None
+        for table in ("github_experiment_links", "github_work_links"):
+            try:
+                rows = self._conn.execute(
+                    f"""
+                    SELECT l.experiment_id AS experiment_id, e.error AS error,
+                           e.ended_at AS ended_at, e.created_at AS created_at,
+                           a.status AS adoption_status, a.reason AS adoption_reason
+                    FROM {table} l JOIN experiments e ON e.id = l.experiment_id
+                    LEFT JOIN experiment_adoptions a ON a.experiment_id = l.experiment_id
+                    WHERE l.issue_number = ? AND e.ended_at IS NOT NULL
+                    """,
+                    (parent,),
+                ).fetchall()
+            except sqlite3.OperationalError:
+                continue
+            for row in rows:
+                key = str(row["ended_at"] or row["created_at"] or "")
+                if newest is None or key > newest[0]:
+                    newest = (key, row)
+        if newest is None:
+            return None
+        row = newest[1]
+        # The verification-stage stop sets the experiment error; the stop right
+        # before the paid review sets the adoption reason (#1178).
+        adoption = str(row["adoption_reason"] or "")
+        if str(row["adoption_status"] or "") in ("adopted", "succeeded"):
+            adoption = ""
+        stops = [r for r in (str(row["error"] or ""), adoption)
+                 if review_size_stats.is_pre_review_size_stop(r)]
+        if not stops:
+            return None
+        files = list(dict.fromkeys(
+            path for stop in stops for path in review_size_stats.stop_reason_files(stop)))
+        branch, pr_number = self._experiment_branch(str(row["experiment_id"]))
+        if not branch:
+            return None
+        return branch, pr_number, files
+
+    def _experiment_branch(self, experiment_id: str) -> tuple[str, int | None]:
+        """#1216: the branch and PR number recorded for an experiment, if any."""
+        branch = ""
+        pr_number: int | None = None
+        for table in ("github_experiment_links", "github_work_links"):
+            try:
+                row = self._conn.execute(
+                    f"SELECT branch_name, pr_number FROM {table} WHERE experiment_id = ?",
+                    (experiment_id,),
+                ).fetchone()
+            except sqlite3.OperationalError:
+                continue
+            if row is not None:
+                branch = str(row["branch_name"] or "") or branch
+                if row["pr_number"] is not None:
+                    pr_number = int(row["pr_number"])
+        if not branch:
+            try:
+                row = self._conn.execute("SELECT branch_name FROM experiments WHERE id = ?",
+                                         (experiment_id,)).fetchone()
+            except sqlite3.OperationalError:
+                row = None
+            branch = str(row["branch_name"] or "") if row is not None else ""
+        return branch, pr_number
+
+    def _branch_on_origin(self, branch: str) -> bool:
+        """#1216: True when `git ls-remote` still lists *branch* on origin."""
+        if self._origin_branch_probe is not None:
+            try:
+                return bool(self._origin_branch_probe(branch))
+            except Exception:  # noqa: BLE001 - a failed probe means no note
+                return False
+        import subprocess
+
+        try:
+            proc = subprocess.run(
+                ["git", "ls-remote", "--exit-code", "origin", f"refs/heads/{branch}"],
+                cwd=str(self._preflight_repo()), capture_output=True, text=True, timeout=30)
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return proc.returncode == 0 and bool(proc.stdout.strip())
+
+    def _prior_code_notes(self, parent: int, plan: list[tuple[str, str]]) -> list[str]:
+        """#1216: one salvage note per part, or empty strings when there is none.
+
+        Each part keeps the stopped diff's files its title or body mentions
+        (all of them when none match); no size stop, branch or origin ref
+        means no note.
+        """
+        stop = self._last_size_stop(parent)
+        if stop is None:
+            return [""] * len(plan)
+        branch, pr_number, files = stop
+        if not self._branch_on_origin(branch):
+            return [""] * len(plan)
+        return [
+            review_size_stats.prior_code_note(
+                branch, pr_number,
+                review_size_stats.files_mentioned_in(files, title, text),
+            )
+            for title, text in plan
+        ]
+
     def _split_issue(self, parent: int, parts: list[tuple[str, str]], reason: str,
                      issues: list[Candidate]) -> None:
         """Open the parts as issues of their own and note the split on the parent.
@@ -2628,13 +2744,18 @@ class NexusInitiativeService:
         if depth >= _MAX_SPLIT_DEPTH:
             logger.info("initiative: #%s is already a part of a part; not split again", parent)
             return
+        # #1216: point each part at the code a size-stopped attempt left on
+        # its branch, above the footer.
+        notes = self._prior_code_notes(parent, plan)
         children = [int(n) for n in detail.get("children") or []]
         for index in range(len(children), len(plan)):
             title, text = plan[index]
+            note = notes[index] if index < len(notes) else ""
+            head = f"{text}\n\n{note}\n\n" if note else f"{text}\n\n"
             try:
                 number = self._issue_creator(
                     title,
-                    f"{text}\n\n---\nPart {index + 1} of {len(plan)} of #{parent}, split by the "
+                    f"{head}---\nPart {index + 1} of {len(plan)} of #{parent}, split by the "
                     f"Nexus planning step: {reason}\n{_SPLIT_MARKER.format(depth=depth + 1)}",
                 )
             except Exception as exc:  # noqa: BLE001 - the parts made so far stay
