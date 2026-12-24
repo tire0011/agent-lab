@@ -89,8 +89,55 @@ class DiffForecastBacktestTest(unittest.TestCase):
                 "VALUES (?, ?, ?, 500, 0)",
                 [(str(i), goal, _ts(6)) for i, goal in enumerate(goals)],
             )
-            rows = script.load_rows(conn, 30)
+            rows, excluded = script.load_rows(conn, 30)
         self.assertCountEqual([row[2] for row in rows], [r[2].strip() for r in ROWS])
+        self.assertEqual(excluded, {"ended_at": 0, "no_heading": 5})
+
+    def test_excluded_rows_are_counted_and_reported(self) -> None:
+        _make_db(self.db_path)
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.executemany(
+                "INSERT INTO experiments (id, goal, ended_at, diff_added, diff_removed) "
+                "VALUES (?, ?, ?, 500, 0)",
+                [
+                    ("bad1", _goal(7, "body\n"), "not-a-date"),
+                    ("bad2", _goal(8, "body\n"), _ts(60)),
+                    ("bad3", "no heading here\n", _ts(5)),
+                ],
+            )
+            conn.commit()
+        code, stdout, stderr = self._run_main("--db", self.db_path, "--days", "30")
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(stderr, "")
+        self.assertIn("rows: 4, threshold: 300 changed lines", stdout)
+        self.assertIn(
+            "excluded: 3 (no issue heading: 1, unparseable/out-of-window ended_at: 2)",
+            stdout,
+        )
+        self.assertIn("| above 300 | 2 (TP) | 0 (FP) |", stdout)
+        self.assertIn("MET - part C (#1215) may start.", stdout)
+
+    def test_all_rows_filtered_is_distinguishable_from_no_data(self) -> None:
+        _make_db(self.db_path, with_table=False)
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute(
+                "CREATE TABLE experiments (id TEXT PRIMARY KEY, goal TEXT, created_at TEXT, "
+                "ended_at TEXT, diff_added INTEGER, diff_removed INTEGER, diff_text TEXT)"
+            )
+            conn.execute(
+                "INSERT INTO experiments (id, goal, ended_at, diff_added, diff_removed) "
+                "VALUES ('x1', 'no heading', ?, 10, 10)",
+                (_ts(1),),
+            )
+            conn.commit()
+        code, stdout, stderr = self._run_main("--db", self.db_path, "--days", "30")
+        self.assertEqual(code, 0, stderr)
+        self.assertIn("rows: 0, threshold: 300 changed lines", stdout)
+        self.assertIn(
+            "excluded: 1 (no issue heading: 1, unparseable/out-of-window ended_at: 0)",
+            stdout,
+        )
+        self.assertIn("NOT MET - part C (#1215) must not start.", stdout)
 
     def test_mid_read_failure_closes_db_and_retry_is_repeatable(self) -> None:
         _make_db(self.db_path)
