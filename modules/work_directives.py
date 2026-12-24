@@ -83,11 +83,24 @@ _BRANCH_TOKEN = r"[A-Za-z0-9][A-Za-z0-9._/-]{0,100}"
 _BRANCH_TARGET_RES = (
     re.compile(
         r"\b(?:use|using|reuse|re-use|on|onto|push\s+to|commit\s+to|continue\s+on|"
-        r"work\s+on|checkout|check\s+out|stay\s+on)\b[^.\n]{0,40}?"
+        r"work\s+on|checkout|check\s+out|stay\s+on)\b([^.\n]{0,40}?)"
         rf"\bbranch\b[\s:=]*[`'\"]?({_BRANCH_TOKEN})",
         re.IGNORECASE,
     ),
-    re.compile(rf"\bbranch\b\s*[:=]\s*[`'\"]?({_BRANCH_TOKEN})", re.IGNORECASE),
+    # The empty first group keeps the verb pattern's layout: group(1) is the
+    # text between the verb and "branch", group(2) the branch name.
+    re.compile(rf"\bbranch\b()\s*[:=]\s*[`'\"]?({_BRANCH_TOKEN})", re.IGNORECASE),
+)
+
+# "reuse the logic from branch X" points at code to read, not at a branch to
+# work on (#1230): a match whose verb-to-branch span names the code is a
+# read-only reference and is skipped, not obeyed.
+_READ_REF_SPAN_RE = re.compile(r"\b(?:from|logic|code\s+of)\b", re.IGNORECASE)
+# A size-stop note quoting an earlier attempt's branch is a read-only
+# reference too (#1230); its whole line leaves the text before the search.
+_EARLIER_CODE_LINE_RE = re.compile(
+    r"^[ \t]*\*\*Earlier attempt['\u2019]s code[^\n]*(?:\n|$)",
+    re.IGNORECASE | re.MULTILINE,
 )
 
 # A branch name that carries no separator and no digit is almost always an
@@ -171,9 +184,12 @@ def _unique_numbers(raw: list[str]) -> tuple[int, ...]:
 
 
 def _find_branch(source: str) -> str | None:
+    text = _EARLIER_CODE_LINE_RE.sub("", source)
     for pattern in _BRANCH_TARGET_RES:
-        for match in pattern.finditer(source):
-            candidate = _clean_branch(match.group(1))
+        for match in pattern.finditer(text):
+            if _READ_REF_SPAN_RE.search(match.group(1)):
+                continue
+            candidate = _clean_branch(match.group(2))
             if candidate:
                 return candidate
     return None

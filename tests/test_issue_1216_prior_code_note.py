@@ -22,16 +22,17 @@ REVIEW_BLOCK = "Review by codex blocked the merge: edge case"
 class PriorCodeNoteTests(unittest.TestCase):
     def test_formats_branch_pr_and_files(self):
         note = rss.prior_code_note("nexus/1200-x", 1205, ["modules/a.py", "modules/b.py"])
-        self.assertTrue(note.startswith("**Earlier attempt's code (stopped only on size):**"))
-        self.assertIn("branch `nexus/1200-x`, PR #1205.", note)
+        self.assertTrue(note.startswith("**Earlier attempt's code (size stop only), read-only ref"))
+        self.assertIn("read-only ref `nexus/1200-x`, PR #1205.", note)
+        self.assertIn("Work on a fresh branch from main; copy only the needed hunks.", note)
         self.assertIn("`git diff origin/main...origin/nexus/1200-x -- modules/a.py modules/b.py`", note)
-        self.assertIn("keep only what this part asks for, and cut the rest.", note)
 
     def test_no_branch_gives_an_empty_note(self):
         self.assertEqual(rss.prior_code_note("", 1205, ["a.py"]), "")
         self.assertEqual(rss.prior_code_note(None, None, []), "")
         note = rss.prior_code_note("nexus/x", None, [])  # unknown PR and files
-        self.assertIn("branch `nexus/x`. Start from it: `git diff origin/main...origin/nexus/x`", note)
+        self.assertIn("read-only ref `nexus/x`.", note)
+        self.assertIn("`git diff origin/main...origin/nexus/x`", note)
         self.assertNotIn("PR #", note)
 
     def test_stop_reason_files_reads_the_biggest_list(self):
@@ -98,7 +99,7 @@ class SplitPriorCodeNoteTests(unittest.TestCase):
                              [("Part A: modules/a.py", "do a"), ("Part B", "do b")])
         self.assertEqual(len(bodies), 2)
         head, _sep, footer = bodies[0].partition("\n---\n")
-        self.assertIn("branch `nexus/232-wide`, PR #1205", head)
+        self.assertIn("read-only ref `nexus/232-wide`, PR #1205", head)
         self.assertIn("-- modules/a.py`", head)
         self.assertNotIn("modules/b.py", head)
         self.assertIn("Part 1 of 2 of #232", footer)
