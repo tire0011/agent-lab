@@ -318,7 +318,7 @@ def _close_issue(repo_root: str, number: int, text: str) -> None:
 
 def _list_open_pull_requests(repo_root: str) -> list[dict]:
     proc = subprocess.run(
-        ["gh", "pr", "list", "--state", "open", "--limit", "200", "--json", "number,headRefName"],
+        ["gh", "pr", "list", "--state", "open", "--limit", "200", "--json", "number,headRefName,body"],
         cwd=repo_root, capture_output=True, text=True, timeout=60, check=False,
     )
     if proc.returncode != 0:
