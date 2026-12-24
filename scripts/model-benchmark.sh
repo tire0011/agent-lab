@@ -58,21 +58,41 @@ bonsai-27b-q1|prism-ml/Bonsai-27B-gguf|Bonsai-27B-Q1_0.gguf
 ternary-bonsai-2-27b|prism-ml/Ternary-Bonsai-2-27B-gguf|Ternary-Bonsai-2-27B-PTQ1_0.gguf"
 CANDIDATES=${CANDIDATES:-$DEFAULT_CANDIDATES}
 
+usage() { echo "usage: $0 <branch> [name...]   |   $0 --check   |   $0 --help"; }
+
+case "${1:-}" in
+    -h|--help) usage; exit 0 ;;
+    --check) ;;
+    # An unknown option is never a branch: it would download every candidate.
+    -*) usage >&2; exit 2 ;;
+esac
+
 url_of() { echo "https://huggingface.co/$1/resolve/main/$2"; }
+
+size_mib() {
+    curl -s -I -L --max-time 30 "$1" | awk 'tolower($1)=="content-length:" {v=$2} END {printf "%d", v/1048576}'
+}
 
 if [ "${1:-}" = "--check" ]; then
     while IFS='|' read -r name repo file; do
         [ -n "$name" ] || continue
         code=$(curl -s -o /dev/null -w '%{http_code}' -I -L --max-time 30 "$(url_of "$repo" "$file")")
-        size=$(curl -s -I -L --max-time 30 "$(url_of "$repo" "$file")" | awk 'tolower($1)=="content-length:" {v=$2} END {printf "%d", v/1048576}')
+        size=$(size_mib "$(url_of "$repo" "$file")")
         echo "$code ${size}MiB $name $repo/$file"
     done <<< "$CANDIDATES"
     df -h "$MODEL_DIR" | tail -1
     exit 0
 fi
 
+# True when the file fits on the disk with 1 GiB to spare; an unknown size does not.
+fits_on_disk() {
+    need=$(size_mib "$1")
+    free=$(df -Pm "$CANDIDATE_DIR" | awk 'NR==2 {print $4}')
+    [ "${need:-0}" -gt 0 ] && [ "$free" -ge $((need + 1024)) ]
+}
+
 if [ $# -lt 1 ]; then
-    echo "usage: $0 <branch> [name...]   |   $0 --check" >&2
+    usage >&2
     exit 2
 fi
 BRANCH=$1
@@ -90,6 +110,8 @@ fi
 
 RUN_DIR="$OUT_DIR/$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir -p "$RUN_DIR" "$CANDIDATE_DIR"
+# Left over from an aborted run (4.5 GB filled the disk on 2026-12-24).
+rm -f "$CANDIDATE_DIR"/*.downloading
 chmod 755 "$OUT_DIR" "$RUN_DIR" "$CANDIDATE_DIR"
 SUMMARY="$RUN_DIR/summary.txt"
 SERVER_PID=""
@@ -119,6 +141,7 @@ stop_server() {
 }
 
 restore() {
+    rm -f "$CANDIDATE_DIR"/*.downloading
     stop_server || echo "WARNING: port $PORT still busy after stopping the candidate" | tee -a "$SUMMARY"
     unit start
     echo "llama-server unit: $(systemctl is-active llama-server)" | tee -a "$SUMMARY"
@@ -149,7 +172,13 @@ while IFS='|' read -r name repo file; do
     model="$MODEL_DIR/$file"
     if [ ! -f "$model" ]; then
         model="$CANDIDATE_DIR/$file"
-        [ -f "$model" ] || downloaded=1
+        if [ ! -f "$model" ]; then
+            downloaded=1
+            if ! fits_on_disk "$(url_of "$repo" "$file")"; then
+                echo "  skipped: ${need:-0} MiB do not fit on the disk (${free} MiB free, 1024 MiB stay free)" | tee -a "$SUMMARY"
+                continue
+            fi
+        fi
         if ! HF_REPO="$repo" MODEL_FILE="$file" LOCAL_MODEL_PATH="$CANDIDATE_DIR" \
                 bash "$REPO/scripts/download-local-model.sh" >"$log" 2>&1; then
             echo "  download failed (see $log)" | tee -a "$SUMMARY"
