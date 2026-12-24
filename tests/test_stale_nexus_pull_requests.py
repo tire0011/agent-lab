@@ -58,6 +58,8 @@ def test_split_issue_closes_its_pr_once_all_parts_exist(tmp_path: Path):
     pulls = [
         {"number": 1, "headRefName": "nexus/10-too-large"},
         {"number": 2, "headRefName": "nexus/11-part-one"},
+        # A part that continues the split issue's branch keeps its own PR.
+        {"number": 3, "headRefName": "nexus/10-too-large", "body": "Tracks #12\n\nmore"},
     ]
     closer = MagicMock(return_value=True)
     service = _service(tmp_path, pulls, closer)

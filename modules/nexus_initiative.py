@@ -298,6 +298,7 @@ def _is_qualifying_empty_diff_end(status: Any, error: Any) -> bool:
 
 
 _NEXUS_BRANCH_RE = re.compile(r"^nexus/(\d+)-")
+_PR_TRACKS_RE = re.compile(r"^Tracks #(\d+)", re.MULTILINE)
 _MAX_STALE_PR_CLOSES = 10
 
 
@@ -2851,7 +2852,8 @@ class NexusInitiativeService:
         """Close open Nexus PRs (branch ``nexus/<issue>-...``) whose issue is closed or split.
 
         A split issue stays open until its parts are done, but they replace
-        its PR as soon as all of them exist.
+        its PR as soon as all of them exist. A part may continue the branch of
+        the split issue, so the issue the PR tracks counts, not the branch name.
         The open-issue list is capped, so a PR whose issue is missing from it
         is only a suspect: the closer confirms the issue is really closed
         before it touches the PR. The branch is kept.
@@ -2873,7 +2875,8 @@ class NexusInitiativeService:
             match = _NEXUS_BRANCH_RE.match(str(pull.get("headRefName") or ""))
             if match is None or pull.get("number") is None:
                 continue
-            issue = int(match.group(1))
+            tracked = _PR_TRACKS_RE.search(str(pull.get("body") or ""))
+            issue = int((tracked or match).group(1))
             children = split_into.get(issue)
             if issue in open_numbers and not children:
                 continue
