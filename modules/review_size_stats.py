@@ -17,8 +17,9 @@ back:
 - :func:`split_guard_applies` is the planner-side rule: two review-blocked
   attempts that were both large are not retried a third time but split;
 - :func:`forecast_diff_lines` forecasts an issue's changed lines from the
-  body's backticked names, change items and explicit cap plus caller-passed
-  history - pure, no model, no DB, not wired in yet (#1213);
+  body's backticked file paths and function names, change items and explicit
+  cap plus caller-passed history - pure, no model, no DB, not wired in yet
+  (#1213);
 - :func:`backfill_diff_sizes` fills the numbers for older rows from branches
   that still exist.
 
@@ -349,7 +350,14 @@ class Forecast:
 FORECAST_LINES_PER_ITEM = 60
 
 _BACKTICK_RE = re.compile(r"`([^`\n]+)`")
-_CHANGE_ITEM_RE = re.compile(r"^\s*(?:\d+[.)]|[-*+])\s+\S", re.MULTILINE)
+# A bare identifier, optionally with a call's argument list: `foo`, `foo()`
+# and `foo(x)` are one function name (#1213 review fix).
+_FUNC_SPAN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(.*\))?$")
+# A bare file name whose extension starts with a letter (`x.py`, not `3.14`).
+_FILE_SPAN_RE = re.compile(r"^[A-Za-z0-9_.\-]+\.[A-Za-z][A-Za-z0-9]*$")
+# Numbered or bulleted change items; horizontal whitespace only, so an empty
+# marker never borrows the next line's content (#1213 review fix).
+_CHANGE_ITEM_RE = re.compile(r"^[ \t]*(?:\d+[.)]|[-*+])[ \t]+\S", re.MULTILINE)
 _CAP_RE = re.compile(
     r"(?:at most|no more than|up to|kept to|limited to|capped at|cap of|"
     r"max(?:imum)?(?: of)?|under|within|below|budget of|limit of|less than|fewer than)"
@@ -359,18 +367,62 @@ _CAP_RE = re.compile(
 )
 
 
+def _classify_span(span: str) -> tuple[str, str] | None:
+    """One backticked span as ``("file", path)`` or ``("function", name)``, else None.
+
+    Only actual file paths and function names count: commands, quoted
+    literals, numbers and flags are excluded, and `foo`, `foo()` and `foo(x)`
+    normalize to the one function name `foo` (#1213 review fix).
+    """
+    span = span.strip()
+    if not span:
+        return None
+    if "/" in span or "\\" in span:
+        return None if any(ch.isspace() for ch in span) else ("file", span)
+    match = _FUNC_SPAN_RE.match(span)
+    if match:
+        return ("function", match.group(1))
+    if not any(ch.isspace() for ch in span) and _FILE_SPAN_RE.match(span):
+        return ("file", span)
+    return None
+
+
+def _classified_spans(issue_body: Any) -> Iterable[tuple[str, str]]:
+    """The classified backticked spans of a body, in order of appearance."""
+    for match in _BACKTICK_RE.finditer(str(issue_body or "")):
+        classified = _classify_span(match.group(1))
+        if classified:
+            yield classified
+
+
 def backticked_names(issue_body: Any) -> list[str]:
     """The distinct backticked file paths and function names of a body (#1213)."""
     names: list[str] = []
-    for match in _BACKTICK_RE.finditer(str(issue_body or "")):
-        name = match.group(1).strip()
-        if name and name not in names:
+    for _, name in _classified_spans(issue_body):
+        if name not in names:
             names.append(name)
     return names
 
 
+def backticked_files(issue_body: Any) -> list[str]:
+    """Only the backticked file paths - the names history matching uses (#1213).
+
+    A function name never marks an earlier experiment as touching the same
+    files, so `foo` does not match a history row for `modules/foo.py`.
+    """
+    files: list[str] = []
+    for kind, name in _classified_spans(issue_body):
+        if kind == "file" and name not in files:
+            files.append(name)
+    return files
+
+
 def count_change_items(issue_body: Any) -> int:
-    """The number of numbered or bulleted lines in a body (#1213)."""
+    """The number of numbered or bulleted lines in a body (#1213).
+
+    Horizontal whitespace only: an empty marker never borrows the next
+    line's content, so each counted item has content on its own line.
+    """
     return len(_CHANGE_ITEM_RE.findall(str(issue_body or "")))
 
 
@@ -382,15 +434,16 @@ def explicit_line_cap(issue_body: Any) -> int | None:
     return int(match.group(1) or match.group(2))
 
 
-def _touches_named_file(files: Any, names: list[str]) -> bool:
-    """True when a history entry's files overlap the backticked names (#1213).
+def _touches_named_file(files: Any, named_files: list[str]) -> bool:
+    """True when a history entry's files overlap the body's backticked file paths.
 
     Full paths win, then basenames - the same matching :func:`files_mentioned_in`
     uses, so `review_size_stats.py` matches ``modules/review_size_stats.py``.
+    Function names are never passed here (#1213 review fix).
     """
     if isinstance(files, str):
         files = [files]
-    name_set = set(names)
+    name_set = set(named_files)
     for path in files or []:
         path = str(path).strip()
         if path and (path in name_set or os.path.basename(path) in name_set):
@@ -405,7 +458,7 @@ def forecast_diff_lines(issue_body: Any, history: Iterable[tuple[Any, Any]]) -> 
     ``(files, lines)`` tuples. The number is driven by, in order:
 
     - the median changed lines of the history entries that touched a file
-      named in backticks in the body;
+      path named in backticks in the body (function names never match);
     - failing that, a per-item estimate: the change-item count (numbered or
       bulleted lines) times :data:`FORECAST_LINES_PER_ITEM`, floored at one
       item;
@@ -415,14 +468,15 @@ def forecast_diff_lines(issue_body: Any, history: Iterable[tuple[Any, Any]]) -> 
     ``basis`` says which feature drove the number. Not wired in anywhere yet.
     """
     body = str(issue_body or "")
-    names = backticked_names(body)
+    named_files = backticked_files(body)
     matching: list[int] = []
-    for files, lines in history or []:
+    for entry in history or []:
         try:
+            files, lines = entry
             value = int(lines)
         except (TypeError, ValueError):
-            continue
-        if _touches_named_file(files, names):
+            continue  # a half-written or unreadable row is skipped, never fatal
+        if _touches_named_file(files, named_files):
             matching.append(value)
     if matching:
         lines = int(median(matching))
