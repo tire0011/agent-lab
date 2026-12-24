@@ -32,6 +32,16 @@ an interrupted run keeps what it finished (suggested path:
 (counted under ``resumed``) and included in the report. Failed calls are retried.
 Each stored case records ``model`` (the ``--via free`` registry id, else
 ``local``) and ``latency_s`` (the same value as ``seconds``) (#1198).
+
+``--summarize PATH...`` (#1200) reads one or more ``--out`` JSONL files with
+:func:`modules.prereview_replay.load_completed`, merges their records (a
+later file wins per ``(experiment_id, model)`` - the case id alone is not a
+unique key, because two models replayed over the same cases share it),
+prints the per-model markdown table of
+:func:`modules.prereview_replay.summary_markdown` and exits before any
+client is built - no database is opened and no model call is made. A path
+that is not an existing file is an error on stderr with exit code 1, never a
+silently empty table.
 """
 
 from __future__ import annotations
@@ -458,11 +468,55 @@ def build_parser() -> argparse.ArgumentParser:
                         "it is measured; cases already in the file are skipped on "
                         "the next run (suggested: state/prereview_replay/<date>.jsonl; "
                         "default: disabled)")
+    parser.add_argument("--summarize", nargs="+", metavar="PATH", default=None,
+                        help="read one or more --out JSONL files, print the per-model "
+                        "summary table (n, scored, unscored, recall, false_alarm_share, "
+                        "median_latency_s) and exit before any client is built")
     return parser
+
+
+def summarize_files(paths: Sequence[str]) -> str:
+    """The markdown summary table over one or more ``--out`` JSONL files (#1200).
+
+    Each file is read with :func:`prereview.load_completed` (torn writes and
+    old errors ignored). Records merge by ``(experiment_id, model)`` with a
+    later file winning: the case id alone cannot key the merge, because two
+    models replayed over the same cases share it and the later file would
+    overwrite the earlier model's rows (the e84fd44e review block). Keying by
+    the pair keeps both models while still letting a resumed run's file lay
+    over an earlier one of the same model without double counting. A path
+    that is not an existing file raises :class:`FileNotFoundError` instead of
+    silently summarizing nothing. Pure reading and string building: no
+    database, no client, no model call.
+    """
+    records: dict[tuple[str, str], dict] = {}
+    for path in paths:
+        file_path = Path(path)
+        if not file_path.is_file():
+            raise FileNotFoundError(f"--summarize file not found: {path}")
+        for experiment_id, record in prereview.load_completed(file_path).items():
+            model = record.get("model")
+            group = str(model) if model else "local"
+            records[(str(experiment_id), group)] = record
+    return prereview.summary_markdown(prereview.summarize(records.values()))
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.summarize:
+        # --summarize only reads --out files and prints the table: it exits
+        # here, before the run store is opened or any client is built. A
+        # missing path is an error, not an empty table (the e84fd44e review
+        # block: a mistyped path must not look like a valid empty result).
+        try:
+            print(summarize_files(args.summarize))
+        except OSError as exc:
+            # FileNotFoundError from the existence check above, or any IO
+            # error while reading (permissions, IO error): a clear stderr
+            # message and EXIT_ERROR, never a traceback or an empty table.
+            print(f"error: {exc}", file=sys.stderr)
+            return EXIT_ERROR
+        return EXIT_OK
     if args.limit < 1:
         print("error: --limit must be a positive integer", file=sys.stderr)
         return EXIT_ERROR
