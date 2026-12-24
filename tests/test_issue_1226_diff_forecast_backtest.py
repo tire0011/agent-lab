@@ -1,9 +1,3 @@
-"""#1226 (part 2 of #1214): CLI backtest on a temporary SQLite fixture.
-
-Four experiments with known forecast outcomes pin the table; a DB without the
-experiments table must exit non-zero with a stderr message (#1220 review).
-"""
-
 from __future__ import annotations
 
 import io
@@ -11,7 +5,8 @@ import sqlite3
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from unittest.mock import patch
+from contextlib import closing, redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -84,6 +79,35 @@ class DiffForecastBacktestTest(unittest.TestCase):
         self.assertIn("recall: 0.667", stdout)
         self.assertIn("median absolute error: 295.000 lines", stdout)
         self.assertIn("MET - part C (#1215) may start.", stdout)
+
+    def test_only_issue_bodies_enter_history(self) -> None:
+        _make_db(self.db_path)
+        goals = [None, "", "GitHub Issue #5: title", _goal(6, "  \n\t"), "Other task\n\nbody"]
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.executemany(
+                "INSERT INTO experiments (id, goal, ended_at, diff_added, diff_removed) "
+                "VALUES (?, ?, ?, 500, 0)",
+                [(str(i), goal, _ts(6)) for i, goal in enumerate(goals)],
+            )
+            rows = script.load_rows(conn, 30)
+        self.assertCountEqual([row[2] for row in rows], [r[2].strip() for r in ROWS])
+
+    def test_mid_read_failure_closes_db_and_retry_is_repeatable(self) -> None:
+        _make_db(self.db_path)
+        args = ("--db", self.db_path)
+        before = Path(self.db_path).read_bytes()
+        expected = self._run_main(*args)
+        for failure in (KeyboardInterrupt, RuntimeError):
+            conn = script.connect_read_only(self.db_path)
+            with patch.object(script, "connect_read_only", return_value=conn), patch.object(
+                script, "issue_body_of", side_effect=["first body", failure]
+            ), redirect_stdout(io.StringIO()) as output, self.assertRaises(failure):
+                script.main(args)
+            self.assertEqual(output.getvalue(), "")
+            with self.assertRaises(sqlite3.ProgrammingError):
+                conn.execute("SELECT 1")
+            self.assertEqual(self._run_main(*args), expected)
+            self.assertEqual(Path(self.db_path).read_bytes(), before)
 
     def test_missing_table_exits_nonzero_with_stderr(self) -> None:
         _make_db(self.db_path, with_table=False)
