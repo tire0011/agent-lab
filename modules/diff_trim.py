@@ -1,15 +1,10 @@
-"""Diff trim for #1241: protected_fingerprint (part A) plus trim_prompt() and
-apply_trim() with _safe_path checks and byte-exact rollback (part B).
-
-``protected_fingerprint`` hashes the relative path and bytes of every file
-under ``tests/`` plus the root files in ``PROTECTED_ROOT_FILES``, in sorted
-order; missing files are skipped.
-"""
+"""Trim proposed edits while preserving protected files."""
 
 from __future__ import annotations
 
 import hashlib
 import os
+import re
 import subprocess
 from collections import namedtuple
 from pathlib import Path
@@ -39,23 +34,29 @@ def protected_fingerprint(worktree: str) -> str:
 
 def trim_prompt(diff: str, threshold: int, numstat: list[tuple[str, int, int]]) -> str:
     """Prompt to trim *diff* to *threshold* lines under the owner rule."""
-    return (f"Trim this diff to at most {threshold} lines. Remove only comments, long "
-            "docstrings and unrelated reformatting. Keep tests, error handling, "
-            "validation, logging and checks. Return only SEARCH/REPLACE edit blocks.\n"
-            f"numstat: {list(numstat)}\n{diff}")
+    return (f"Trim to {threshold} lines. Remove only comments, long docstrings and unrelated reformatting. "
+            "Keep tests, test configuration, error handling, validation, logging and checks. "
+            "Return only blocks like:\npath/to/file.py\n<<<<<<< SEARCH\nexact text\n=======\n"
+            f"replacement\n>>>>>>> REPLACE\n{list(numstat)}\n{diff}")
 
 
 def apply_trim(worktree: str, blocks, baseline: str = "HEAD") -> TrimResult:
     """Apply edit *blocks*; on any failure restore every attempted file byte for byte."""
     root = Path(worktree).resolve()
-    originals: dict[Path, bytes] = {}
-    attempted: list[Path] = []
+    originals, attempted = {}, []
     try:
+        if isinstance(blocks, str):
+            fence = re.fullmatch(r"```\w*[ \t]*\r?\n(.*)\n```", blocks.strip(), re.S)
+            body = fence[1] if fence else blocks
+            if "```" in body:
+                raise ValueError("unexpected fence")
+            blocks = parse_edit_blocks(body)
         before = protected_fingerprint(str(root))
         edits: dict[Path, str] = {}
-        for block in (parse_edit_blocks(blocks) if isinstance(blocks, str) else blocks):
+        for block in blocks:
             path = _safe_path(root, block.path, block.number)
-            if ".git" in path.relative_to(root).parts or path.resolve() != path:
+            if (".git" in path.relative_to(root).parts or path.resolve() != path
+                    or not path.is_file() or path.stat().st_nlink != 1):
                 raise ValueError(f"unsafe path: {block.path}")
             if path not in originals:
                 originals[path] = path.read_bytes()
@@ -74,8 +75,15 @@ def apply_trim(worktree: str, blocks, baseline: str = "HEAD") -> TrimResult:
             ["git", "diff", "--no-renames", "--numstat", baseline, "--"],
             cwd=root, timeout=30, text=True)
         return TrimResult(True, tuple(parse_numstat_files(stats)), "applied")
-    except Exception as error:
+    except BaseException as error:
+        failures = []
         for path in reversed(attempted):
-            if not path.exists() or path.read_bytes() != originals[path]:
+            try:
                 path.write_bytes(originals[path])
-        return TrimResult(False, (), str(error))
+            except Exception as exc:
+                failures.append(f"rollback failed for {path}: {exc}")
+        if not isinstance(error, Exception):
+            if failures and hasattr(error, "add_note"):
+                error.add_note("; ".join(failures))
+            raise
+        return TrimResult(False, (), "; ".join([str(error), *failures]))
