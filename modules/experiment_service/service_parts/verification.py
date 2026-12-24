@@ -34,6 +34,7 @@ from modules.review_size_stats import (
     PRE_REVIEW_MEASURE_ATTEMPTS,
     PRE_REVIEW_UNMEASURED_PREFIX,
     DiffSize,
+    is_near_miss,
     parse_numstat,
     parse_numstat_files,
     pre_review_diff_too_large_reason,
@@ -1537,6 +1538,53 @@ class VerificationMixin:
         except sqlite3.Error as exc:  # noqa: BLE001 - the next measurement overwrites anyway
             logger.warning("experiment %s: could not clear the diff size: %s", experiment_id, exc)
 
+    def _call_trim_model(self, prompt: str) -> str:
+        """One free local model call for the near-miss trim (#1209); patchable in tests."""
+        import asyncio
+        from modules.llama_cpp_client import LlamaCppClient
+        return asyncio.run(LlamaCppClient(timeout=120).complete(prompt, max_tokens=2048))
+
+    def _try_near_miss_trim(
+        self, experiment_id: str, worktree_path: str, test_command: list[str] | None,
+        size: DiffSize, threshold: int, files: list[tuple[str, int, int]] | None,
+        elog: ExperimentLogger,
+    ) -> tuple[bool, int]:
+        """#1209: up to 2 free local trim attempts; returns (saved, after_lines).
+
+        Each attempt applies the model's SEARCH/REPLACE blocks, re-runs tests
+        and re-measures; the original tree is restored after every failure.
+        Owner rule (no test-file changes) is enforced in ``diff_trim.apply_trim``.
+        """
+        from modules.diff_trim import apply_trim, trim_prompt
+        before_tree = self._worktree_tree(worktree_path, elog)
+        diff_text = _run_git(["diff", "HEAD"], cwd=worktree_path, elog=elog, phase="verifying").stdout
+        after_lines = size.lines
+        for attempt in range(1, 3):
+            started, tests_ok, ok, detail = time.monotonic(), False, False, ""
+            try:
+                output = self._call_trim_model(trim_prompt(diff_text, threshold, files or []))
+                ok, detail = apply_trim(worktree_path, output)
+                if ok and test_command:
+                    tests_ok = subprocess.run(
+                        test_command, cwd=worktree_path, capture_output=True,
+                        text=True, timeout=600,
+                    ).returncode == 0
+                measured = self._verification_numstat(experiment_id, worktree_path, elog)
+                after_lines = measured[0].lines if measured else size.lines
+            except Exception as exc:  # noqa: BLE001 - a failed trim never blocks the stop
+                ok, detail, after_lines = False, str(exc), size.lines
+            saved = ok and tests_ok and after_lines <= threshold
+            (elog.info if saved else elog.warning)(
+                "verifying", "pre_review_trim",
+                f"trim attempt {attempt}: {'saved' if saved else detail}",
+                attempt=attempt, before_lines=size.lines, after_lines=after_lines,
+                tests_ok=tests_ok, latency_s=round(time.monotonic() - started, 2),
+            )
+            if saved:
+                return True, after_lines
+            self._restore_worktree_tree(worktree_path, before_tree, elog)
+        return False, after_lines
+
     def _autofix_diff_check_whitespace(
         self,
         worktree_path: str,
@@ -2189,23 +2237,27 @@ class VerificationMixin:
                         "verifying", "pre_review_diff_unmeasured", error, threshold=threshold,
                     )
                 elif size.lines > threshold:
-                    final_status = STATUS_NEEDS_REVIEW
-                    error = pre_review_diff_too_large_reason(size.lines, threshold, files)
-                    # #1202: when the worker already declared the diff unfit
-                    # (SPLIT_NEEDED in its final message), its part titles ride
-                    # along on the event so the planner's split step can reuse
-                    # them instead of guessing.
-                    split_parts = parse_split_needed(worker_final_message)
-                    extra = (
-                        {"split_parts_json": json.dumps(split_parts)} if split_parts else {}
-                    )
-                    elog.warning(
-                        "verifying", "pre_review_diff_too_large",
-                        error,
-                        diff_lines=size.lines,
-                        threshold=threshold,
-                        **extra,
-                    )
+                    # #1209: near-miss salvage - a free local trim before giving up.
+                    saved, after_lines = False, size.lines
+                    trim_tried = is_near_miss(size.lines, threshold)
+                    if trim_tried:
+                        saved, after_lines = self._try_near_miss_trim(
+                            experiment_id, worktree_path, test_command,
+                            size, threshold, files, elog,
+                        )
+                    if not saved:
+                        final_status = STATUS_NEEDS_REVIEW
+                        error = pre_review_diff_too_large_reason(size.lines, threshold, files)
+                        if trim_tried:
+                            error += f" (trim tried: {after_lines} lines after)"
+                        split_parts = parse_split_needed(worker_final_message)
+                        extra = (
+                            {"split_parts_json": json.dumps(split_parts)} if split_parts else {}
+                        )
+                        elog.warning(
+                            "verifying", "pre_review_diff_too_large",
+                            error, diff_lines=size.lines, threshold=threshold, **extra,
+                        )
 
         self._record_verification_run(
             experiment_id,
