@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from modules.gate_preflight import PreflightResult, preflight
-from modules.nexus_initiative import Candidate, KIND_ISSUE, NexusInitiativeService
+from modules.nexus_initiative import Candidate, KIND_ISSUE, NexusInitiativeService, REVIEW_RETRY_REASON
 from modules.verification_env import VERIFICATION_TEST_API_KEY
 
 
@@ -196,3 +196,47 @@ def test_blocked_issue_is_skipped_until_main_moves(tmp_path: Path):
                 assert service.tick().decision == "preflight_blocked"
     finally:
         service.close()
+
+
+def test_a_blocked_review_retry_does_not_hide_other_issues(tmp_path: Path):
+    """2026-12-24: retry #1207 was blocked and seven workable issues waited all
+    night, because a retry goes first and nothing else was looked at."""
+    repo = _repo(tmp_path, {"README.md": "x\n"})
+    launcher = SimpleNamespace(handle_issue=MagicMock())
+    service = NexusInitiativeService(
+        db_path=str(tmp_path / "initiative.db"),
+        experiment_service=SimpleNamespace(repo_root=str(repo)),
+        controller=launcher,
+        daily_budget=5,
+        reflection_sweep=lambda **kwargs: None,
+    )
+    retry = Candidate(KIND_ISSUE, "1", "Retry", REVIEW_RETRY_REASON, {"body": "tests/test_a.py"})
+    other = Candidate(KIND_ISSUE, "2", "Other", "next", {"body": "docs"})
+
+    def verdict(issue_text, repo_root, *args, **kwargs):
+        sha = subprocess.run(["git", "rev-parse", "main"], cwd=repo, capture_output=True, text=True).stdout.strip()
+        if "test_a" in issue_text:
+            return PreflightResult("blocked", ["tests/test_a.py::test_a"], {}, 1, main_sha=sha)
+        return PreflightResult("passed", main_sha=sha)
+
+    with patch.object(service, "_paused", return_value=False), \
+            patch.object(service, "_sweep_stalled_experiments"), \
+            patch.object(service, "enforce_issue_approvals"), \
+            patch.object(service, "busy_reason", return_value=None), \
+            patch.object(service, "_stale_service_revisions", return_value=None), \
+            patch.object(service, "_execution_allowed", return_value=SimpleNamespace(allowed=True)), \
+            patch.object(service, "_issue_candidates", return_value=[retry, other]), \
+            patch("modules.gate_preflight.preflight", side_effect=verdict):
+        try:
+            with patch.object(service, "_spent_today", return_value=0):
+                assert service.tick().decision == "preflight_blocked"  # the retry still goes first
+                decision = service.tick()
+                assert (decision.decision, decision.candidate.ref) == ("dispatched", "2")
+            # The same with the budget spent and an extra start left.
+            launcher.handle_issue.reset_mock()
+            with patch.object(service, "_spent_today", return_value=5), \
+                    patch.object(service, "_provider_extra_left", return_value="mistral"):
+                decision = service.tick()
+            assert (decision.decision, decision.candidate.ref) == ("dispatched", "2")
+        finally:
+            service.close()

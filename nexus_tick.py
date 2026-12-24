@@ -180,6 +180,41 @@ _EU_RESULT_FILES = ("results/DISCOVERY.md", "results/OPPORTUNITIES.md")
 _EU_ARTIFACT = "european-open-ai-opportunities"
 
 
+_EU_ISSUES_READ = 12
+
+
+def _eu_issue_text(api, repo: str, number: int) -> str:
+    """One candidate as its people wrote it. Word lists called a TPU bug
+    solvable and missed claimed issues (2026-12-23), so the planner reads it."""
+    issue = json.loads(api(f"repos/{repo}/issues/{number}"))
+    if issue.get("state") != "open":
+        return ""
+    comments = json.loads(api(f"repos/{repo}/issues/{number}/comments?per_page=100")) if issue.get("comments") else []
+    lines = [
+        f"### {repo}#{number}: {issue.get('title')}",
+        f"opened {str(issue.get('created_at'))[:10]}, last change {str(issue.get('updated_at'))[:10]}, "
+        f"assigned: {', '.join(a['login'] for a in issue.get('assignees') or []) or 'nobody'}, "
+        f"{len(comments)} comment(s)",
+        " ".join(str(issue.get("body") or "").split())[:800],
+    ]
+    lines += [f"- {c['user']['login']} ({c.get('author_association')}, {str(c.get('created_at'))[:10]}): "
+              + " ".join(str(c.get("body") or "").split())[:250] for c in comments[-3:]]
+    return "\n".join(lines)
+
+
+def _eu_issue_texts(api, reviewed: list[dict]) -> str:
+    order = {"solvable": 0, "unclear": 1}
+    chosen = sorted((c for c in reviewed if (c.get("solvability") or {}).get("status") in order),
+                    key=lambda c: order[c["solvability"]["status"]])[:_EU_ISSUES_READ]
+    texts = []
+    for card in chosen:
+        try:
+            texts.append(_eu_issue_text(api, card["repository"], int(card["issue_number"])))
+        except Exception as exc:  # noqa: BLE001 - the other candidates still count
+            logger.warning("EU candidate %s#%s unreadable: %s", card.get("repository"), card.get("issue_number"), exc)
+    return "\n\n".join(t for t in texts if t)
+
+
 def _read_eu_wide_report(repo_root: str) -> str:
     """The weekly report over all European projects (owner 2026-12-23). It is
     only published as a workflow artifact, never committed."""
@@ -202,8 +237,11 @@ def _read_eu_wide_report(repo_root: str) -> str:
         raise RuntimeError("no current artifact")
     newest = max(fresh, key=lambda a: a["created_at"])
     with zipfile.ZipFile(io.BytesIO(api(f"{base}/{int(newest['id'])}/zip"))) as archive:
+        reviewed = json.loads(archive.read("opportunities.json")).get("all_reviewed") or []
         report = archive.read("OPPORTUNITIES.md").decode("utf-8", "replace")
-    return f"## All European projects ({newest['created_at'][:10]})\n{report[:5000]}"
+    texts = _eu_issue_texts(api, reviewed)
+    return (f"## Issue texts, all European projects ({newest['created_at'][:10]})\n{texts or '(none readable)'}"
+            f"\n\n## Report\n{report[:3000]}")
 
 
 def _read_eu_candidates(repo_root: str) -> str:
@@ -288,18 +326,19 @@ def _list_open_pull_requests(repo_root: str) -> list[dict]:
     return list(json.loads(proc.stdout or "[]"))
 
 
-def _close_stale_pull_request(repo_root: str, pr: int, issue: int, text: str) -> bool:
-    """Close *pr* only after confirming *issue* is closed; ``False`` otherwise."""
-    proc = subprocess.run(
-        ["gh", "issue", "view", str(issue), "--json", "state"],
-        cwd=repo_root, capture_output=True, text=True, timeout=60, check=False,
-    )
-    if proc.returncode != 0 or str(json.loads(proc.stdout or "{}").get("state")).upper() != "CLOSED":
-        return False
+def _close_stale_pull_request(repo_root: str, pr: int, issue: int, text: str, split: bool = False) -> bool:
+    """Close *pr* of a *split* issue, or after confirming *issue* is closed; ``False`` otherwise."""
+    if not split:
+        proc = subprocess.run(
+            ["gh", "issue", "view", str(issue), "--json", "state"],
+            cwd=repo_root, capture_output=True, text=True, timeout=60, check=False,
+        )
+        if proc.returncode != 0 or str(json.loads(proc.stdout or "{}").get("state")).upper() != "CLOSED":
+            return False
     # Like issues: comment first, then close; the branch is not deleted.
     _gh(repo_root, ["pr", "comment", str(pr), "--body", text])
     _gh(repo_root, ["pr", "close", str(pr)])
-    _events.append(f"Closed PR #{pr}: issue #{issue} is closed")
+    _events.append(f"Closed PR #{pr}: issue #{issue} is {'split' if split else 'closed'}")
     return True
 
 
@@ -507,7 +546,8 @@ def _build_service(args) -> NexusInitiativeService:
         issue_closer=lambda number, text: _close_issue(args.repo_root, number, text),
         proposal_releaser=lambda number, text: _release_proposal(args.repo_root, number, text),
         pr_lister=lambda: _list_open_pull_requests(args.repo_root),
-        stale_pr_closer=lambda pr, issue, text: _close_stale_pull_request(args.repo_root, pr, issue, text),
+        stale_pr_closer=lambda pr, issue, text, split: _close_stale_pull_request(
+            args.repo_root, pr, issue, text, split),
         proposal_counter=lambda: _count_open_proposals(args.repo_root),
         decision_lister=lambda: _owner_decisions(args.repo_root),
         diagnostics_client=_service_diagnostics,

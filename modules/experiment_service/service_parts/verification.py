@@ -35,6 +35,7 @@ from modules.review_size_stats import (
     PRE_REVIEW_UNMEASURED_PREFIX,
     DiffSize,
     parse_numstat,
+    parse_numstat_files,
     pre_review_diff_too_large_reason,
     pre_review_max_diff_lines,
 )
@@ -78,6 +79,27 @@ from .core import (
     _is_real_test_id,
     _test_file_for_id,
 )
+
+# #1202: the worker is told to write this marker with 2-4 part titles when the
+# task cannot fit the pre-review diff budget; the titles ride along on the
+# pre_review_diff_too_large event so the planner's split step can reuse them.
+SPLIT_NEEDED_MARKER = "SPLIT_NEEDED:"
+
+
+def parse_split_needed(text: Any) -> list[str]:
+    """The part titles of a worker's ``SPLIT_NEEDED:`` line, or ``[]``.
+
+    Pure parsing of the final message (#1202): the first line containing the
+    marker wins; the titles after it are separated by commas, semicolons or
+    pipes. A missing marker, or a marker with no titles, returns ``[]``.
+    """
+    for line in str(text or "").splitlines():
+        index = line.find(SPLIT_NEEDED_MARKER)
+        if index < 0:
+            continue
+        rest = line[index + len(SPLIT_NEEDED_MARKER):]
+        return [title for title in (part.strip() for part in re.split(r"[,;|]", rest)) if title]
+    return []
 
 
 # Slow-machine check (#681/#689): on unless explicitly "0".
@@ -1436,12 +1458,12 @@ class VerificationMixin:
 
     def _verification_numstat(
         self, experiment_id: str, worktree_path: str, elog: ExperimentLogger,
-    ) -> DiffSize | None:
+    ) -> tuple[DiffSize, list[tuple[str, int, int]]] | None:
         """``git diff --numstat <base>`` of the staged worktree (#821); free.
 
         Staged in a throwaway index like :meth:`_verification_diff`, so new
-        files count too. ``None`` (stored as NULL) when it cannot be measured;
-        the size never changes a verdict.
+        files count too. Returns ``(size, per-file rows)`` (#1207). ``None``
+        (stored as NULL) when it cannot be measured; the size never changes a verdict.
         """
         base = self.get_experiment(experiment_id).base_commit_sha or "HEAD"
         try:
@@ -1458,7 +1480,9 @@ class VerificationMixin:
                 git(["add", "-A"]).check_returncode()
                 proc = git(["diff", "--cached", "--numstat", "--no-color", base])
                 proc.check_returncode()
-                size = parse_numstat(str(proc.stdout or ""))
+                output = str(proc.stdout or "")
+                size = parse_numstat(output)
+                files = parse_numstat_files(output)
         except Exception as exc:  # noqa: BLE001 - a missing size is NULL, never a verdict
             elog.warning(
                 "verifying", "diff_numstat_failed",
@@ -1470,7 +1494,7 @@ class VerificationMixin:
             f"Diff against {base[:12]}: {size.files} file(s), +{size.added} -{size.removed}",
             diff_files=size.files, diff_added=size.added, diff_removed=size.removed,
         )
-        return size
+        return size, files
 
     def _store_diff_size(self, experiment_id: str, size: DiffSize | None) -> None:
         """Persist the measured diff size of the running verification (#821).
@@ -1677,6 +1701,7 @@ class VerificationMixin:
         abort_on_test_stall: bool = False,
         allow_timing_model_calls: bool = True,
         verification_kind: str = "verification",
+        worker_final_message: str | None = None,
     ) -> Experiment:
         if elog is None:
             elog = self.get_experiment_logger(experiment_id)
@@ -1777,7 +1802,8 @@ class VerificationMixin:
                 diff_stat, full_diff = refreshed_diff
         diff_text = _truncate_text(full_diff, self.max_diff_bytes, label="diff")
         # #821: the size of the final staged diff, next to the later review verdict.
-        diff_size = self._verification_numstat(experiment_id, worktree_path, elog)
+        measured = self._verification_numstat(experiment_id, worktree_path, elog)
+        diff_size = measured[0] if measured else None
         # Persisted right away, all three values together: a monitored test or
         # timing check that raises, or an external stop, must not lose it.
         self._store_diff_size(experiment_id, diff_size)
@@ -2054,7 +2080,8 @@ class VerificationMixin:
                 diff_stat = f"{diff_stat}\n[{TIMING_LOCAL_REPAIR_COMMIT_MESSAGE}]\n{repair.stat}"
                 full_diff = f"{full_diff}{repair.diff}"
                 diff_text = _truncate_text(full_diff, self.max_diff_bytes, label="diff")
-                diff_size = self._verification_numstat(experiment_id, worktree_path, elog)
+                measured = self._verification_numstat(experiment_id, worktree_path, elog)
+                diff_size = measured[0] if measured else None
                 self._store_diff_size(experiment_id, diff_size)
                 diff_size_fields = {
                     "diff_files": diff_size.files if diff_size is not None else None,
@@ -2143,11 +2170,12 @@ class VerificationMixin:
         if final_status == STATUS_SUCCEEDED:
             threshold = pre_review_max_diff_lines()
             if threshold > 0:
-                size = None
+                measured = None
                 for _attempt in range(PRE_REVIEW_MEASURE_ATTEMPTS):
-                    size = self._verification_numstat(experiment_id, worktree_path, elog)
-                    if size is not None:
+                    measured = self._verification_numstat(experiment_id, worktree_path, elog)
+                    if measured is not None:
                         break
+                size, files = measured if measured is not None else (None, None)
                 if size is None:
                     final_status = STATUS_NEEDS_REVIEW
                     error = (
@@ -2162,12 +2190,21 @@ class VerificationMixin:
                     )
                 elif size.lines > threshold:
                     final_status = STATUS_NEEDS_REVIEW
-                    error = pre_review_diff_too_large_reason(size.lines, threshold)
+                    error = pre_review_diff_too_large_reason(size.lines, threshold, files)
+                    # #1202: when the worker already declared the diff unfit
+                    # (SPLIT_NEEDED in its final message), its part titles ride
+                    # along on the event so the planner's split step can reuse
+                    # them instead of guessing.
+                    split_parts = parse_split_needed(worker_final_message)
+                    extra = (
+                        {"split_parts_json": json.dumps(split_parts)} if split_parts else {}
+                    )
                     elog.warning(
                         "verifying", "pre_review_diff_too_large",
                         error,
                         diff_lines=size.lines,
                         threshold=threshold,
+                        **extra,
                     )
 
         self._record_verification_run(

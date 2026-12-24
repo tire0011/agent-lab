@@ -137,7 +137,12 @@ class AdoptionReviewDispatchTests(_EnvIsolation):
         adoption = self._adopt(experiment_id, 301)
 
         self._assert_stopped_before_review(adoption, experiment_id, "diff_too_large:")
-        self.assertEqual(adoption.reason, "diff_too_large: 301 lines > 300; split the issue")
+        # #1207: the reason names the biggest file so the planner splits along it.
+        self.assertTrue(
+            adoption.reason.startswith("diff_too_large: 301 lines > 300; split the issue"),
+            adoption.reason,
+        )
+        self.assertIn("[biggest: sized_change.py:+301/-0]", adoption.reason)
         # The integrated commit is recorded, so the stop is attributable.
         self.assertTrue(adoption.integrated_commit_sha)
 
@@ -162,7 +167,11 @@ class AdoptionReviewDispatchTests(_EnvIsolation):
         experiment_id = "4" * 32
         adoption = self._adopt(experiment_id, 120)
 
-        self.assertEqual(adoption.reason, "diff_too_large: 120 lines > 100; split the issue")
+        self.assertTrue(
+            adoption.reason.startswith("diff_too_large: 120 lines > 100; split the issue"),
+            adoption.reason,
+        )
+        self.assertIn("[biggest: sized_change.py:+120/-0]", adoption.reason)
         self.assertEqual(self.reviewer.calls, [])
 
     def test_the_counted_diff_is_the_reviewed_diff(self):
@@ -172,9 +181,9 @@ class AdoptionReviewDispatchTests(_EnvIsolation):
         real_measure = rss.measure_review_diff
 
         def spy(worktree_path, base_sha, **kwargs):
-            size = real_measure(worktree_path, base_sha, **kwargs)
-            measured.append((worktree_path, base_sha, size))
-            return size
+            result = real_measure(worktree_path, base_sha, **kwargs)
+            measured.append((worktree_path, base_sha, result[0]))
+            return result
 
         experiment_id = "5" * 32
         with patch.object(rss, "measure_review_diff", side_effect=spy):
@@ -198,7 +207,7 @@ class AdoptionReviewDispatchTests(_EnvIsolation):
         base = git(self.fx.repo, "rev-parse", "origin/main").stdout.strip()
         numstat = git(Path(tree), "diff", "--numstat", f"{base}...HEAD").stdout
         self.assertEqual(rss.parse_numstat(numstat).lines, 333)
-        self.assertEqual(rss.measure_review_diff(tree, base).lines, 333)
+        self.assertEqual(rss.measure_review_diff(tree, base)[0].lines, 333)
         self.assertIn("333 lines", adoption.reason)
 
     def test_unmeasurable_diff_fails_closed(self):
@@ -315,7 +324,13 @@ class VerificationStageTests(_EnvIsolation):
         service, exp, result = self._run_experiment(301)
 
         self.assertEqual(result.status, STATUS_NEEDS_REVIEW)
-        self.assertEqual(result.error, "diff_too_large: 301 lines > 300; split the issue")
+        # #1207: the reason names the biggest file so the planner splits along it.
+        self.assertTrue(
+            result.error.startswith("diff_too_large: 301 lines > 300; split the issue"),
+            result.error,
+        )
+        self.assertIn("[biggest: sized_change.py:+301/-0", result.error)
+        self.assertTrue(rss.is_pre_review_size_stop(result.error))
         # The worktree (and its branch) are kept.
         self.assertTrue(Path(service.get_experiment(exp.id).worktree_path).exists())
 
@@ -367,7 +382,12 @@ class VerificationStageTests(_EnvIsolation):
             _service, _exp, result = self._run_experiment(100)
 
         self.assertEqual(result.status, STATUS_NEEDS_REVIEW)
-        self.assertEqual(result.error, "diff_too_large: 350 lines > 300; split the issue")
+        self.assertTrue(
+            result.error.startswith("diff_too_large: 350 lines > 300; split the issue"),
+            result.error,
+        )
+        # #1207: the biggest file is the one grown during the tests.
+        self.assertIn("[biggest: grown.py:+250/-0, sized_change.py:+100/-0", result.error)
 
 
 # ---------------------------------------------------------------------------
@@ -417,11 +437,14 @@ class HelperTests(_EnvIsolation):
             git(repo, "add", ".")
             git(repo, "commit", "-m", "change")
 
-            expected = rss.parse_numstat(git(repo, "diff", "--numstat", f"{base}...HEAD").stdout)
-            self.assertEqual(rss.measure_review_diff(str(repo), base), expected)
+            numstat = git(repo, "diff", "--numstat", f"{base}...HEAD").stdout
+            expected = rss.parse_numstat(numstat)
+            size, files = rss.measure_review_diff(str(repo), base)
+            self.assertEqual(size, expected)
+            self.assertEqual(files, rss.parse_numstat_files(numstat))
             self.assertEqual(expected, rss.DiffSize(3, 7, 30))
             # Without a base the reviewer shows HEAD alone; so does the guard.
-            self.assertEqual(rss.measure_review_diff(str(repo), ""), expected)
+            self.assertEqual(rss.measure_review_diff(str(repo), "")[0], expected)
 
 
 # ---------------------------------------------------------------------------

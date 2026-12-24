@@ -5,11 +5,21 @@ experiment row (``git diff --numstat <base>``, free). This module reads them
 back:
 
 - :func:`parse_numstat` turns numstat output into the three numbers;
+- :func:`parse_numstat_files` keeps the per-file rows, and
+  :func:`top_files_summary` renders the biggest ones into the pre-review
+  ``diff_too_large`` reason (#1207);
+- :func:`prior_code_note` renders the split-part note that points at a
+  size-stopped attempt's branch, with :func:`stop_reason_files` and
+  :func:`files_mentioned_in` picking each part's paths (#1216);
 - :func:`size_vs_verdict` groups finished experiments by changed lines and
   reports, per bucket, how many merged, were blocked by the review or ended
   ``needs_review``;
 - :func:`split_guard_applies` is the planner-side rule: two review-blocked
   attempts that were both large are not retried a third time but split;
+- :func:`forecast_diff_lines` forecasts an issue's changed lines from the
+  body's backticked file paths and function names, change items and explicit
+  cap plus caller-passed history - pure, no model, no DB, not wired in yet
+  (#1213);
 - :func:`backfill_diff_sizes` fills the numbers for older rows from branches
   that still exist.
 
@@ -19,10 +29,12 @@ Nothing here writes to GitHub.
 from __future__ import annotations
 
 import os
+import re
 import sqlite3
 import subprocess
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from statistics import median
 from typing import Any, Iterable
 
 # Upper bounds (inclusive) of the changed-line buckets; the last is open.
@@ -100,6 +112,25 @@ def parse_numstat(output: str) -> DiffSize:
 def _count(value: str) -> int:
     value = value.strip()
     return int(value) if value.isdigit() else 0
+
+
+def parse_numstat_files(output: str) -> list[tuple[str, int, int]]:
+    """Per-file rows of ``git diff --numstat`` output: ``(path, added, removed)`` (#1207).
+
+    One tuple per numstat line, with the same :func:`_count` values
+    :func:`parse_numstat` sums - a binary file (``-\\t-\\tpath``) keeps its
+    entry as ``(path, 0, 0)`` - so the rows decompose :func:`parse_numstat`
+    exactly.
+    """
+    files: list[tuple[str, int, int]] = []
+    for line in (output or "").splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("\t", 2)
+        if len(parts) < 3:
+            continue
+        files.append((parts[2], _count(parts[0]), _count(parts[1])))
+    return files
 
 
 def bucket_of(lines: int) -> str:
@@ -216,9 +247,33 @@ def pre_review_max_diff_lines() -> int:
         return split_diff_lines()
 
 
-def pre_review_diff_too_large_reason(lines: int, threshold: int) -> str:
-    """The needs_review reason when a verified diff is over the threshold (#1178)."""
-    return f"{PRE_REVIEW_TOO_LARGE_PREFIX} {lines} lines > {threshold}; split the issue"
+def top_files_summary(files: Iterable[tuple[str, int, int]], limit: int = 5) -> str:
+    """The biggest files of a diff as ``path:+added/-removed`` (#1207).
+
+    Sorted by changed lines (added + removed), largest first; files beyond
+    *limit* collapse into a ``(+N more)`` tail.
+    """
+    rows = sorted(files, key=lambda row: (-(row[1] + row[2]), row[0]))
+    parts = [f"{path}:+{added}/-{removed}" for path, added, removed in rows[:limit]]
+    if len(rows) > limit:
+        parts.append(f"(+{len(rows) - limit} more)")
+    return ", ".join(parts)
+
+
+def pre_review_diff_too_large_reason(
+    lines: int, threshold: int, files: Iterable[tuple[str, int, int]] | None = None,
+) -> str:
+    """The needs_review reason when a verified diff is over the threshold (#1178).
+
+    With *files* (the per-file numstat rows, #1207) the reason names the
+    biggest files so the planner splits along the real diff; the text still
+    starts with :data:`PRE_REVIEW_TOO_LARGE_PREFIX`, so
+    :func:`is_pre_review_size_stop` keeps recognizing it.
+    """
+    reason = f"{PRE_REVIEW_TOO_LARGE_PREFIX} {lines} lines > {threshold}; split the issue"
+    if files:
+        reason += f" [biggest: {top_files_summary(files)}]"
+    return reason
 
 
 # Reason prefixes of the pre-review guard (#1178). A too-large stop marks the
@@ -235,6 +290,213 @@ def is_pre_review_size_stop(*reasons: Any) -> bool:
     return any(str(reason or "").startswith(PRE_REVIEW_TOO_LARGE_PREFIX) for reason in reasons)
 
 
+def prior_code_note(branch: Any, pr_number: Any, files: Iterable[Any]) -> str:
+    """The split-part note pointing at a size-stopped attempt's code (#1216).
+
+    Pure formatting; empty without a branch. Unknown PR or paths are omitted.
+    """
+    branch = str(branch or "").strip()
+    if not branch:
+        return ""
+    try:
+        pr = f", PR #{int(pr_number)}" if pr_number is not None and str(pr_number).strip() else ""
+    except (TypeError, ValueError):
+        pr = ""
+    paths = [str(path).strip() for path in files if str(path or "").strip()]
+    scoped = f" -- {' '.join(paths)}" if paths else ""
+    return (
+        f"**Earlier attempt's code (stopped only on size):** branch `{branch}`{pr}. "
+        f"Start from it: `git diff origin/main...origin/{branch}{scoped}`, "
+        f"keep only what this part asks for, and cut the rest."
+    )
+
+
+def stop_reason_files(reason: Any) -> list[str]:
+    """The paths a size-stop reason names: ``[biggest: a.py:+3/-1]`` -> ``["a.py"]`` (#1216)."""
+    match = re.search(r"\[biggest:\s*([^\]]*)\]", str(reason or ""))
+    if not match:
+        return []
+    paths: list[str] = []
+    for item in match.group(1).split(","):
+        path = item.strip().rsplit(":+", 1)[0].strip()
+        if path and not path.startswith("(") and path not in paths:
+            paths.append(path)
+    return paths
+
+
+def files_mentioned_in(files: Iterable[Any], *texts: Any) -> list[str]:
+    """The paths of *files* that *texts* mention, or all of them when none do (#1216).
+
+    Full paths win over basename mentions; a part naming nothing keeps all.
+    """
+    paths = [str(path).strip() for path in files if str(path or "").strip()]
+    haystack = " ".join(str(text or "") for text in texts)
+    mentioned = [path for path in paths if path in haystack]
+    if not mentioned:
+        mentioned = [path for path in paths if os.path.basename(path) in haystack]
+    return mentioned or paths
+
+
+@dataclass(frozen=True, slots=True)
+class Forecast:
+    """The forecast changed lines and which feature drove the number (#1213)."""
+
+    lines: int
+    basis: str
+
+
+# Fallback changed-lines estimate per change item when no earlier experiment
+# touched the named files (#1213).
+FORECAST_LINES_PER_ITEM = 60
+
+_BACKTICK_RE = re.compile(r"`([^`\n]+)`")
+# A bare identifier, optionally with a call's argument list: `foo`, `foo()`
+# and `foo(x)` are one function name (#1213 review fix).
+_FUNC_SPAN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(.*\))?$")
+# A bare file name whose extension starts with a letter (`x.py`, not `3.14`).
+_FILE_SPAN_RE = re.compile(r"^[A-Za-z0-9_.\-]+\.[A-Za-z][A-Za-z0-9]*$")
+# Numbered or bulleted change items; horizontal whitespace only, so an empty
+# marker never borrows the next line's content (#1213 review fix).
+_CHANGE_ITEM_RE = re.compile(r"^[ \t]*(?:\d+[.)]|[-*+])[ \t]+\S", re.MULTILINE)
+_CAP_RE = re.compile(
+    r"(?:at most|no more than|up to|kept to|limited to|capped at|cap of|"
+    r"max(?:imum)?(?: of)?|under|within|below|budget of|limit of|less than|fewer than)"
+    r"\s+(\d+)\s*[-\s]?lines?"
+    r"|(\d+)\s*[-\s]?lines?\s+(?:cap|limit|budget|max|maximum)",
+    re.IGNORECASE,
+)
+
+
+def _classify_span(span: str) -> tuple[str, str] | None:
+    """One backticked span as ``("file", path)`` or ``("function", name)``, else None.
+
+    Only actual file paths and function names count: commands, quoted
+    literals, numbers and flags are excluded, and `foo`, `foo()` and `foo(x)`
+    normalize to the one function name `foo` (#1213 review fix).
+    """
+    span = span.strip()
+    if not span:
+        return None
+    if "/" in span or "\\" in span:
+        return None if any(ch.isspace() for ch in span) else ("file", span)
+    match = _FUNC_SPAN_RE.match(span)
+    if match:
+        return ("function", match.group(1))
+    if not any(ch.isspace() for ch in span) and _FILE_SPAN_RE.match(span):
+        return ("file", span)
+    return None
+
+
+def _classified_spans(issue_body: Any) -> Iterable[tuple[str, str]]:
+    """The classified backticked spans of a body, in order of appearance."""
+    for match in _BACKTICK_RE.finditer(str(issue_body or "")):
+        classified = _classify_span(match.group(1))
+        if classified:
+            yield classified
+
+
+def backticked_names(issue_body: Any) -> list[str]:
+    """The distinct backticked file paths and function names of a body (#1213)."""
+    names: list[str] = []
+    for _, name in _classified_spans(issue_body):
+        if name not in names:
+            names.append(name)
+    return names
+
+
+def backticked_files(issue_body: Any) -> list[str]:
+    """Only the backticked file paths - the names history matching uses (#1213).
+
+    A function name never marks an earlier experiment as touching the same
+    files, so `foo` does not match a history row for `modules/foo.py`.
+    """
+    files: list[str] = []
+    for kind, name in _classified_spans(issue_body):
+        if kind == "file" and name not in files:
+            files.append(name)
+    return files
+
+
+def count_change_items(issue_body: Any) -> int:
+    """The number of numbered or bulleted lines in a body (#1213).
+
+    Horizontal whitespace only: an empty marker never borrows the next
+    line's content, so each counted item has content on its own line.
+    """
+    return len(_CHANGE_ITEM_RE.findall(str(issue_body or "")))
+
+
+def explicit_line_cap(issue_body: Any) -> int | None:
+    """The explicit line cap of a body ('at most N lines', 'kept to N lines'), if any (#1213)."""
+    match = _CAP_RE.search(str(issue_body or ""))
+    if not match:
+        return None
+    return int(match.group(1) or match.group(2))
+
+
+def _touches_named_file(files: Any, named_files: list[str]) -> bool:
+    """True when a history entry's files overlap the body's backticked file paths.
+
+    Full paths win, then basenames - the same matching :func:`files_mentioned_in`
+    uses, so `review_size_stats.py` matches ``modules/review_size_stats.py``.
+    Function names are never passed here (#1213 review fix).
+    """
+    if isinstance(files, str):
+        files = [files]
+    name_set = set(named_files)
+    for path in files or []:
+        path = str(path).strip()
+        if path and (path in name_set or os.path.basename(path) in name_set):
+            return True
+    return False
+
+
+def forecast_diff_lines(issue_body: Any, history: Iterable[tuple[Any, Any]]) -> Forecast:
+    """Forecast an issue's changed lines, deterministically (#1213, part A of #1184).
+
+    Pure: no model call and no DB - *history* is the caller's plain list of
+    ``(files, lines)`` tuples. The number is driven by, in order:
+
+    - the median changed lines of the history entries that touched a file
+      path named in backticks in the body (function names never match);
+    - failing that, a per-item estimate: the change-item count (numbered or
+      bulleted lines) times :data:`FORECAST_LINES_PER_ITEM`, floored at one
+      item;
+    - an explicit cap ("at most N lines", "tests kept to N lines") lowers
+      either number to N.
+
+    ``basis`` says which feature drove the number. Not wired in anywhere yet.
+    """
+    body = str(issue_body or "")
+    named_files = backticked_files(body)
+    matching: list[int] = []
+    for entry in history or []:
+        try:
+            files, lines = entry
+            value = int(lines)
+        except (TypeError, ValueError):
+            continue  # a half-written or unreadable row is skipped, never fatal
+        if _touches_named_file(files, named_files):
+            matching.append(value)
+    if matching:
+        lines = int(median(matching))
+        basis = (
+            f"history median of {len(matching)} earlier experiment(s) "
+            f"that touched the same named files"
+        )
+    else:
+        items = count_change_items(body)
+        lines = max(items, 1) * FORECAST_LINES_PER_ITEM
+        basis = (
+            f"per-item estimate: {items} change item(s) x {FORECAST_LINES_PER_ITEM} lines"
+            f" (minimum one item; no earlier experiment touched the named files)"
+        )
+    cap = explicit_line_cap(body)
+    if cap is not None and cap < lines:
+        return Forecast(cap, f"explicit cap of {cap} lines lowered the forecast of {lines} ({basis})")
+    return Forecast(lines, basis)
+
+
 def review_diff_numstat_args(base_sha: str) -> list[str]:
     """The git arguments that count the diff :mod:`modules.nexus_reviewer` shows.
 
@@ -248,8 +510,14 @@ def review_diff_numstat_args(base_sha: str) -> list[str]:
     return ["show", "--numstat", "--no-color", "--format=", "HEAD"]
 
 
-def measure_review_diff(worktree_path: str, base_sha: str, *, timeout: int = 60) -> DiffSize:
-    """Count the review diff of *worktree_path* with :func:`parse_numstat`.
+def measure_review_diff(
+    worktree_path: str, base_sha: str, *, timeout: int = 60,
+) -> tuple[DiffSize, list[tuple[str, int, int]]]:
+    """Measure the review diff of *worktree_path* in one git run (#1207).
+
+    Returns the :func:`parse_numstat` size and the :func:`parse_numstat_files`
+    rows parsed from the same numstat output, so the pre-review reason can
+    name the biggest files without measuring twice.
 
     Raises (``subprocess`` or ``OSError``) when git cannot measure it; the
     caller decides - the pre-review guard never treats that as "small".
@@ -258,7 +526,8 @@ def measure_review_diff(worktree_path: str, base_sha: str, *, timeout: int = 60)
         ["git", "-C", str(worktree_path), *review_diff_numstat_args(base_sha)],
         capture_output=True, text=True, timeout=timeout, check=True,
     )
-    return parse_numstat(proc.stdout or "")
+    output = proc.stdout or ""
+    return parse_numstat(output), parse_numstat_files(output)
 
 
 @dataclass(frozen=True)
@@ -287,7 +556,10 @@ def pre_review_check(
     Disabled (threshold 0): always allowed, nothing is measured. Enabled: the
     diff is measured (one retry); a diff over *threshold* or a measurement
     that keeps failing is refused - the guard fails closed, so an unknown
-    size never reaches the paid review.
+    size never reaches the paid review. The *measure* hook returns a
+    :class:`DiffSize` or a ``(DiffSize, files)`` tuple like
+    :func:`measure_review_diff`; a tuple's files ride along into the
+    too-large reason (#1207).
     """
     threshold = pre_review_max_diff_lines() if threshold is None else threshold
     if threshold <= 0:
@@ -296,12 +568,17 @@ def pre_review_check(
     last_error = ""
     for _ in range(PRE_REVIEW_MEASURE_ATTEMPTS):
         try:
-            size = measure(worktree_path, base_sha)
+            measured = measure(worktree_path, base_sha)
+            # The hook returns a DiffSize, or a (DiffSize, files) tuple like
+            # measure_review_diff (#1207); a plain size keeps the old reason.
+            size, files = measured if isinstance(measured, tuple) else (measured, None)
         except Exception as exc:  # noqa: BLE001 - every failure is reported, never "small"
             last_error = f"{type(exc).__name__}: {exc}".strip()
             continue
         if size.lines > threshold:
-            return PreReviewCheck(threshold, size, pre_review_diff_too_large_reason(size.lines, threshold))
+            return PreReviewCheck(
+                threshold, size, pre_review_diff_too_large_reason(size.lines, threshold, files),
+            )
         return PreReviewCheck(threshold, size, None)
     reason = (
         f"{PRE_REVIEW_UNMEASURED_PREFIX} git could not count the diff against "
