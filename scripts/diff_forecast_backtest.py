@@ -69,7 +69,10 @@ def diff_files_of(diff_text: Any) -> list[str]:
 
 def _parse_ts(value: Any) -> datetime | None:
     try:
-        return datetime.fromisoformat(str(value))
+        ts = datetime.fromisoformat(str(value))
+        if ts.tzinfo is None:
+            return ts.replace(tzinfo=timezone.utc)
+        return ts.astimezone(timezone.utc)
     except ValueError:
         return None
 
@@ -80,11 +83,12 @@ def load_sized_finished(conn: sqlite3.Connection) -> list[dict[str, Any]]:
         rows = conn.execute(
             "SELECT id, goal, created_at, ended_at, diff_added, diff_removed, diff_text "
             "FROM experiments WHERE ended_at IS NOT NULL "
-            "AND diff_added IS NOT NULL AND diff_removed IS NOT NULL "
-            "ORDER BY ended_at ASC"
+            "AND diff_added IS NOT NULL AND diff_removed IS NOT NULL"
         ).fetchall()
-    except sqlite3.OperationalError:
-        return []  # an older DB without the diff-size columns (#821)
+    except sqlite3.OperationalError as exc:
+        if str(exc).startswith(("no such column:", "no such table: experiments")):
+            return []  # legacy schema
+        raise
     experiments = []
     for row in rows:
         created, ended = _parse_ts(row[2]), _parse_ts(row[3])
@@ -95,6 +99,7 @@ def load_sized_finished(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             "created_at": created, "ended_at": ended,
             "files": diff_files_of(row[6]), "lines": int(row[4]) + int(row[5]),
         })
+    experiments.sort(key=lambda exp: exp["ended_at"])
     return experiments
 
 

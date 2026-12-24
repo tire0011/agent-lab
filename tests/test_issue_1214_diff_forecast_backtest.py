@@ -6,9 +6,12 @@ before each target's created_at may enter its history.
 
 from __future__ import annotations
 
+import io
 import sqlite3
 import sys
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from unittest.mock import patch
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -56,6 +59,52 @@ class BacktestCountsTest(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.conn.close()
+
+    def test_interrupted_query_fails_without_report_then_recovers(self):
+        self.conn.set_progress_handler(lambda: 1, 1)
+        with self.assertRaisesRegex(sqlite3.OperationalError, "interrupted"):
+            script.load_sized_finished(self.conn)
+        self.conn.set_progress_handler(None, 0)
+        self.assertEqual(script.backtest(self.conn, now=NOW)["experiments"], 4)
+
+        db = sqlite3.connect(":memory:")
+        db.execute("CREATE TABLE experiments (id, goal, created_at, ended_at, diff_added, diff_removed, diff_text)")
+        db.set_progress_handler(lambda: 1, 1)
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with (
+            patch.object(script, "connect_read_only", return_value=db),
+            redirect_stdout(stdout), redirect_stderr(stderr),
+        ):
+            self.assertEqual(script.main(["--db", "fixture"]), 1)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertIn("interrupted", stderr.getvalue())
+        with self.assertRaises(sqlite3.ProgrammingError):
+            db.execute("SELECT 1")
+
+    def test_legacy_schema(self):
+        self.conn.execute("DROP TABLE experiments")
+        self.assertEqual(script.load_sized_finished(self.conn), [])
+        self.conn.execute("CREATE TABLE experiments (id TEXT)")
+        self.assertEqual(script.load_sized_finished(self.conn), [])
+
+    def test_mixed_naive_and_offset_timestamps(self):
+        expected = script.backtest(self.conn, now=NOW)
+        self.conn.execute("UPDATE experiments SET created_at=datetime(created_at), "
+                          "ended_at=datetime(ended_at) WHERE id != 'e2'")
+        self.conn.execute("UPDATE experiments SET ended_at='2026-01-02T03:00:00+02:00' "
+                          "WHERE id='e2'")
+        self.assertEqual(script.backtest(self.conn, now=NOW), expected)
+
+    def test_partial_rows_and_read_only_rerun(self):
+        expected = script.backtest(self.conn, now=NOW)
+        for column in ("created_at", "ended_at", "diff_added", "diff_removed"):
+            self.conn.execute("INSERT INTO experiments SELECT ?, goal, created_at, "
+                              "ended_at, diff_added, diff_removed, diff_text "
+                              "FROM experiments WHERE id='e1'", (column,))
+            self.conn.execute(f"UPDATE experiments SET {column}=NULL WHERE id=?", (column,))
+        self.conn.execute("PRAGMA query_only=ON")
+        for _ in range(2):
+            self.assertEqual(script.backtest(self.conn, now=NOW), expected)
 
     def test_counts_precision_recall_median_error(self) -> None:
         report = script.backtest(self.conn, days=30, now=NOW)
