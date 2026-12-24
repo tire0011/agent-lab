@@ -324,7 +324,13 @@ class VerificationStageTests(_EnvIsolation):
         service, exp, result = self._run_experiment(301)
 
         self.assertEqual(result.status, STATUS_NEEDS_REVIEW)
-        self.assertEqual(result.error, "diff_too_large: 301 lines > 300; split the issue")
+        # #1207: the reason names the biggest file so the planner splits along it.
+        self.assertTrue(
+            result.error.startswith("diff_too_large: 301 lines > 300; split the issue"),
+            result.error,
+        )
+        self.assertIn("[biggest: sized_change.py:+301/-0", result.error)
+        self.assertTrue(rss.is_pre_review_size_stop(result.error))
         # The worktree (and its branch) are kept.
         self.assertTrue(Path(service.get_experiment(exp.id).worktree_path).exists())
 
@@ -376,7 +382,12 @@ class VerificationStageTests(_EnvIsolation):
             _service, _exp, result = self._run_experiment(100)
 
         self.assertEqual(result.status, STATUS_NEEDS_REVIEW)
-        self.assertEqual(result.error, "diff_too_large: 350 lines > 300; split the issue")
+        self.assertTrue(
+            result.error.startswith("diff_too_large: 350 lines > 300; split the issue"),
+            result.error,
+        )
+        # #1207: the biggest file is the one grown during the tests.
+        self.assertIn("[biggest: grown.py:+250/-0, sized_change.py:+100/-0", result.error)
 
 
 # ---------------------------------------------------------------------------

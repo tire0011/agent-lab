@@ -162,7 +162,10 @@ class OversizedAttemptEventTests(_EnvIsolation):
             301, "Too big for one diff.\nSPLIT_NEEDED: part one, part two"
         )
         self.assertEqual(result.status, STATUS_NEEDS_REVIEW)
-        self.assertEqual(result.error, "diff_too_large: 301 lines > 300; split the issue")
+        self.assertTrue(
+            result.error.startswith("diff_too_large: 301 lines > 300; split the issue"),
+            result.error,
+        )
 
         event = self._size_stop_event(service, exp.id)
         self.assertEqual(event["diff_lines"], 301)

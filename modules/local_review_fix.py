@@ -207,12 +207,13 @@ def _repair(adoption, tree, head, base, summary, experiment_id, elog, remaining,
 
 
 def _numstat_measure(candidate: str):
-    """A pre_review_check measure counting the ``<base>..<candidate>`` diff (#1182)."""
-    def measure(worktree_path: str, base_sha: str) -> review_size_stats.DiffSize:
-        return review_size_stats.parse_numstat(_git(
+    """A pre_review_check measure counting the ``<base>..<candidate>`` diff (#1182, #1207)."""
+    def measure(worktree_path: str, base_sha: str):
+        output = _git(
             Path(worktree_path), "diff", "--numstat", "--no-color", "--no-ext-diff",
             "--no-textconv", base_sha, candidate,
-        ))
+        )
+        return review_size_stats.parse_numstat(output), review_size_stats.parse_numstat_files(output)
     return measure
 
 
