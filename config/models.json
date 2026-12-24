@@ -150,6 +150,46 @@
         "controller"
       ],
       "description": "NVIDIA Nemotron 3.5 Lightning via Requesty (price 0 on 2026-12-14): fast model, second pool. Keep the Requesty key without credit."
+    },
+    {
+      "id": "publicai-qwen-sea-lion-397b",
+      "base_url": "https://api.publicai.co/v1",
+      "api_key_env": "PUBLICAI_API_KEY",
+      "cost": "free",
+      "model": "aisingapore/Qwen-SEA-LION-v5-397B-A17B",
+      "roles": [
+        "analysis",
+        "planning",
+        "review"
+      ],
+      "description": "Qwen SEA-LION v5 397B (MoE, 17B active, 262k context) via Public AI: the strongest model there, thinks first. $0.50/$2 per 1M tokens. Paid from the starter credit (2026-12-24); keep the account without a payment method, then an empty credit is an error and the next model is tried."
+    },
+    {
+      "id": "publicai-qwen-sea-lion-27b",
+      "base_url": "https://api.publicai.co/v1",
+      "api_key_env": "PUBLICAI_API_KEY",
+      "cost": "free",
+      "model": "aisingapore/Qwen-SEA-LION-v5-27B",
+      "roles": [
+        "analysis",
+        "planning",
+        "review",
+        "controller"
+      ],
+      "description": "Qwen SEA-LION v5 27B (262k context) via Public AI: cheap general model. $0.20/$0.40 per 1M tokens. Paid from the starter credit (2026-12-24); keep the account without a payment method, then an empty credit is an error and the next model is tried."
+    },
+    {
+      "id": "publicai-apertus-70b",
+      "base_url": "https://api.publicai.co/v1",
+      "api_key_env": "PUBLICAI_API_KEY",
+      "cost": "free",
+      "model": "swiss-ai/apertus-v1.5-70b",
+      "roles": [
+        "analysis",
+        "planning",
+        "review"
+      ],
+      "description": "Apertus v1.5 70B (262k context) via Public AI: fully open model from Switzerland (ETH, EPFL, CSCS). $0.82/$2.92 per 1M tokens. Paid from the starter credit (2026-12-24); keep the account without a payment method, then an empty credit is an error and the next model is tried."
     }
   ]
 }
