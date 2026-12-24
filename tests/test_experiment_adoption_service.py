@@ -385,6 +385,9 @@ class AdoptionRepoFixture:
             _wait_for_thread(self.adoption_service, experiment_id, timeout=0.1)
             adoption = self.adoption_service.get(experiment_id)
             if adoption.status not in {STATUS_QUEUED, STATUS_ADOPTING}:
+                # The status is stored before the thread writes to the issue:
+                # let it finish, or a test looks for a comment too early.
+                _wait_for_thread(self.adoption_service, experiment_id, timeout=max(0.0, deadline - time.time()))
                 return adoption
             time.sleep(0.05)
         raise AssertionError(f"adoption did not finish for {experiment_id}")
