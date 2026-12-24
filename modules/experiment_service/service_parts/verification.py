@@ -1545,45 +1545,77 @@ class VerificationMixin:
         return asyncio.run(LlamaCppClient(timeout=120).complete(prompt, max_tokens=2048))
 
     def _try_near_miss_trim(
-        self, experiment_id: str, worktree_path: str, test_command: list[str] | None,
+        self, experiment_id: str, worktree_path: str, test_command: list[str],
         size: DiffSize, threshold: int, files: list[tuple[str, int, int]] | None,
         elog: ExperimentLogger,
-    ) -> tuple[bool, int]:
-        """#1209: up to 2 free local trim attempts; returns (saved, after_lines).
-
-        Each attempt applies the model's SEARCH/REPLACE blocks, re-runs tests
-        and re-measures; the original tree is restored after every failure.
-        Owner rule (no test-file changes) is enforced in ``diff_trim.apply_trim``.
-        """
-        from modules.diff_trim import apply_trim, trim_prompt
-        before_tree = self._worktree_tree(worktree_path, elog)
-        diff_text = _run_git(["diff", "HEAD"], cwd=worktree_path, elog=elog, phase="verifying").stdout
+    ) -> tuple[bool, int, str | None]:
+        """#1209: up to 2 free local trim attempts -> (saved, after_lines, before_tree).
+        Prompt diff = the staged worktree vs base the numstat measures (git failure
+        aborts). Tests re-run under the monitored runner (restricted privileges,
+        watchdog, process tracking). Owner rule enforced twice: apply_trim refuses
+        protected paths and code-line changes, and the whole tree is compared after
+        the test run so no test file may differ, even via the tests themselves.
+        Every failure restores the original tree; an unconfirmed restore fails closed."""
+        from modules.diff_trim import apply_trim, is_protected_path, trim_prompt
         after_lines = size.lines
-        for attempt in range(1, 3):
-            started, tests_ok, ok, detail = time.monotonic(), False, False, ""
+        try:
+            before_tree = self._worktree_tree(worktree_path, elog)
+            base = self.get_experiment(experiment_id).base_commit_sha or "HEAD"
+            with tempfile.TemporaryDirectory(prefix="trim-index-") as index_dir:
+                env = dict(os.environ, GIT_INDEX_FILE=str(Path(index_dir) / "index"))
+                for args in (["read-tree", "HEAD"], ["add", "-A"],
+                             ["diff", "--cached", "--no-color", base]):
+                    proc = _run_git(args, cwd=worktree_path, env=env, elog=elog, phase="verifying")
+                    proc.check_returncode()
+                diff_text = proc.stdout
+        except Exception as exc:  # noqa: BLE001 - setup failures never escape the stop
+            elog.warning("verifying", "pre_review_trim_error", f"trim setup failed: {exc}")
+            return False, after_lines, None
+        eligible = [path for path, _a, _r in files or []]
+        for attempt in (1, 2):
+            if self._ended_from_outside(experiment_id):
+                return False, after_lines, before_tree
+            started, tests_ok, saved, detail = time.monotonic(), False, False, ""
             try:
-                output = self._call_trim_model(trim_prompt(diff_text, threshold, files or []))
-                ok, detail = apply_trim(worktree_path, output)
-                if ok and test_command:
-                    tests_ok = subprocess.run(
-                        test_command, cwd=worktree_path, capture_output=True,
-                        text=True, timeout=600,
-                    ).returncode == 0
-                measured = self._verification_numstat(experiment_id, worktree_path, elog)
-                after_lines = measured[0].lines if measured else size.lines
+                ok, detail = apply_trim(worktree_path, self._call_trim_model(
+                    trim_prompt(diff_text, threshold, files or [])), eligible)
+                if ok:
+                    run = run_verification_test_monitored(
+                        test_command, cwd=worktree_path, run_id=experiment_id, restrict_privileges=True,
+                        config=self._get_test_watchdog_config(),
+                        on_process=lambda process: self._track_process(experiment_id, process))
+                    tests_ok = run.exit_code == 0 and not run.timed_out
+                    measured = self._verification_numstat(experiment_id, worktree_path, elog)
+                    after_lines = measured[0].lines if measured else size.lines
+                    changed = self._tree_diff_names(
+                        before_tree, self._worktree_tree(worktree_path, elog), worktree_path, elog)
+                    protected = [p for p in changed if is_protected_path(p)]
+                    if protected:
+                        ok, detail = False, f"trim changed protected file(s): {', '.join(protected)}"
+                    elif not tests_ok:
+                        ok, detail = False, f"tests failed after the trim (exit {run.exit_code})"
+                    elif not measured or after_lines > threshold:
+                        ok, detail = False, f"still {after_lines} lines after the trim"
+                    else:
+                        saved = True  # the re-verify re-runs every gate on this tree
             except Exception as exc:  # noqa: BLE001 - a failed trim never blocks the stop
-                ok, detail, after_lines = False, str(exc), size.lines
-            saved = ok and tests_ok and after_lines <= threshold
-            (elog.info if saved else elog.warning)(
-                "verifying", "pre_review_trim",
-                f"trim attempt {attempt}: {'saved' if saved else detail}",
-                attempt=attempt, before_lines=size.lines, after_lines=after_lines,
-                tests_ok=tests_ok, latency_s=round(time.monotonic() - started, 2),
-            )
+                saved, detail = False, f"{type(exc).__name__}: {exc}"
+            try:
+                (elog.info if saved else elog.warning)(
+                    "verifying", "pre_review_trim", f"trim attempt {attempt}: {'saved' if saved else detail}",
+                    attempt=attempt, before_lines=size.lines, after_lines=after_lines,
+                    tests_ok=tests_ok, latency_s=round(time.monotonic() - started, 2))
+            except Exception:  # logging must never escape the size-stop path
+                pass
             if saved:
-                return True, after_lines
-            self._restore_worktree_tree(worktree_path, before_tree, elog)
-        return False, after_lines
+                return True, after_lines, before_tree
+            try:
+                self._restore_worktree_tree(worktree_path, before_tree, elog)
+            except Exception as exc:  # fail closed: never retry on an unconfirmed tree
+                elog.error("verifying", "pre_review_trim_restore_failed",
+                           f"could not restore the worktree after trim attempt {attempt}: {exc}; stopping")
+                return False, after_lines, before_tree
+        return False, after_lines, before_tree
 
     def _autofix_diff_check_whitespace(
         self,
@@ -1750,6 +1782,7 @@ class VerificationMixin:
         allow_timing_model_calls: bool = True,
         verification_kind: str = "verification",
         worker_final_message: str | None = None,
+        allow_trim: bool = True,
     ) -> Experiment:
         if elog is None:
             elog = self.get_experiment_logger(experiment_id)
@@ -2237,27 +2270,53 @@ class VerificationMixin:
                         "verifying", "pre_review_diff_unmeasured", error, threshold=threshold,
                     )
                 elif size.lines > threshold:
-                    # #1209: near-miss salvage - a free local trim before giving up.
-                    saved, after_lines = False, size.lines
-                    trim_tried = is_near_miss(size.lines, threshold)
+                    # #1209: near-miss salvage - free local trim attempts first, only
+                    # with a real local test command (under GitHub Actions the command
+                    # is a display value and the reviewed commit could not contain the
+                    # trim). A saved trim re-verifies end to end so every gate and
+                    # artifact reflects it; allow_trim=False bounds the recursion.
+                    after_lines = size.lines
+                    trim_tried = allow_trim and use_local_tests and is_near_miss(size.lines, threshold)
                     if trim_tried:
-                        saved, after_lines = self._try_near_miss_trim(
-                            experiment_id, worktree_path, test_command,
-                            size, threshold, files, elog,
-                        )
-                    if not saved:
-                        final_status = STATUS_NEEDS_REVIEW
-                        error = pre_review_diff_too_large_reason(size.lines, threshold, files)
-                        if trim_tried:
-                            error += f" (trim tried: {after_lines} lines after)"
-                        split_parts = parse_split_needed(worker_final_message)
-                        extra = (
-                            {"split_parts_json": json.dumps(split_parts)} if split_parts else {}
-                        )
-                        elog.warning(
-                            "verifying", "pre_review_diff_too_large",
-                            error, diff_lines=size.lines, threshold=threshold, **extra,
-                        )
+                        saved, after_lines, before_tree = self._try_near_miss_trim(
+                            experiment_id, worktree_path, test_command, size, threshold, files, elog)
+                        if saved:
+                            try:
+                                return self._verify(
+                                    experiment_id, worktree_path, elog, allow_trim=False,
+                                    github_work_tracking=github_work_tracking, repair_iteration=repair_iteration,
+                                    soft_findings_to_reviewer=soft_findings_to_reviewer,
+                                    abort_on_test_stall=abort_on_test_stall,
+                                    allow_timing_model_calls=allow_timing_model_calls,
+                                    verification_kind=verification_kind, worker_final_message=worker_final_message)
+                            except Exception as exc:  # noqa: BLE001 - fail closed, restore
+                                elog.error("verifying", "pre_review_trim_reverify_failed",
+                                           f"re-verification of the trimmed tree failed: {exc}")
+                                if before_tree is not None:
+                                    try:
+                                        self._restore_worktree_tree(worktree_path, before_tree, elog)
+                                    except Exception as restore_exc:  # noqa: BLE001
+                                        elog.error("verifying", "pre_review_trim_restore_failed",
+                                                   f"could not restore the worktree: {restore_exc}")
+                    final_status = STATUS_NEEDS_REVIEW
+                    error = pre_review_diff_too_large_reason(size.lines, threshold, files)
+                    if trim_tried:
+                        error += f" (trim tried: {after_lines} lines after)"
+                    # #1202: when the worker already declared the diff unfit
+                    # (SPLIT_NEEDED in its final message), its part titles ride
+                    # along on the event so the planner's split step can reuse
+                    # them instead of guessing.
+                    split_parts = parse_split_needed(worker_final_message)
+                    extra = (
+                        {"split_parts_json": json.dumps(split_parts)} if split_parts else {}
+                    )
+                    elog.warning(
+                        "verifying", "pre_review_diff_too_large",
+                        error,
+                        diff_lines=size.lines,
+                        threshold=threshold,
+                        **extra,
+                    )
 
         self._record_verification_run(
             experiment_id,

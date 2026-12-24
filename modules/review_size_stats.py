@@ -251,26 +251,17 @@ def pre_review_max_diff_lines() -> int:
 # Near-miss salvage (#1209): a diff at most this factor over the threshold gets
 # a free local trim pass before the split stop. 0 turns it off.
 NEAR_MISS_FACTOR_ENV = "NEXUS_NEAR_MISS_FACTOR"
-DEFAULT_NEAR_MISS_FACTOR = 1.5
-
-
-def near_miss_factor() -> float:
-    raw = os.environ.get(NEAR_MISS_FACTOR_ENV, "").strip()
-    if not raw:
-        return DEFAULT_NEAR_MISS_FACTOR
-    try:
-        return max(0.0, float(raw))
-    except ValueError:
-        return DEFAULT_NEAR_MISS_FACTOR
 
 
 def is_near_miss(lines: int, threshold: int, factor: float | None = None) -> bool:
-    """True when *lines* is over *threshold* but within *factor* x it (#1209).
-    *factor* defaults to :func:`near_miss_factor` (env, default 1.5); 0 = off."""
-    if threshold <= 0 or lines <= threshold:
-        return False
-    f = near_miss_factor() if factor is None else factor
-    return f > 0 and lines <= threshold * f
+    """Over *threshold* but within *factor* x it (#1209); factor 0 (env
+    NEXUS_NEAR_MISS_FACTOR, default 1.5) turns the feature off."""
+    if factor is None:
+        try:
+            factor = max(0.0, float(os.environ.get(NEAR_MISS_FACTOR_ENV, "") or 1.5))
+        except ValueError:
+            factor = 1.5
+    return threshold > 0 and lines > threshold and factor > 0 and lines <= threshold * factor
 
 
 def top_files_summary(files: Iterable[tuple[str, int, int]], limit: int = 5) -> str:
