@@ -123,12 +123,15 @@ def _snapshot(root: Path, numstat_files: list[tuple[str, int, int]]) -> dict[str
     return snapshot
 
 
+_TMP_PREFIX = ".nexus-diff-trim-restore-"  # restore temp files this module owns (#1273)
+
+
 def _replace_bytes(path: Path, data: bytes) -> None:
     """Write *data* to *path* via a temp file + os.replace (#1257).
 
     A link swapped in after any check is replaced atomically, never followed,
     and a failure before the replace leaves the destination untouched."""
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".restore-")
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f"{_TMP_PREFIX}{os.getpid()}-")
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
@@ -153,8 +156,11 @@ def _restore(root: Path, snapshot: dict[str, bytes | None]) -> list[str]:
         try:
             if path.parent.resolve() != path.parent:
                 raise ValueError(f"unsafe parent directory for {rel}")
-            for stale in path.parent.glob(".restore-*"):
-                stale.unlink()  # temp file residue of a run killed mid-restore
+            for stale in path.parent.glob(_TMP_PREFIX + "*"):
+                # Residue of a run killed mid-restore: only this module's own regular
+                # files; user files, links and directories with the prefix stay (#1273).
+                if stale.is_file() and not stale.is_symlink():
+                    stale.unlink()
             if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_nlink != 1)):
                 # Replaced meanwhile (symlink/dir/hardlink): remove it, never write through.
                 shutil.rmtree(path) if path.is_dir() and not path.is_symlink() else path.unlink()
