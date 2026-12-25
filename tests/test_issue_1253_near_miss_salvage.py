@@ -121,9 +121,8 @@ def test_jk_restore_robustness(repo):
         near_miss_salvage(str(repo), NUMSTAT_SUB, 300,
                           lambda p: calls.append(p) or TRIM, run_tests2, lambda: 295)
     assert len(calls) == 1  # no retry after a failed restore
-    # #1257: restores are all-or-nothing, so the failed run leaves the tree as
-    # it found it (big.py still trimmed) instead of half-restored.
-    assert (repo / "big.py").read_text() == BODY.split('"""\n', 2)[2]
+    # #1270: entries restore independently, so blocked sub/code.py never keeps big.py trimmed.
+    assert (repo / "big.py").read_text() == BODY
     assert not (outside / "code.py").exists()  # nothing written through the symlink
 
 @pytest.mark.parametrize("step", ["generate", "run_tests"])
