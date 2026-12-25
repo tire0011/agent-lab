@@ -1,9 +1,8 @@
 """#1257 (review follow-up for #1253): _snapshot rejects .git paths and keys by
 normalized posix relatives, and _restore writes via temp file + os.replace so a
-link swapped in after the checks is replaced, never followed. _restore is also
-all-or-nothing: backups of replaced destinations are staged and rolled back
-when any later restore step fails, so a failed restore leaves the tree as it
-found it (blocking review of experiment 305d2fc5)."""
+link swapped in after the checks is replaced, never followed. #1270: entries are
+independent - every entry is attempted and all failures are reported, and a
+failed write never removes the destination (file, symlink, hardlink or dir)."""
 import os
 from pathlib import Path
 
@@ -74,9 +73,8 @@ def _two_file_repo(repo):
     (repo / "other.py").write_text("other = 1\n")
     return {"big.py": BODY.encode(), "other.py": b"other = 2\n"}
 
-def test_restore_rolls_back_replacements_when_a_later_step_fails(repo, monkeypatch):
-    # Blocking review of 305d2fc5: a failure after a replacement must not leave
-    # the original file lost - the staged backup is put back.
+def test_restore_blocked_entry_does_not_stop_the_others(repo, monkeypatch):
+    # #1270: one blocked entry must not stop the other entries from being undone.
     (repo / "big.py").write_text(TRIMMED)
     (repo / "new.py").write_text("new\n")  # created after the snapshot: data None
     (repo / "other.py").write_text("other = 1\n")
@@ -90,8 +88,8 @@ def test_restore_rolls_back_replacements_when_a_later_step_fails(repo, monkeypat
     monkeypatch.setattr(os, "replace", flaky_replace)
     failures = dt._restore(repo, snapshot)
     assert len(failures) == 1 and "other.py" in failures[0]
-    assert (repo / "big.py").read_text() == TRIMMED  # replacement rolled back
-    assert (repo / "new.py").read_text() == "new\n"  # deletion rolled back
+    assert (repo / "big.py").read_bytes() == BODY.encode()  # every other entry still restored
+    assert not (repo / "new.py").exists()  # the deletion still happened
     assert other.read_text() == "other = 1\n"  # the failed entry is untouched
     assert not list(repo.glob(".restore-*"))
     monkeypatch.setattr(os, "replace", real_replace)
@@ -100,7 +98,7 @@ def test_restore_rolls_back_replacements_when_a_later_step_fails(repo, monkeypat
     assert not (repo / "new.py").exists()
     assert other.read_bytes() == b"other = 2\n"
 
-def test_restore_interrupt_rolls_back_then_propagates(repo, monkeypatch):
+def test_restore_interrupt_propagates_after_all_entries_attempted(repo, monkeypatch):
     snapshot = _two_file_repo(repo)
     other = repo / "other.py"
     real_replace = os.replace
@@ -111,8 +109,8 @@ def test_restore_interrupt_rolls_back_then_propagates(repo, monkeypatch):
     monkeypatch.setattr(os, "replace", interrupting_replace)
     with pytest.raises(KeyboardInterrupt):
         dt._restore(repo, snapshot)
-    assert (repo / "big.py").read_text() == TRIMMED  # rolled back before propagating
-    assert other.read_text() == "other = 1\n"
+    assert (repo / "big.py").read_bytes() == BODY.encode()  # restored before the interrupt
+    assert other.read_text() == "other = 1\n"  # the failed entry is untouched
     assert not list(repo.glob(".restore-*"))
 
 def test_restore_crash_mid_write_leaves_destination_intact(repo, monkeypatch):
@@ -137,7 +135,7 @@ def test_restore_crash_mid_write_leaves_destination_intact(repo, monkeypatch):
     failures = dt._restore(repo, snapshot)
     assert len(failures) == 1 and "other.py" in failures[0]
     assert (repo / "other.py").read_text() == "other = 1\n"  # never half-written
-    assert (repo / "big.py").read_text() == TRIMMED  # earlier replacement rolled back
+    assert (repo / "big.py").read_bytes() == BODY.encode()  # the earlier entry still restored
     assert not list(repo.glob(".restore-*"))  # the partial temp file is cleaned up
 
 def test_restore_runs_twice_is_a_safe_no_op(repo):
@@ -153,20 +151,59 @@ def test_restore_cleans_temp_residue_of_a_killed_run(repo):
     assert dt._restore(repo, {"big.py": BODY.encode()}) == []
     assert not stale.exists() and (repo / "big.py").read_bytes() == BODY.encode()
 
-def test_restore_backup_read_never_follows_a_swapped_link(repo, monkeypatch):
+def test_restore_reports_all_blocked_entries(repo):
+    # #1270: two permanently blocked entries are both named, not just the first.
+    outside = repo.parent / "outside"
+    outside.mkdir()
+    snapshot = {"big.py": BODY.encode()}
+    for sub in ("sub1", "sub2"):
+        (repo / sub).mkdir()
+        (repo / sub / "code.py").write_text("code\n")
+        snapshot[f"{sub}/code.py"] = b"code\n"
+        (repo / sub / "code.py").unlink()
+        (repo / sub).rmdir()
+        (repo / sub).symlink_to(outside)  # parent swapped for a symlink: blocked
+    (repo / "big.py").write_text(TRIMMED)
+    failures = dt._restore(repo, snapshot)
+    assert len(failures) == 2
+    assert any("sub1/code.py" in f for f in failures)
+    assert any("sub2/code.py" in f for f in failures)
+    assert (repo / "big.py").read_bytes() == BODY.encode()  # the unblocked entry restored
+    assert not list(outside.iterdir())  # nothing written through the symlinked parents
+
+@pytest.mark.parametrize("kind", ["file", "symlink", "hardlink", "dir"])
+def test_restore_failed_replace_keeps_destination(repo, monkeypatch, kind):
+    # #1270: a failed write never removes the destination first; a directory is
+    # moved aside and put back, so nothing is lost on failure.
     outside = repo.parent / "outside.py"
     outside.write_text("secret\n")
     target = repo / "big.py"
-    real_open = os.open
-    swapped = []
-    def swapping_open(path, flags, *args):
-        if Path(path) == target and not swapped:
-            swapped.append(1)
-            target.unlink()
-            target.symlink_to(outside)  # link swapped in after the removal check
-        return real_open(path, flags, *args)
-    monkeypatch.setattr(os, "open", swapping_open)
+    if kind == "file":
+        target.write_text(TRIMMED)
+    else:
+        target.unlink()
+        if kind == "symlink":
+            target.symlink_to(outside)
+        elif kind == "hardlink":
+            os.link(outside, target)
+        else:
+            target.mkdir()
+            (target / "inner.py").write_text("inner\n")
+    real_replace = os.replace
+    def failing_replace(src, dst):
+        if Path(dst) == target and Path(src).is_file():  # only the temp-file swap
+            raise OSError("disk full")
+        return real_replace(src, dst)
+    monkeypatch.setattr(os, "replace", failing_replace)
     failures = dt._restore(repo, {"big.py": BODY.encode()})
-    assert len(failures) == 1 and "big.py" in failures[0]  # O_NOFOLLOW refuses the read
-    assert outside.read_text() == "secret\n"  # never read through the link
-    assert not list(repo.glob(".restore-*"))
+    assert len(failures) == 1 and "big.py" in failures[0]
+    if kind == "file":
+        assert target.read_text() == TRIMMED  # original bytes still there
+    elif kind == "symlink":
+        assert target.is_symlink()  # the link itself was not removed
+    elif kind == "hardlink":
+        assert os.stat(target).st_nlink == 2  # the link itself was not removed
+    else:
+        assert (target / "inner.py").read_text() == "inner\n"  # moved back
+    assert outside.read_text() == "secret\n"  # never written through the link
+    assert not list(repo.glob(".restore-*"))  # no temp file residue
