@@ -34,6 +34,7 @@ from modules.review_size_stats import (
     PRE_REVIEW_MEASURE_ATTEMPTS,
     PRE_REVIEW_UNMEASURED_PREFIX,
     DiffSize,
+    is_near_miss,
     parse_numstat,
     parse_numstat_files,
     pre_review_diff_too_large_reason,
@@ -47,6 +48,7 @@ from modules.targeted_verification import (
     select_tests,
 )
 from modules.test_run_log import global_heartbeat_bridge
+from modules import diff_trim
 from modules import gate_self_repair as gate_self_repair_module
 from modules import timing_check as timing_check_module
 from modules.verification_runner import (
@@ -1709,6 +1711,7 @@ class VerificationMixin:
         allow_timing_model_calls: bool = True,
         verification_kind: str = "verification",
         worker_final_message: str | None = None,
+        trim_attempted: bool = False,
     ) -> Experiment:
         if elog is None:
             elog = self.get_experiment_logger(experiment_id)
@@ -1849,6 +1852,8 @@ class VerificationMixin:
         test_timed_out = False
         baseline_classifications: dict[str, str] | None = None
         ci_failure_detail = None
+        # #1254: a near-miss trim is validated by running real tests, never by the CI result.
+        trim_test_command = test_command
         if not use_local_tests:
             test_command = ["GitHub Actions", "tests.yml", ci_verification.commit_sha]
             test_exit_code = 0 if ci_verification.status == "passed" else 1
@@ -1872,7 +1877,8 @@ class VerificationMixin:
             )
             targeted_run = bool(subset_paths)
             if targeted_run:
-                test_command = targeted_test_command(self.test_python_executable, subset_paths)
+                test_command = trim_test_command = targeted_test_command(
+                    self.test_python_executable, subset_paths)
             # The remembered total is the full suite's; a subset neither uses
             # nor overwrites it, so progress stays honest for the next full run.
             expected_total = None if targeted_run else self._get_expected_test_total()
@@ -2183,6 +2189,52 @@ class VerificationMixin:
                     if measured is not None:
                         break
                 size, files = measured if measured is not None else (None, None)
+                # #1242/#1254: one local trim attempt for a near miss before the size stop.
+                trim_note, trim = "", None
+                if (size is not None and size.lines > threshold and not trim_attempted
+                        and is_near_miss(size.lines, threshold)):
+                    def run_tests() -> bool:
+                        run = run_verification_test_monitored(
+                            trim_test_command, cwd=worktree_path, restrict_privileges=True,
+                            run_id=f"{experiment_id}-trim")
+                        return run.exit_code == 0 and not run.timed_out and run.exception is None
+
+                    def measure() -> int:
+                        remeasured = self._verification_numstat(experiment_id, worktree_path, elog)
+                        if remeasured is None:
+                            raise RuntimeError("git could not count the trimmed diff")
+                        return remeasured[0].lines
+                    try:
+                        trim = diff_trim.near_miss_salvage(
+                            worktree_path, files, threshold,
+                            lambda prompt: self.local_worker_factory(worktree_path).budgeted_call(
+                                prompt, elog, "verifying"),
+                            run_tests, measure)
+                    except BaseException as exc:
+                        # A rollback failure or interrupt is reported, never swallowed.
+                        cause = f"; {exc.__cause__}" if exc.__cause__ else ""
+                        trim = {"outcome": "failed", "error": f"{type(exc).__name__}: {exc}{cause}"[:500]}
+                        elog.error("verifying", "pre_review_trim", "Near-miss trim failed", **trim)
+                        if not isinstance(exc, Exception):
+                            raise
+                        trim_note = f" (trim failed, check the worktree: {trim['error']})"
+                    else:
+                        elog.info("verifying", "pre_review_trim",
+                                  f"Near-miss trim {trim['outcome']}", **trim)
+                        trim_note = (" (trim skipped: local_too_slow)" if trim["outcome"] == "skipped"
+                                     else f" (trim tried: {trim['after']} lines after)")
+                if trim is not None and trim["outcome"] == "saved":
+                    # The trimmed tree is new code: every gate and all stored evidence
+                    # (diff, size, tests or CI of a new checkpoint, quality) run again.
+                    return self._verify(
+                        experiment_id, worktree_path, elog,
+                        github_work_tracking=github_work_tracking, repair_iteration=repair_iteration,
+                        soft_findings_to_reviewer=soft_findings_to_reviewer,
+                        abort_on_test_stall=abort_on_test_stall,
+                        allow_timing_model_calls=allow_timing_model_calls,
+                        verification_kind=verification_kind,
+                        worker_final_message=worker_final_message, trim_attempted=True,
+                    )
                 if size is None:
                     final_status = STATUS_NEEDS_REVIEW
                     error = (
@@ -2197,7 +2249,7 @@ class VerificationMixin:
                     )
                 elif size.lines > threshold:
                     final_status = STATUS_NEEDS_REVIEW
-                    error = pre_review_diff_too_large_reason(size.lines, threshold, files)
+                    error = pre_review_diff_too_large_reason(size.lines, threshold, files) + trim_note
                     # #1202: when the worker already declared the diff unfit
                     # (SPLIT_NEEDED in its final message), its part titles ride
                     # along on the event so the planner's split step can reuse
