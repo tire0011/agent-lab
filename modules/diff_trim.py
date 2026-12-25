@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 from collections import namedtuple
 from pathlib import Path
@@ -107,13 +108,17 @@ def apply_trim(worktree: str, blocks, baseline: str = "HEAD", allowed: set[str] 
 
 
 def _snapshot(root: Path, numstat_files: list[tuple[str, int, int]]) -> dict[str, bytes | None]:
-    """Bytes of every listed path (None when absent); unsafe paths raise pre-mutation."""
+    """Bytes of every listed path (None when absent); unsafe paths raise pre-mutation.
+
+    Keys are normalized posix relatives, so equivalent numstat spellings like
+    './a.py' match the normalized paths apply_trim() compares against (#1257)."""
     snapshot: dict[str, bytes | None] = {}
     for rel, _added, _removed in numstat_files:
         path = _safe_path(root, rel, 0)
-        if path.resolve() != path or (path.exists() and (not path.is_file() or path.stat().st_nlink != 1)):
+        if (".git" in path.relative_to(root).parts or path.resolve() != path
+                or (path.exists() and (not path.is_file() or path.stat().st_nlink != 1))):
             raise ValueError(f"unsafe snapshot path: {rel}")
-        snapshot[rel] = path.read_bytes() if path.is_file() else None
+        snapshot[path.relative_to(root).as_posix()] = path.read_bytes() if path.is_file() else None
     return snapshot
 
 
@@ -132,7 +137,17 @@ def _restore(root: Path, snapshot: dict[str, bytes | None]) -> list[str]:
                 path.unlink(missing_ok=True)
             else:
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(data)
+                # Temp file + os.replace: a link swapped in after the checks
+                # above is replaced atomically, never followed (#1257).
+                fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".restore-")
+                try:
+                    with os.fdopen(fd, "wb") as handle:
+                        handle.write(data)
+                    os.replace(tmp, path)
+                except BaseException:
+                    if os.path.lexists(tmp):
+                        os.unlink(tmp)
+                    raise
         except BaseException as exc:
             failures.append(f"{rel}: {exc}")
     return failures
