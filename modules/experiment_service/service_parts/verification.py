@@ -1514,74 +1514,119 @@ class VerificationMixin:
 
         from modules.diff_trim import apply_trim, protected_fingerprint, trim_prompt
         from modules.llama_cpp_client import LlamaCppClient
+        from modules.local_model_rates import LocalModelRates
 
         started = time.monotonic()
-        root = Path(worktree_path)
         before_lines = size.lines
         after_lines = before_lines
         tests_ok = False
         outcome = "skipped"
-        snapshot: dict[str, bytes] = {}
-        for path, _a, _r in files:
-            full = root / path
-            if full.is_file():
-                snapshot[path] = full.read_bytes()
+        result_size, result_files = size, files
+        # Snapshot the whole worktree (tracked + untracked) so rollback
+        # restores deleted files, removes added ones and verifies the result.
+        snapshot_tree: str | None = None
+        try:
+            snapshot_tree = self._worktree_tree(worktree_path, elog)
+        except (OSError, subprocess.SubprocessError) as exc:
+            elog.error(
+                "verifying", "pre_review_trim_failed",
+                "Could not snapshot the worktree before the trim", exc=exc,
+            )
         fingerprint = protected_fingerprint(worktree_path)
+        baseline = self.get_experiment(experiment_id).base_commit_sha or "HEAD"
 
         def restore() -> None:
-            for path, content in snapshot.items():
-                try:
-                    (root / path).write_bytes(content)
-                except OSError:
-                    pass
+            if snapshot_tree is not None:
+                self._restore_worktree_tree(worktree_path, snapshot_tree, elog)
 
         try:
-            client = LlamaCppClient(timeout=300)
-            baseline = self.get_experiment(experiment_id).base_commit_sha or "HEAD"
-            for attempt in range(2):
-                diff = subprocess.run(
-                    ["git", "diff", "--no-renames", baseline],
-                    cwd=worktree_path, capture_output=True, text=True, timeout=30,
-                ).stdout
-                prompt = trim_prompt(diff, threshold, files)
-                try:
-                    response = asyncio.run(client.complete(prompt, max_tokens=2048))
-                except Exception as exc:
-                    outcome = "skipped" if str(exc).startswith("local_too_slow") else "error"
-                    restore()
-                    break
-                result = apply_trim(worktree_path, response, baseline)
-                if not result.applied:
-                    outcome = "rejected"
-                    restore()
-                    break
-                if protected_fingerprint(worktree_path) != fingerprint:
-                    outcome = "fingerprint_mismatch"
-                    restore()
-                    break
-                test_run = run_verification_test_monitored(
-                    test_command, cwd=worktree_path,
-                    run_id=f"trim-{experiment_id}-{attempt}",
-                )
-                tests_ok = test_run.exit_code == 0 and not test_run.timed_out and test_run.exception is None
-                measured = self._verification_numstat(experiment_id, worktree_path, elog)
-                if measured is None:
-                    outcome = "unmeasured"
-                    restore()
-                    break
-                new_size, new_files = measured
-                after_lines = new_size.lines
-                if tests_ok and new_size.lines <= threshold:
-                    outcome = "applied"
-                    size, files = new_size, new_files
-                    break
-                restore()
-                tests_ok = False
-                if attempt == 1:
-                    outcome = "failed"
-        except Exception:
+            if snapshot_tree is None:
+                outcome = "error"
+            else:
+                # The existing local call path: default-constructed client, the
+                # measured rates and the #667 admission budget. A budget that
+                # cannot afford a useful answer refuses the call
+                # (local_too_slow) and the trim is skipped, not attempted.
+                client = LlamaCppClient()
+                timeout = float(getattr(client, "timeout", 300.0) or 300.0)
+                _prompt_rate, gen_rate = LocalModelRates(
+                    model=getattr(client, "model", None),
+                ).medians()
+                max_tokens = 2048
+                # Same shares as the worker's time budget (#642): 80% of the
+                # timeout, at most half of that for generation; below
+                # MIN_OUTPUT_TOKENS (256) a trim answer is hopeless.
+                if (isinstance(gen_rate, (int, float)) and not isinstance(gen_rate, bool)
+                        and gen_rate > 0 and int(timeout * 0.8 * 0.5 * gen_rate) < 256):
+                    outcome = "skipped"
+                    elog.info(
+                        "verifying", "pre_review_trim_refused",
+                        "local_too_slow: the time budget cannot afford a trim answer",
+                    )
+                else:
+                    for attempt in range(2):
+                        diff = subprocess.run(
+                            ["git", "diff", "--no-renames", baseline],
+                            cwd=worktree_path, capture_output=True, text=True, timeout=30,
+                        ).stdout
+                        prompt = trim_prompt(diff, threshold, files)
+                        try:
+                            response = asyncio.run(asyncio.wait_for(
+                                client.complete(prompt, max_tokens=max_tokens),
+                                timeout=timeout,
+                            ))
+                        except Exception as exc:
+                            outcome = ("skipped" if str(exc).startswith("local_too_slow")
+                                       else "error")
+                            restore()
+                            break
+                        trim_result = apply_trim(worktree_path, response, baseline)
+                        if not trim_result.applied:
+                            outcome = "rejected"
+                            restore()
+                            break
+                        if protected_fingerprint(worktree_path) != fingerprint:
+                            outcome = "fingerprint_mismatch"
+                            restore()
+                            break
+                        test_run = run_verification_test_monitored(
+                            test_command, cwd=worktree_path,
+                            run_id=f"trim-{experiment_id}-{attempt}",
+                        )
+                        tests_ok = (test_run.exit_code == 0 and not test_run.timed_out
+                                    and test_run.exception is None)
+                        measured = self._verification_numstat(
+                            experiment_id, worktree_path, elog,
+                        )
+                        # Re-check the fingerprint after tests and numstat:
+                        # they must not have touched a protected file either.
+                        if protected_fingerprint(worktree_path) != fingerprint:
+                            outcome = "fingerprint_mismatch"
+                            restore()
+                            break
+                        if measured is None:
+                            outcome = "unmeasured"
+                            restore()
+                            break
+                        new_size, new_files = measured
+                        after_lines = new_size.lines
+                        if tests_ok and new_size.lines <= threshold:
+                            outcome = "applied"
+                            result_size, result_files = new_size, new_files
+                            break
+                        restore()
+                        tests_ok = False
+                        if attempt == 1:
+                            outcome = "failed"
+        except BaseException:
             outcome = "error"
-            restore()
+            try:
+                restore()
+            except Exception as restore_exc:
+                elog.error(
+                    "verifying", "pre_review_trim_restore_failed",
+                    "Could not restore the worktree after the trim", exc=restore_exc,
+                )
 
         latency_s = time.monotonic() - started
         elog.info(
@@ -1592,7 +1637,8 @@ class VerificationMixin:
         )
         return {
             "outcome": outcome, "before_lines": before_lines, "after_lines": after_lines,
-            "tests_ok": tests_ok, "latency_s": latency_s, "size": size, "files": files,
+            "tests_ok": tests_ok, "latency_s": latency_s,
+            "size": result_size, "files": result_files,
         }
 
     def _store_diff_size(self, experiment_id: str, size: DiffSize | None) -> None:
@@ -2302,8 +2348,7 @@ class VerificationMixin:
                             error = None
                         else:
                             final_status = STATUS_NEEDS_REVIEW
-                            if trim["outcome"] != "skipped":
-                                error += f" (trim tried: {trim['after_lines']} lines after)"
+                            error += f" (trim tried: {trim['after_lines']} lines after)"
                     else:
                         final_status = STATUS_NEEDS_REVIEW
                     if final_status == STATUS_NEEDS_REVIEW:
