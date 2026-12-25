@@ -42,8 +42,7 @@ def trim_prompt(diff: str, threshold: int, numstat: list[tuple[str, int, int]]) 
             f"replacement\n>>>>>>> REPLACE\n{list(numstat)}\n{diff}")
 
 
-def apply_trim(worktree: str, blocks, baseline: str = "HEAD",
-               allowed: set[str] | None = None) -> TrimResult:
+def apply_trim(worktree: str, blocks, baseline: str = "HEAD", allowed: set[str] | None = None) -> TrimResult:
     """Apply edit *blocks*; on any failure restore every attempted file byte for byte.
 
     *allowed* (relative paths) refuses outside edits before any write (#1253)."""
@@ -112,8 +111,7 @@ def _snapshot(root: Path, numstat_files: list[tuple[str, int, int]]) -> dict[str
     snapshot: dict[str, bytes | None] = {}
     for rel, _added, _removed in numstat_files:
         path = _safe_path(root, rel, 0)
-        if path.resolve() != path or (path.exists()
-                                      and (not path.is_file() or path.stat().st_nlink != 1)):
+        if path.resolve() != path or (path.exists() and (not path.is_file() or path.stat().st_nlink != 1)):
             raise ValueError(f"unsafe snapshot path: {rel}")
         snapshot[rel] = path.read_bytes() if path.is_file() else None
     return snapshot
@@ -127,13 +125,9 @@ def _restore(root: Path, snapshot: dict[str, bytes | None]) -> list[str]:
         try:
             if path.parent.resolve() != path.parent:
                 raise ValueError(f"unsafe parent directory for {rel}")
-            if path.is_symlink() or (path.exists()
-                                     and (not path.is_file() or path.stat().st_nlink != 1)):
+            if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_nlink != 1)):
                 # Replaced meanwhile (symlink/dir/hardlink): remove it, never write through.
-                if path.is_dir() and not path.is_symlink():
-                    shutil.rmtree(path)
-                else:
-                    path.unlink()
+                shutil.rmtree(path) if path.is_dir() and not path.is_symlink() else path.unlink()
             if data is None:
                 path.unlink(missing_ok=True)
             else:
@@ -152,10 +146,8 @@ def _too_slow(exc: BaseException) -> bool:
 def near_miss_salvage(worktree: str, numstat_files: list[tuple[str, int, int]], threshold: int,
                       generate, run_tests, measure, attempts: int = 2) -> dict:
     """#1242 part A: trim a near-miss diff via injected callables (#1253).
-
-    'saved' only when applied, tests pass, lines fit, fingerprint unchanged; too-slow
-    generate ends 'skipped', else restore + 'restored'. Restore never follows symlinks,
-    attempts every entry, recreates parents, and raises on unresolved failures."""
+    'saved' only when tests pass, lines fit, fingerprint unchanged; too-slow generate
+    ends 'skipped', anything else restores the snapshot, ending 'restored'."""
     started = time.monotonic()
     root = Path(worktree).resolve()
     snapshot = _snapshot(root, numstat_files)
@@ -165,17 +157,22 @@ def near_miss_salvage(worktree: str, numstat_files: list[tuple[str, int, int]], 
     prompt = trim_prompt("\n".join(f"{rel}\n{data.decode('utf-8', 'replace')}" for rel, data
                                   in snapshot.items() if data is not None), threshold, list(numstat_files))
 
-    def restore() -> None:
+    def restore(exc: BaseException | None = None) -> None:
+        """Restore the snapshot; unresolved failures raise without masking *exc*."""
         failures = _restore(root, snapshot)
-        if failures:
-            raise RuntimeError("rollback incomplete: " + "; ".join(failures))
+        if not failures:
+            return
+        error = RuntimeError("rollback incomplete: " + "; ".join(failures))
+        if exc is None:
+            raise error
+        raise exc from error  # the original propagates; the rollback failure stays visible
 
     for used in range(1, max(0, attempts) + 1):
-        tests_ok = False
+        tests_ok, error = False, None
         try:
             text = generate(prompt)
         except BaseException as exc:
-            restore()
+            restore(exc)
             if not isinstance(exc, Exception):
                 raise
             outcome = "skipped" if _too_slow(exc) else "restored"
@@ -185,14 +182,15 @@ def near_miss_salvage(worktree: str, numstat_files: list[tuple[str, int, int]], 
             tests_ok = bool(run_tests())
             after = measure()
             ok = applied and tests_ok and after <= threshold and protected_fingerprint(str(root)) == fingerprint
-        except Exception:
-            ok = False
-        except BaseException:
-            restore()
+        except Exception as exc:
+            ok, error = False, exc
+        except BaseException as exc:
+            restore(exc)
             raise
         if ok:
             outcome = "saved"
             break
-        restore()
+        restore(error)
+        after = before  # the restored tree matches the snapshot, so lines_after == before
     return {"before": before, "after": after, "tests_ok": tests_ok, "outcome": outcome,
             "attempts": used, "latency_s": round(time.monotonic() - started, 3)}
