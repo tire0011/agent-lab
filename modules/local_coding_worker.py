@@ -2913,6 +2913,25 @@ class LocalCodingWorker:
                   min_useful_patch_tokens=_min_useful_patch_tokens(),
                   timeout_seconds=getattr(self.client, "timeout", None))
 
+    def budgeted_call(self, prompt: str, experiment_logger: Any | None = None,
+                      phase: str = "verifying", call_type: str = "trim") -> str:
+        """One plain local call under the rate-based prompt and output allowance (#1254).
+
+        Unaffordable: :class:`LocalTooSlowError`, the model is not called."""
+        allowance = time_budget(getattr(self.client, "timeout", None), self.max_tokens,
+                                self.rates.medians())
+        output = allowance.output_tokens if allowance else self.max_tokens
+        tokens = asyncio.run(TokenCounter(self.client)(_SYSTEM_PROMPT + "\n" + prompt))
+        if output < _min_useful_patch_tokens() or (allowance and tokens > allowance.prompt_tokens):
+            self.rates.record_refusal()  # never raises
+            exc = LocalTooSlowError(
+                f"{LOCAL_TOO_SLOW}: {tokens} prompt / {output} output tokens exceed the "
+                f"time budget {allowance}; the local model was not called")
+            self._log_too_slow(experiment_logger, phase, exc)
+            raise exc
+        return self._model_call(prompt, _SYSTEM_PROMPT, output, experiment_logger, phase,
+                                call_type=call_type, prompt_tokens=tokens)
+
     @staticmethod
     def _stop_reason(exc: BaseException) -> str | None:
         reason = getattr(exc, "reason", None)
