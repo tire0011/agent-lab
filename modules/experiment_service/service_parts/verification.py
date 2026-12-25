@@ -34,6 +34,7 @@ from modules.review_size_stats import (
     PRE_REVIEW_MEASURE_ATTEMPTS,
     PRE_REVIEW_UNMEASURED_PREFIX,
     DiffSize,
+    is_near_miss,
     parse_numstat,
     parse_numstat_files,
     pre_review_diff_too_large_reason,
@@ -1503,6 +1504,97 @@ class VerificationMixin:
         )
         return size, files
 
+    def _try_near_miss_trim(
+        self, experiment_id: str, worktree_path: str,
+        size: DiffSize, threshold: int, files: list[tuple[str, int, int]],
+        test_command: list[str], elog: ExperimentLogger,
+    ) -> dict[str, Any]:
+        """#1242: trim a near-miss diff under the threshold; snapshot + rollback."""
+        import asyncio
+
+        from modules.diff_trim import apply_trim, protected_fingerprint, trim_prompt
+        from modules.llama_cpp_client import LlamaCppClient
+
+        started = time.monotonic()
+        root = Path(worktree_path)
+        before_lines = size.lines
+        after_lines = before_lines
+        tests_ok = False
+        outcome = "skipped"
+        snapshot: dict[str, bytes] = {}
+        for path, _a, _r in files:
+            full = root / path
+            if full.is_file():
+                snapshot[path] = full.read_bytes()
+        fingerprint = protected_fingerprint(worktree_path)
+
+        def restore() -> None:
+            for path, content in snapshot.items():
+                try:
+                    (root / path).write_bytes(content)
+                except OSError:
+                    pass
+
+        try:
+            client = LlamaCppClient(timeout=300)
+            baseline = self.get_experiment(experiment_id).base_commit_sha or "HEAD"
+            for attempt in range(2):
+                diff = subprocess.run(
+                    ["git", "diff", "--no-renames", baseline],
+                    cwd=worktree_path, capture_output=True, text=True, timeout=30,
+                ).stdout
+                prompt = trim_prompt(diff, threshold, files)
+                try:
+                    response = asyncio.run(client.complete(prompt, max_tokens=2048))
+                except Exception as exc:
+                    outcome = "skipped" if str(exc).startswith("local_too_slow") else "error"
+                    restore()
+                    break
+                result = apply_trim(worktree_path, response, baseline)
+                if not result.applied:
+                    outcome = "rejected"
+                    restore()
+                    break
+                if protected_fingerprint(worktree_path) != fingerprint:
+                    outcome = "fingerprint_mismatch"
+                    restore()
+                    break
+                test_run = run_verification_test_monitored(
+                    test_command, cwd=worktree_path,
+                    run_id=f"trim-{experiment_id}-{attempt}",
+                )
+                tests_ok = test_run.exit_code == 0 and not test_run.timed_out and test_run.exception is None
+                measured = self._verification_numstat(experiment_id, worktree_path, elog)
+                if measured is None:
+                    outcome = "unmeasured"
+                    restore()
+                    break
+                new_size, new_files = measured
+                after_lines = new_size.lines
+                if tests_ok and new_size.lines <= threshold:
+                    outcome = "applied"
+                    size, files = new_size, new_files
+                    break
+                restore()
+                tests_ok = False
+                if attempt == 1:
+                    outcome = "failed"
+        except Exception:
+            outcome = "error"
+            restore()
+
+        latency_s = time.monotonic() - started
+        elog.info(
+            "verifying", "pre_review_trim",
+            f"Near-miss trim {outcome}: {before_lines} -> {after_lines} lines",
+            outcome=outcome, before_lines=before_lines, after_lines=after_lines,
+            tests_ok=tests_ok, latency_s=round(latency_s, 2),
+        )
+        return {
+            "outcome": outcome, "before_lines": before_lines, "after_lines": after_lines,
+            "tests_ok": tests_ok, "latency_s": latency_s, "size": size, "files": files,
+        }
+
     def _store_diff_size(self, experiment_id: str, size: DiffSize | None) -> None:
         """Persist the measured diff size of the running verification (#821).
 
@@ -2196,23 +2288,40 @@ class VerificationMixin:
                         "verifying", "pre_review_diff_unmeasured", error, threshold=threshold,
                     )
                 elif size.lines > threshold:
-                    final_status = STATUS_NEEDS_REVIEW
                     error = pre_review_diff_too_large_reason(size.lines, threshold, files)
-                    # #1202: when the worker already declared the diff unfit
-                    # (SPLIT_NEEDED in its final message), its part titles ride
-                    # along on the event so the planner's split step can reuse
-                    # them instead of guessing.
-                    split_parts = parse_split_needed(worker_final_message)
-                    extra = (
-                        {"split_parts_json": json.dumps(split_parts)} if split_parts else {}
-                    )
-                    elog.warning(
-                        "verifying", "pre_review_diff_too_large",
-                        error,
-                        diff_lines=size.lines,
-                        threshold=threshold,
-                        **extra,
-                    )
+                    # #1242: a near miss gets up to 2 local trim attempts before
+                    # the size stop; only a trim that passes tests, fits the
+                    # threshold and keeps the protected fingerprint avoids it.
+                    if is_near_miss(size.lines, threshold) and test_command:
+                        trim = self._try_near_miss_trim(
+                            experiment_id, worktree_path, size, threshold, files,
+                            test_command, elog,
+                        )
+                        if trim["outcome"] == "applied" and trim["tests_ok"]:
+                            size, files = trim["size"], trim["files"]
+                            error = None
+                        else:
+                            final_status = STATUS_NEEDS_REVIEW
+                            if trim["outcome"] != "skipped":
+                                error += f" (trim tried: {trim['after_lines']} lines after)"
+                    else:
+                        final_status = STATUS_NEEDS_REVIEW
+                    if final_status == STATUS_NEEDS_REVIEW:
+                        # #1202: when the worker already declared the diff unfit
+                        # (SPLIT_NEEDED in its final message), its part titles ride
+                        # along on the event so the planner's split step can reuse
+                        # them instead of guessing.
+                        split_parts = parse_split_needed(worker_final_message)
+                        extra = (
+                            {"split_parts_json": json.dumps(split_parts)} if split_parts else {}
+                        )
+                        elog.warning(
+                            "verifying", "pre_review_diff_too_large",
+                            error,
+                            diff_lines=size.lines,
+                            threshold=threshold,
+                            **extra,
+                        )
 
         self._record_verification_run(
             experiment_id,
