@@ -160,14 +160,28 @@ def _restore(root: Path, snapshot: dict[str, bytes | None]) -> list[str]:
                 # Killed-run residue; mkstemp only creates regular files, so links and dirs are not ours.
                 if stale.is_file() and not stale.is_symlink():
                     stale.unlink()
-            if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_nlink != 1)):
-                # Replaced meanwhile (symlink/dir/hardlink): remove it, never write through.
-                shutil.rmtree(path) if path.is_dir() and not path.is_symlink() else path.unlink()
+            # Symlinks/hardlinks are never removed first: os.replace swaps the entry
+            # atomically, so a failed write leaves them as they were (#1270).
+            staged = None
+            if path.is_dir() and not path.is_symlink():
+                # os.replace cannot overwrite a directory: move it aside atomically
+                # and put it back if the write fails; a killed run keeps it as a
+                # prefixed directory, which the cleanup above never deletes.
+                staged = tempfile.mkdtemp(dir=path.parent, prefix=_RESTORE_TEMP_PREFIX)
+                os.replace(path, staged)
             if data is None:
-                path.unlink(missing_ok=True)
+                if staged is None:
+                    path.unlink(missing_ok=True)
             else:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                _replace_bytes(path, data)
+                try:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    _replace_bytes(path, data)
+                except BaseException:
+                    if staged is not None:
+                        os.replace(staged, path)
+                    raise
+            if staged is not None:
+                shutil.rmtree(staged)
         except BaseException as exc:
             failures.append(f"{rel}: {exc}")
             if interrupt is None and not isinstance(exc, Exception):

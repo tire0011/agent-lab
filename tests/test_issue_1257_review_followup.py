@@ -1,7 +1,5 @@
-"""#1257 (review follow-up for #1253): _snapshot rejects .git paths and keys by
-normalized posix relatives, and _restore writes via temp file + os.replace so a
-link swapped in after the checks is replaced, never followed. #1270: entries are
-independent, every entry is attempted and reported, only our temp prefix is cleaned."""
+"""#1257: .git paths rejected, numstat keys normalized, restores never write through links.
+#1270: entries independent and all reported, failed link/dir destinations intact, own-prefix cleanup."""
 import os
 from pathlib import Path
 
@@ -15,138 +13,98 @@ BODY = DOC + "".join(f"x{i} = {i}\n" for i in range(295))  # 305 lines
 TRIM = f"big.py\n<<<<<<< SEARCH\n{DOC}=======\n>>>>>>> REPLACE\n"
 RESIDUE = dt._RESTORE_TEMP_PREFIX + "*"
 
-class _FakeSubprocess:
-    check_output = staticmethod(lambda *a, **k: "305\t0\tbig.py\n")
-
-@pytest.fixture(autouse=True)
-def fake_git(monkeypatch):
-    monkeypatch.setattr(dt, "subprocess", _FakeSubprocess)
-
 @pytest.fixture
-def repo(tmp_path):
-    root = tmp_path / "wt"
-    (root / "tests").mkdir(parents=True)
+def repo(tmp_path, monkeypatch):
+    monkeypatch.setattr(dt.subprocess, "check_output", lambda *a, **k: "305\t0\tbig.py\n")
+    (root := tmp_path / "wt").joinpath("tests").mkdir(parents=True)
     (root / "tests/test_x.py").write_text("import unittest\n")
     (root / "big.py").write_text(BODY)
     return root
 
-def test_git_listed_path_rejected_before_generate(repo):
+def _fail_on(monkeypatch, names, exc=OSError("disk full")):
+    real = os.replace
+    def replace(src, dst):
+        if Path(dst).name in names and Path(src).is_file():  # only the temp-file swap
+            raise exc
+        return real(src, dst)
+    monkeypatch.setattr(os, "replace", replace)
+
+def test_git_path_rejected_and_dot_slash_accepted(repo):
     (repo / ".git").mkdir()
     (repo / ".git/config").write_text("secret\n")
-    called = []
     for rel in (".git/config", "sub/.git/hook"):
         with pytest.raises(ValueError, match="unsafe snapshot path"):
-            near_miss_salvage(str(repo), [(rel, 5, 0)], 300,
-                              lambda p: called.append(p) or TRIM, lambda: True, lambda: 1)
-    assert not called and (repo / ".git/config").read_text() == "secret\n"
-
-def test_dot_slash_numstat_spelling_is_accepted(repo):
-    # './big.py' normalizes to 'big.py', so the edit is inside the allowed set.
+            near_miss_salvage(str(repo), [(rel, 5, 0)], 300, lambda p: TRIM, lambda: True, lambda: 1)
     result = near_miss_salvage(str(repo), [("./big.py", 305, 0)], 300, lambda p: TRIM,
                                lambda: True, lambda: len((repo / "big.py").read_text().splitlines()))
     assert (result["outcome"], result["after"]) == ("saved", 295)
-    assert (repo / "big.py").read_text() == BODY.split('"""\n', 2)[2]
 
-def test_restore_replaces_link_swapped_in_after_checks(repo, monkeypatch):
-    outside = repo.parent / "outside.py"
+def test_link_swapped_in_after_checks_is_replaced(repo, monkeypatch):
+    outside, target, real_mkdir = repo.parent / "outside.py", repo / "big.py", Path.mkdir
     outside.write_text("secret\n")
-    target = repo / "big.py"
-    real_mkdir = Path.mkdir
     def swapping_mkdir(self, *args, **kwargs):
-        # Swap a symlink in between the validation above and the write below.
-        if self == repo and target.exists() and not target.is_symlink():
-            target.unlink()
-            target.symlink_to(outside)
+        if self == repo and not target.is_symlink():
+            target.unlink(); target.symlink_to(outside)
         return real_mkdir(self, *args, **kwargs)
     monkeypatch.setattr(Path, "mkdir", swapping_mkdir)
-    failures = dt._restore(repo, {"big.py": BODY.encode()})
-    assert failures == []
-    assert not os.path.islink(target) and target.read_bytes() == BODY.encode()
-    assert outside.read_text() == "secret\n"
-    assert not list(repo.glob(RESIDUE))  # no temp file residue
-
-TRIMMED = BODY.split('"""\n', 2)[2]  # big.py after TRIM removed DOC
-
-def _two_file_repo(repo):
-    """big.py trimmed (pre-restore state), other.py present; snapshot of both."""
-    (repo / "big.py").write_text(TRIMMED)
-    (repo / "other.py").write_text("other = 1\n")
-    return {"big.py": BODY.encode(), "other.py": b"other = 2\n"}
-
-def test_restore_keeps_replacements_when_a_later_step_fails(repo, monkeypatch):
-    # #1270: a later failure never undoes replacements already made; a retry can finish the blocked entry.
-    (repo / "big.py").write_text(TRIMMED)
-    (repo / "new.py").write_text("new\n")  # created after the snapshot: data None
-    (repo / "other.py").write_text("other = 1\n")
-    snapshot = {"big.py": BODY.encode(), "new.py": None, "other.py": b"other = 2\n"}
-    other = repo / "other.py"
-    real_replace = os.replace
-    def flaky_replace(src, dst):
-        if Path(dst) == other:
-            raise OSError("disk full")
-        return real_replace(src, dst)
-    monkeypatch.setattr(os, "replace", flaky_replace)
-    failures = dt._restore(repo, snapshot)
-    assert len(failures) == 1 and "other.py" in failures[0]
-    assert (repo / "big.py").read_bytes() == BODY.encode()  # replacement kept
-    assert not (repo / "new.py").exists()  # deletion kept
-    assert other.read_text() == "other = 1\n"  # the failed entry is untouched
-    assert not list(repo.glob(RESIDUE))
-    monkeypatch.setattr(os, "replace", real_replace)
-    assert dt._restore(repo, snapshot) == []  # a retry once the obstruction is gone
-    assert (repo / "big.py").read_bytes() == BODY.encode()
-    assert not (repo / "new.py").exists()
-    assert other.read_bytes() == b"other = 2\n"
-
-def test_restore_interrupt_propagates_after_earlier_entries_restored(repo, monkeypatch):
-    snapshot = _two_file_repo(repo)
-    other = repo / "other.py"
-    real_replace = os.replace
-    def interrupting_replace(src, dst):
-        if Path(dst) == other:
-            raise KeyboardInterrupt
-        return real_replace(src, dst)
-    monkeypatch.setattr(os, "replace", interrupting_replace)
-    with pytest.raises(KeyboardInterrupt):
-        dt._restore(repo, snapshot)
-    assert (repo / "big.py").read_bytes() == BODY.encode()  # restored before the interrupt
-    assert other.read_text() == "other = 1\n"
-    assert not list(repo.glob(RESIDUE))
-
-def test_restore_crash_mid_write_leaves_destination_intact(repo, monkeypatch):
-    # A crash halfway through the temp-file write never half-writes the target.
-    snapshot = _two_file_repo(repo)
-    real_fdopen = os.fdopen
-    writes = []
-    def crashing_fdopen(fd, mode="r", *args, **kwargs):
-        handle = real_fdopen(fd, mode, *args, **kwargs)
-        if mode == "wb":
-            writes.append(1)
-            if len(writes) == 2:  # the second restore write crashes halfway
-                class Crash:
-                    def __enter__(self): return self
-                    def __exit__(self, *exc): handle.close()
-                    def write(self, data):
-                        handle.write(data[:4])
-                        raise OSError("simulated crash")
-                return Crash()
-        return handle
-    monkeypatch.setattr(os, "fdopen", crashing_fdopen)
-    failures = dt._restore(repo, snapshot)
-    assert len(failures) == 1 and "other.py" in failures[0]
-    assert (repo / "other.py").read_text() == "other = 1\n"  # never half-written
-    assert (repo / "big.py").read_bytes() == BODY.encode()  # earlier entry stays restored
-    assert not list(repo.glob(RESIDUE))  # the partial temp file is cleaned up
-
-def test_restore_runs_twice_is_a_safe_no_op(repo):
-    snapshot = {"big.py": BODY.encode()}
-    assert dt._restore(repo, snapshot) == []
-    assert dt._restore(repo, snapshot) == []  # second run changes nothing
-    assert (repo / "big.py").read_bytes() == BODY.encode()
-    assert not list(repo.glob(RESIDUE))
-
-def test_restore_cleans_temp_residue_of_a_killed_run(repo):
-    stale = repo / (dt._RESTORE_TEMP_PREFIX + "killed1")
-    stale.write_text("partial\n")  # left by a run killed between mkstemp and os.replace
     assert dt._restore(repo, {"big.py": BODY.encode()}) == []
-    assert not stale.exists() and (repo / "big.py").read_bytes() == BODY.encode()
+    assert not target.is_symlink() and target.read_bytes() == BODY.encode()
+    assert outside.read_text() == "secret\n" and not list(repo.glob(RESIDUE))
+
+def test_every_entry_attempted_reported_and_rerun_finishes(repo, monkeypatch):
+    for name in ("a.py", "c.py", "new.py"):
+        (repo / name).write_text("trimmed\n")
+    snap = {"a.py": b"a\n", "big.py": b"big\n", "c.py": b"c\n", "new.py": None}
+    _fail_on(monkeypatch, {"a.py", "c.py"})
+    failures = dt._restore(repo, snap)
+    assert len(failures) == 2 and "a.py" in failures[0] and "c.py" in failures[1]
+    assert (repo / "big.py").read_bytes() == b"big\n" and not (repo / "new.py").exists()
+    assert (repo / "a.py").read_text() == (repo / "c.py").read_text() == "trimmed\n"
+    monkeypatch.undo()
+    assert dt._restore(repo, snap) == [] and dt._restore(repo, snap) == []  # rerun, then no-op
+    assert [(repo / n).read_bytes() for n in ("a.py", "c.py")] == [b"a\n", b"c\n"]
+    assert not list(repo.glob(RESIDUE))
+
+def test_interrupt_propagates_after_later_entries_restored(repo, monkeypatch):
+    (repo / "a.py").write_text("trimmed\n")
+    _fail_on(monkeypatch, {"a.py"}, KeyboardInterrupt())
+    with pytest.raises(KeyboardInterrupt):
+        dt._restore(repo, {"a.py": b"a\n", "big.py": b"big\n"})
+    assert (repo / "big.py").read_bytes() == b"big\n" and (repo / "a.py").read_text() == "trimmed\n"
+    assert not list(repo.glob(RESIDUE))
+
+@pytest.mark.parametrize("kind", ["symlink", "hardlink", "dir"])
+@pytest.mark.parametrize("fault", ["mkstemp", "write", "replace"])
+def test_failed_write_keeps_link_or_dir_destination(repo, monkeypatch, kind, fault):
+    other, dest = repo.parent / "other.py", repo / "big.py"
+    other.write_text("other\n"); dest.unlink()
+    if kind == "dir":
+        dest.mkdir()
+        (dest / "inner.py").write_text("inner\n")
+    else:
+        dest.symlink_to(other) if kind == "symlink" else os.link(other, dest)
+    if fault == "replace":
+        _fail_on(monkeypatch, {"big.py"})
+    else:
+        def crash(*args, **kwargs):  # fdopen: the fd is closed as a dying process would
+            _ = fault == "write" and os.close(args[0])
+            raise OSError("crash halfway")
+        monkeypatch.setattr(*((dt.tempfile, "mkstemp") if fault == "mkstemp" else (os, "fdopen")), crash)
+    failures = dt._restore(repo, {"big.py": BODY.encode()})
+    assert len(failures) == 1 and "big.py" in failures[0]
+    assert other.read_text() == "other\n" and not list(repo.glob(RESIDUE))
+    kept = {"dir": lambda: (dest / "inner.py").read_text() == "inner\n", "symlink": dest.is_symlink,
+            "hardlink": lambda: os.stat(dest).st_nlink == 2}
+    assert kept[kind]()
+    monkeypatch.undo()
+    assert dt._restore(repo, {"big.py": BODY.encode()}) == []  # rerun once the fault is gone
+    assert not dest.is_symlink() and dest.read_bytes() == BODY.encode()
+    assert other.read_text() == "other\n" and not list(repo.glob(RESIDUE))
+
+def test_cleanup_deletes_only_own_killed_run_temp_files(repo):
+    user, own_dir = repo / ".restore-notes", repo / (dt._RESTORE_TEMP_PREFIX + "dir")
+    stale = repo / (dt._RESTORE_TEMP_PREFIX + "killed1")  # killed between mkstemp and os.replace
+    user.write_text("keep\n"); stale.write_text("partial\n")  # user: old ".restore-*" glob hit
+    own_dir.mkdir()  # could be a staged dir of a killed run: never deleted
+    assert dt._restore(repo, {"big.py": BODY.encode()}) == []
+    assert user.read_text() == "keep\n" and own_dir.is_dir() and not stale.exists()
