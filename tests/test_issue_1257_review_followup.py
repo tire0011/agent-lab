@@ -146,11 +146,12 @@ def test_restore_runs_twice_is_a_safe_no_op(repo):
     assert not list(repo.glob(".restore-*"))
 
 def test_restore_cleans_temp_residue_of_a_killed_run(repo):
-    stale = repo / ".restore-killed1"
+    stale = repo / (dt._TMP_PREFIX + "999-killed1")
     stale.write_text("partial\n")  # left by a run killed between mkstemp and os.replace
     assert dt._restore(repo, {"big.py": BODY.encode()}) == []
     assert not stale.exists() and (repo / "big.py").read_bytes() == BODY.encode()
 
+<<<<<<< HEAD
 def test_restore_reports_all_blocked_entries(repo):
     # #1270: two permanently blocked entries are both named, not just the first.
     outside = repo.parent / "outside"
@@ -175,6 +176,21 @@ def test_restore_reports_all_blocked_entries(repo):
 def test_restore_failed_replace_keeps_destination(repo, monkeypatch, kind):
     # #1270: a failed write never removes the destination first; a directory is
     # moved aside and put back, so nothing is lost on failure.
+=======
+def test_restore_cleanup_deletes_only_own_prefixed_regular_files(repo):
+    # #1273: cleanup owns only this module's prefix; anything else is left alone.
+    user = repo / ".restore-notes"
+    user.write_text("keep\n")  # matched the old ".restore-*" glob: must survive
+    stale = repo / (dt._TMP_PREFIX + "123-x")  # leftover of a run killed mid-restore
+    stale.write_text("partial\n")
+    prefixed_dir = repo / (dt._TMP_PREFIX + "123-d")
+    prefixed_dir.mkdir()  # a directory with the prefix is never removed
+    assert dt._restore(repo, {"big.py": BODY.encode()}) == []
+    assert user.read_text() == "keep\n" and not stale.exists()
+    assert prefixed_dir.is_dir() and (repo / "big.py").read_bytes() == BODY.encode()
+
+def test_restore_backup_read_never_follows_a_swapped_link(repo, monkeypatch):
+>>>>>>> 156c1538afbf1ae6e168c736b15bd578409d0fac
     outside = repo.parent / "outside.py"
     outside.write_text("secret\n")
     target = repo / "big.py"
