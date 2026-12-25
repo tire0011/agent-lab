@@ -287,13 +287,13 @@ class EuRepoRunnerTests(unittest.TestCase):
 
 
 class EuStepDispatchTests(unittest.TestCase):
-    def _tick(self, result):
+    def _tick(self, result, **changes):
         fx = InitiativeFixture()
         self.runs, self.comments, self.closed = [], [], []
         runner = SimpleNamespace(run=lambda n, t, b: self.runs.append(n) or result)
         fx.controller = SimpleNamespace(handle_issue=lambda *a, **k: self.fail("controller must not run"))
         issue = {"number": 1095, "title": "open_question signal", "author": {"login": "tire0011"},
-                 "body": f"Do it.\n\n---\n{EU_PROPOSAL_MARK}: runs.", "comments": []}
+                 "body": f"Do it.\n\n---\n{EU_PROPOSAL_MARK}: runs.", "comments": [], **changes}
         svc = fx.service(issue_lister=lambda: [dict(issue)], eu_repo_runner=runner,
                          issue_commenter=lambda n, text: self.comments.append((n, text)),
                          issue_closer=lambda n, text: self.closed.append((n, text)))
@@ -305,6 +305,11 @@ class EuStepDispatchTests(unittest.TestCase):
         self.assertEqual(self.runs, [1095])
         self.assertEqual(self.closed, [(1095, f"Merged: {PR_URL}")])
         self.assertEqual(self.comments, [])
+
+    def test_the_title_marks_an_eu_step_too(self):
+        # #1260 had no mark in its body and ran in agent-lab, where nothing changed.
+        self._tick(EuStepResult(True, "Merged"), title="ai-research-graph: hold-up check", body="Do it.")
+        self.assertEqual(self.runs, [1095])
 
     def test_a_failed_eu_step_waits_for_the_owner(self):
         self._tick(EuStepResult(False, "fails its tests"))

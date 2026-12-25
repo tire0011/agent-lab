@@ -206,6 +206,17 @@ EU_PROPOSAL_NOTE = (
     "Nexus merges it there when its tests pass (owner 2026-12-18: no approval "
     "needed for work on ai-research-graph); nothing is posted anywhere else."
 )
+
+
+def is_eu_step(title: Any, body: Any) -> bool:
+    """A step in tire0011/ai-research-graph: marked, or named so by its title.
+
+    The planner also proposes such steps outside the EU direction, without the
+    mark; #1260 then ran twice in agent-lab, where there was nothing to change.
+    """
+    return EU_PROPOSAL_MARK in str(body or "") or str(title or "").lower().startswith("ai-research-graph:")
+
+
 IDLE_REFILL_EVERY = timedelta(hours=6)
 IDLE_REFILL_MARK = "Opened by the Nexus planning step because no open issue was workable."
 _MAX_NO_WORK_PICKS = 2
@@ -914,7 +925,7 @@ class NexusInitiativeService:
             }
             if EXTERNAL_ISSUE_MARK in str(issue.get("body") or ""):
                 self._external_issue_open = True
-            if EU_PROPOSAL_MARK in str(issue.get("body") or ""):
+            if is_eu_step(issue.get("title"), issue.get("body")):
                 self._open_eu_titles.append(str(issue.get("title") or ""))
             if PROPOSAL_LABEL in labels:
                 # Waits for a human to review it and remove the label (#354),
@@ -3363,7 +3374,7 @@ class NexusInitiativeService:
             if EXTERNAL_ISSUE_MARK in body:
                 self._run_external_issue(candidate, body)
                 return False
-            if self._eu_repo_runner is not None and EU_PROPOSAL_MARK in body:
+            if self._eu_repo_runner is not None and is_eu_step(candidate.title, body):
                 self._run_eu_step(candidate, body)
                 return False
             handled, diagnostics = self._try_local_review_retry(candidate)
