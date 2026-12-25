@@ -2934,7 +2934,9 @@ class LocalCodingWorker:
                       phase: str = "verifying", call_type: str = "trim") -> str:
         """One plain local call under the rate-based prompt and output allowance (#1254).
 
-        Unaffordable: :class:`LocalTooSlowError`, the model is not called."""
+        Unaffordable: :class:`LocalTooSlowError`; over the model's context window
+        (#1259, a hard limit even without measured rates): :class:`ContextTooSmallError`.
+        The model is not called either way."""
         allowance = time_budget(getattr(self.client, "timeout", None), self.max_tokens,
                                 self.rates.medians())
         output = allowance.output_tokens if allowance else self.max_tokens
@@ -2945,6 +2947,16 @@ class LocalCodingWorker:
                 f"{LOCAL_TOO_SLOW}: {tokens} prompt / {output} output tokens exceed the "
                 f"time budget {allowance}; the local model was not called")
             self._log_too_slow(experiment_logger, phase, exc)
+            raise exc
+        # #1259: n_ctx is a hard limit (#569), with or without measured rates.
+        n_ctx, n_ctx_source = asyncio.run(discover_context_size(self.client))
+        if tokens > n_ctx - output - CONTEXT_MARGIN_TOKENS:
+            exc = ContextTooSmallError(
+                f"{CONTEXT_TOO_SMALL}: {tokens} prompt / {output} output tokens exceed "
+                f"n_ctx {n_ctx} ({n_ctx_source}); the local model was not called")
+            self._log(experiment_logger, phase, "local_context_too_small", str(exc), warning=True,
+                      prompt_tokens=tokens, output_tokens=output, n_ctx=n_ctx,
+                      n_ctx_source=n_ctx_source)
             raise exc
         return self._model_call(prompt, _SYSTEM_PROMPT, output, experiment_logger, phase,
                                 call_type=call_type, prompt_tokens=tokens)

@@ -2205,11 +2205,18 @@ class VerificationMixin:
                             raise RuntimeError("git could not count the trimmed diff")
                         return remeasured[0].lines
                     try:
+                        # #1259: one worker shared by all salvage attempts; the rates
+                        # are durable and file-backed, so sharing is safe and avoids
+                        # rebuilding the client per attempt.
+                        salvage_workers: list[Any] = []
+
+                        def generate(prompt: str) -> str:
+                            if not salvage_workers:
+                                salvage_workers.append(self.local_worker_factory(worktree_path))
+                            return salvage_workers[0].budgeted_call(prompt, elog, "verifying")
+
                         trim = diff_trim.near_miss_salvage(
-                            worktree_path, files, threshold,
-                            lambda prompt: self.local_worker_factory(worktree_path).budgeted_call(
-                                prompt, elog, "verifying"),
-                            run_tests, measure)
+                            worktree_path, files, threshold, generate, run_tests, measure)
                     except BaseException as exc:
                         # A rollback failure or interrupt is reported, never swallowed.
                         cause = f"; {exc.__cause__}" if exc.__cause__ else ""
