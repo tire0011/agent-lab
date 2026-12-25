@@ -46,11 +46,13 @@ def apply_trim(worktree: str, blocks, baseline: str = "HEAD") -> TrimResult:
     originals, attempted = {}, []
     try:
         if isinstance(blocks, str):
-            fence = re.fullmatch(r"```\w*[ \t]*\r?\n(.*)\n```", blocks.strip(), re.S)
-            body = fence[1] if fence else blocks
-            if "```" in body:
-                raise ValueError("unexpected fence")
-            blocks = parse_edit_blocks(body)
+            text = blocks.strip()
+            fence = re.fullmatch(r"```\w*[ \t]*\r?\n(.*)\r?\n```[ \t]*", text, re.S)
+            # Only a fence wrapping the whole text is an outer wrapper; fences
+            # inside SEARCH/REPLACE content are legitimate (e.g. trimming a
+            # Markdown file) and stray fence lines fail as residue (#1251).
+            body = fence[1] if fence else text
+            blocks = parse_edit_blocks(body, strip_fence=False)
         before = protected_fingerprint(str(root))
         edits: dict[Path, str] = {}
         for block in blocks:
@@ -76,14 +78,23 @@ def apply_trim(worktree: str, blocks, baseline: str = "HEAD") -> TrimResult:
             cwd=root, timeout=30, text=True)
         return TrimResult(True, tuple(parse_numstat_files(stats)), "applied")
     except BaseException as error:
-        failures = []
+        failures, interrupt = [], None
         for path in reversed(attempted):
             try:
                 path.write_bytes(originals[path])
-            except Exception as exc:
+            except BaseException as exc:
                 failures.append(f"rollback failed for {path}: {exc}")
-        if not isinstance(error, Exception):
-            if failures and hasattr(error, "add_note"):
-                error.add_note("; ".join(failures))
-            raise
-        return TrimResult(False, (), "; ".join([str(error), *failures]))
+                if interrupt is None and not isinstance(exc, Exception):
+                    interrupt = exc
+        if isinstance(error, Exception):
+            if interrupt is not None:
+                # Every file was still attempted, but a BaseException raised by
+                # a restore write (e.g. KeyboardInterrupt) must not be
+                # swallowed; it propagates with the original error as context.
+                if hasattr(interrupt, "add_note"):
+                    interrupt.add_note("; ".join([f"while handling: {error}", *failures]))
+                raise interrupt
+            return TrimResult(False, (), "; ".join([str(error), *failures]))
+        if failures and hasattr(error, "add_note"):
+            error.add_note("; ".join(failures))
+        raise
