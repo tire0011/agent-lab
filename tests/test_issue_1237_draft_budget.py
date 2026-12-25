@@ -1,16 +1,8 @@
-"""#1237: local drafts never called the model - the budget read the wrong rates
-key and a too-small budget was refused instead of raised. Production bug:
-``draft_seconds_budget()`` read the ``default`` rates key (500 tok/s from an old
-probe) while the worker admits with the client model's own key (~3 tok/s), so
-every draft got a 135 s call timeout and a ``local_too_slow`` refusal. These
-tests pin the fix without a llama: a provenance-carrying budget on the client
-model's key, a too-small env budget raised to afford 768 tokens (capped at
-``DEFAULT_DRAFT_SECONDS * 0.45``), and a rate too slow for even the cap still
-refusing with ``local_too_slow``.
-"""
+"""#1237: draft admission at measured model rates."""
 
 from __future__ import annotations
 
+import math
 import json
 import os
 import tempfile
@@ -47,7 +39,6 @@ class DraftBudgetTests(unittest.TestCase):
         self.rates = self.root / "rates.json"
         self.client = SimpleNamespace(model="fake", timeout=0.0)
         self.candidate = SimpleNamespace(ref="1237", title="t", payload={"body": "b"})
-        # Hermetic env: empty overrides count as unset, rates file in tmp.
         self.use(patch.dict(os.environ, {
             draft.ENV_ENABLED: "1", draft.ENV_DRAFT_SECONDS: "",
             coding.ENV_MIN_USEFUL_PATCH_TOKENS: "",
@@ -59,11 +50,11 @@ class DraftBudgetTests(unittest.TestCase):
         self.use(patch.object(draft, "_changed_paths", return_value=[]))
         self.addCleanup(draft.wait_idle, 10)
 
-    def start(self) -> bool:
+    def start(self, client=None) -> bool:
         worker = SimpleNamespace(run=lambda **_kw: SimpleNamespace(
             success=False, timed_out=False, error="stub failure"))
         return draft.draft_next(self.candidate, "abc123", self.db, repo_root=str(self.root),
-                                worker_factory=lambda _client: worker)
+                                client=client, worker_factory=lambda _client: worker)
 
     def test_env_budget_too_small_is_raised_to_afford_a_useful_patch(self):
         _write_rates(self.rates, fake=(7.0, 2.95))
@@ -72,27 +63,39 @@ class DraftBudgetTests(unittest.TestCase):
             with self.assertLogs("modules.local_draft", level="INFO") as logs:
                 self.assertTrue(self.start())
         draft.wait_idle(10)
-        # The per-call timeout now affords the 768 tokens a useful patch needs
-        # at 2.95 tok/s, capped at 1800 s * 0.45.
-        allowance = coding.time_budget(self.client.timeout, draft.DRAFT_MAX_TOKENS, (7.0, 2.95))
-        self.assertGreaterEqual(allowance.output_tokens, 768)
-        self.assertGreater(self.client.timeout, 300 * draft.DRAFT_TIMEOUT_SHARE)
-        self.assertLessEqual(self.client.timeout,
-                             draft.DEFAULT_DRAFT_SECONDS * draft.DRAFT_TIMEOUT_SHARE)
+        self.assert_minimum_timeout()
         text = "\n".join(logs.output)
         for marker in ("local_draft_budget", "source=env", "budget_raised_from_env"):
             self.assertIn(marker, text)
 
+    def assert_minimum_timeout(self):
+        def tokens(seconds):
+            return coding.time_budget(seconds, draft.DRAFT_MAX_TOKENS, (7.0, 2.95)).output_tokens
+        self.assertGreaterEqual(tokens(self.client.timeout), 768)
+        self.assertLess(tokens(math.nextafter(self.client.timeout, 0.0)), 768)
+
+    def test_supplied_client_retries_after_failed_thread_start(self):
+        _write_rates(self.rates, fake=(7.0, 2.95))
+        self.client.timeout = 300
+        with patch.dict(os.environ, {draft.ENV_DRAFT_SECONDS: "300"}):
+            with patch.object(draft.threading.Thread, "start", side_effect=RuntimeError("failed")):
+                self.assertFalse(self.start(self.client))
+            draft.wait_idle(1)
+            self.assert_minimum_timeout()
+            self.client.timeout = 135
+            self.assertTrue(self.start(self.client))
+            draft.wait_idle(10)
+            self.assertFalse(self.start(self.client))
+        self.assert_minimum_timeout()
+        row, = draft.list_drafts(db_path=self.db)
+        self.assertIn("budget source=env", row["reason"])
+
     def test_rates_budget_reads_the_client_model_key(self):
-        # The bogus ``default`` key (500 tok/s) must not feed the client model's
-        # budget (#1237 root cause).
         _write_rates(self.rates, fake=(7.0, 2.95), default=(2000.0, 500.0))
-        # 6*4096 tokens at 2.95 tok/s = 8331 s, clamped to the 1800 s default.
         self.assertEqual(draft.draft_seconds_budget(model="fake"),
                          (draft.DEFAULT_DRAFT_SECONDS, "rates"))
         self.assertTrue(self.start())
         draft.wait_idle(10)
-        # 1800 s * 0.45 already affords 768 tokens at 2.95 tok/s: no raise.
         self.assertAlmostEqual(self.client.timeout,
                                draft.DEFAULT_DRAFT_SECONDS * draft.DRAFT_TIMEOUT_SHARE)
 
@@ -110,13 +113,10 @@ class DraftBudgetTests(unittest.TestCase):
                 patch.object(coding.LocalCodingWorker, "_fact_check",
                              side_effect=lambda task, *_: (task, 0)), \
                 patch.object(coding, "_maybe_reprobe", return_value={}):
-            # Wait inside the patch block: the draft runs on a background thread.
             self.assertTrue(draft.draft_next(self.candidate, "abc123", self.db,
                                               repo_root=str(self.root)))
             draft.wait_idle(10)
         row, = draft.list_drafts(db_path=self.db)
-        # Raised to the cap, but 1.0 tok/s cannot afford 768 tokens even there,
-        # so the worker's own admission still refuses.
         self.assertAlmostEqual(client.timeout,
                                draft.DEFAULT_DRAFT_SECONDS * draft.DRAFT_TIMEOUT_SHARE)
         allowance = coding.time_budget(client.timeout, draft.DRAFT_MAX_TOKENS, (7.0, 1.0))

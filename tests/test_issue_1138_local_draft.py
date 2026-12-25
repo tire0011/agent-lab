@@ -61,7 +61,7 @@ class DraftTests(unittest.TestCase):
         row = self.finish()
         self.client.complete.assert_awaited_once()
         self.assertGreaterEqual(self.client.complete.await_args.kwargs["max_tokens"], 768)
-        self.assertIsNone(row["reason"])
+        self.assertIn("budget source=", row["reason"])
         self.assertIn(row["outcome"], ("no_diff", "edit_format"))
 
     def test_model_timeout(self):
@@ -119,7 +119,7 @@ class DraftTests(unittest.TestCase):
         row = self.applied()
         self.assertEqual(row["outcome"], "applied_tests_pass")
         self.assertEqual(self.verify.call_args.args[1], ("tests.test_calc",))
-        self.assertIsNone(row["reason"])
+        self.assertIn("budget source=", row["reason"])
         self.remove.assert_called_once()
 
     def test_test_timeout_never_produces_handover(self):

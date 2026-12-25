@@ -127,7 +127,7 @@ def _reason_kind(reason: str | None) -> str:
     or without its text after the kind), ``none`` when no reason is stored and
     ``other`` for anything else (e.g. ``deadline``).
     """
-    if not reason:
+    if not reason or reason.startswith("[budget source="):
         return "none"
     from modules.local_coding_worker import local_not_called_reason
 

@@ -58,6 +58,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import signal
@@ -152,7 +153,7 @@ def draft_seconds_budget(rates_path: str | Path | None = None,
     if raw:
         try:
             value = float(raw)
-            if value > 0:
+            if math.isfinite(value) and value > 0:
                 return value, "env"
         except ValueError:
             pass
@@ -165,16 +166,7 @@ def draft_seconds_budget(rates_path: str | Path | None = None,
 
 def _raise_budget_for_useful_patch(budget: float, source: str, *,
                                    client: Any) -> tuple[float, float]:
-    """#1237: ``(budget, call_timeout)`` with a too-small budget raised.
-
-    When the client model's measured generation rate cannot produce the tokens
-    a useful patch needs inside ``budget * DRAFT_TIMEOUT_SHARE``, the budget is
-    raised to the smallest value that affords them, capped at
-    ``DEFAULT_DRAFT_SECONDS``; when even the cap cannot afford them the
-    worker's own admission still refuses (``local_too_slow``). The arithmetic
-    is the worker's own ``time_budget``, so the raise cannot drift from the
-    refusal it prevents.
-    """
+    """Raise the draft and call budgets to the worker's admission threshold."""
     from modules.local_coding_worker import (
         MAX_GENERATION_TIME_SHARE, TIME_BUDGET_FRACTION, _min_useful_patch_tokens, time_budget,
     )
@@ -187,18 +179,21 @@ def _raise_budget_for_useful_patch(budget: float, source: str, *,
         allowance = time_budget(at, DRAFT_MAX_TOKENS, rates)
         return allowance.output_tokens if allowance is not None else DRAFT_MAX_TOKENS
 
-    if affordable(timeout) >= needed:
+    cap = DEFAULT_DRAFT_SECONDS * DRAFT_TIMEOUT_SHARE
+    if timeout >= cap or affordable(timeout) >= needed:
         return budget, timeout
     generation = rates[1]
     if not generation:
         return budget, timeout
-    cap = DEFAULT_DRAFT_SECONDS * DRAFT_TIMEOUT_SHARE
-    # Smallest timeout whose generation share yields `needed` tokens (the 1.01
-    # margin covers the int() truncation inside time_budget); verified below.
-    raised = min(cap, max(timeout, needed / (generation * TIME_BUDGET_FRACTION
-                                             * MAX_GENERATION_TIME_SHARE) * 1.01 + 1.0))
-    while affordable(raised) < needed and raised < cap:
-        raised = min(cap, raised * 1.05)
+    raised = cap
+    if affordable(cap) >= needed:
+        # Invert the worker's calculation, then correct floating-point rounding
+        # on either side of the integer token boundary.
+        raised = min(cap, needed / generation / MAX_GENERATION_TIME_SHARE / TIME_BUDGET_FRACTION)
+        while affordable(raised) < needed:
+            raised = math.nextafter(raised, cap)
+        while affordable(previous := math.nextafter(raised, 0.0)) >= needed:
+            raised = previous
     if raised > timeout:
         logger.info("local_draft: budget_raised_from_%s budget %.0fs -> %.0fs, call timeout "
                     "%.0fs -> %.0fs (need %d tokens at %.2f tok/s)",
@@ -748,6 +743,7 @@ def _run_draft(*, issue: int, title: str, body: str, main_sha: str, db_path: str
 
     branch = f"{DRAFT_BRANCH_PREFIX}{issue}"
     conn = _connect_write(db_path)
+    provenance = f"[budget source={budget_source}]"
     started = time.monotonic()
     # One deadline across the complete draft: worker run and test run alike.
     deadline = started + max(1.0, float(budget_seconds))
@@ -794,7 +790,7 @@ def _run_draft(*, issue: int, title: str, body: str, main_sha: str, db_path: str
                 outcome = OUTCOME_NO_DIFF
         seconds = time.monotonic() - started
         # #1237: the stored reason carries where the seconds budget came from.
-        reason = f"{reason} [budget source={budget_source}]" if reason else None
+        reason = f"{reason} {provenance}" if reason else provenance
         _finalize(conn, issue=issue, main_sha=main_sha, token=claim_token, outcome=outcome,
                   changed=changed, seconds=seconds, tests=tests, diff_path=diff_path,
                   reason=reason)
@@ -807,7 +803,7 @@ def _run_draft(*, issue: int, title: str, body: str, main_sha: str, db_path: str
         try:
             _finalize(conn, issue=issue, main_sha=main_sha, token=claim_token,
                       outcome=OUTCOME_ERROR, changed=[], seconds=time.monotonic() - started,
-                      tests=(), diff_path=None)
+                      tests=(), diff_path=None, reason=provenance)
         except sqlite3.Error:
             pass
     finally:
@@ -856,8 +852,7 @@ def draft_next(candidate: Any, main_sha: str, db: Any, *, repo_root: str | None 
     started = False
     token: str | None = None
     try:
-        fresh_client = client is None
-        if fresh_client:
+        if client is None:
             from modules.llama_cpp_client import LlamaCppClient
 
             client = LlamaCppClient()
@@ -865,8 +860,7 @@ def draft_next(candidate: Any, main_sha: str, db: Any, *, repo_root: str | None 
         # its provenance; a too-small budget is raised (capped), not refused.
         budget, source = draft_seconds_budget(model=getattr(client, "model", None))
         logger.info("local_draft: local_draft_budget seconds=%.0f source=%s", budget, source)
-        if fresh_client:
-            budget, client.timeout = _raise_budget_for_useful_patch(budget, source, client=client)
+        budget, client.timeout = _raise_budget_for_useful_patch(budget, source, client=client)
         conn = _connect_write(db_path)
         try:
             _ensure_table(conn)
@@ -895,8 +889,8 @@ def draft_next(candidate: Any, main_sha: str, db: Any, *, repo_root: str | None 
             },
             daemon=True, name=f"{DRAFT_THREAD_PREFIX}{issue}",
         )
-        _draft_thread = thread
         thread.start()
+        _draft_thread = thread
         started = True
         return True
     except Exception as exc:  # noqa: BLE001 - a failed start must not wedge the lock
