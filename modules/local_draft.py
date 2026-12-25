@@ -56,6 +56,7 @@ it).
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import math
@@ -140,14 +141,16 @@ def _rate_medians(rates_path: str | Path | None = None,
 
 
 def draft_seconds_budget(rates_path: str | Path | None = None,
-                         model: str | None = None) -> tuple[float, str]:
+                         model: str | None = None, *,
+                         rates: tuple[float | None, float | None] | None = None) -> tuple[float, str]:
     """``(seconds, source)`` budget for one whole draft run (#1237).
 
     ``NEXUS_LOCAL_DRAFT_SECONDS`` wins (``"env"``); otherwise the measured
     generation rate of *model* - the draft client's own model, not another
     model's rates key (#1237) - clamped to [``MIN_DRAFT_SECONDS``,
     ``DEFAULT_DRAFT_SECONDS``] (``"rates"``); without a rate, the default
-    (``"default"``).
+    (``"default"``). *rates* (#1262) pins an already-read medians snapshot so
+    the budget, the raise and the worker admission share one reading.
     """
     raw = (os.environ.get(ENV_DRAFT_SECONDS) or "").strip()
     if raw:
@@ -157,7 +160,7 @@ def draft_seconds_budget(rates_path: str | Path | None = None,
                 return value, "env"
         except ValueError:
             pass
-    generation_tps = _rate_medians(rates_path, model)[1]
+    generation_tps = (rates if rates is not None else _rate_medians(rates_path, model))[1]
     if generation_tps and generation_tps > 0:
         derived = DRAFT_EXPECTED_OUTPUT_TOKENS / float(generation_tps)
         return max(MIN_DRAFT_SECONDS, min(DEFAULT_DRAFT_SECONDS, derived)), "rates"
@@ -165,15 +168,20 @@ def draft_seconds_budget(rates_path: str | Path | None = None,
 
 
 def _raise_budget_for_useful_patch(budget: float, source: str, *,
-                                   client: Any) -> tuple[float, float]:
-    """Raise the draft and call budgets to the worker's admission threshold."""
+                                   rates: tuple[float | None, float | None]) -> tuple[float, float]:
+    """Raise the draft and call budgets to the worker's admission threshold.
+
+    #1262: *rates* is the one snapshot shared with the worker's first
+    admission (:meth:`LocalCodingWorker._admission_rates`), so a separate
+    reading or a re-probe cannot leave the raised timeout just below the
+    useful-patch threshold.
+    """
     from modules.local_coding_worker import (
         MAX_GENERATION_TIME_SHARE, TIME_BUDGET_FRACTION, _min_useful_patch_tokens, time_budget,
     )
 
     needed = _min_useful_patch_tokens()
     timeout = budget * DRAFT_TIMEOUT_SHARE
-    rates = _rate_medians(model=getattr(client, "model", None))
 
     def affordable(at: float) -> int:
         allowance = time_budget(at, DRAFT_MAX_TOKENS, rates)
@@ -465,13 +473,15 @@ def _no_free_tier(_prompt: str) -> None:
     return None
 
 
-def _default_worker_factory(client: Any) -> Any:
+def _default_worker_factory(client: Any,
+                             rate_snapshot: tuple[float | None, float | None] | None = None) -> Any:
     from modules.local_coding_worker import LocalCodingWorker
 
     return LocalCodingWorker(
         # Reserve a compact patch in n_ctx instead of the usual 4096 tokens.
         max_tokens=DRAFT_MAX_TOKENS, patch_rounds=1,
         client=client, split_tasks=False, planner=_no_free_tier, test_first=True, samples=1,
+        rate_snapshot=rate_snapshot,
     )
 
 
@@ -737,7 +747,8 @@ def _finalize(conn: sqlite3.Connection, *, issue: int, main_sha: str, token: str
 
 def _run_draft(*, issue: int, title: str, body: str, main_sha: str, db_path: str,
                repo_root: str, client: Any, worker_factory: Any,
-               claim_token: str, budget_seconds: float, budget_source: str = "default") -> None:
+               claim_token: str, budget_seconds: float, budget_source: str = "default",
+               rate_snapshot: tuple[float | None, float | None] | None = None) -> None:
     from modules.checkout_guard import GuardedWorker
     from modules.experiment_service.prompts import _build_direct_implementation_prompt
 
@@ -757,7 +768,12 @@ def _run_draft(*, issue: int, title: str, body: str, main_sha: str, db_path: str
         # Same protections as an experiment worker: the checkout guard (prompt
         # hint plus before/after ``git status`` check on the deployed checkout)
         # wraps the worker, and its run executes under restrict_experiment_worker.
-        raw_worker = (worker_factory or _default_worker_factory)(client)
+        # #1262: the default worker pins the rate snapshot the budget raise used
+        # for its first admission; a caller-supplied factory keeps its signature.
+        if worker_factory is None:
+            raw_worker = _default_worker_factory(client, rate_snapshot=rate_snapshot)
+        else:
+            raw_worker = worker_factory(client)
         worker = GuardedWorker(raw_worker, root)
         logger.info("local_draft: drafting issue #%s on %s (budget %.0fs, worktree %s)",
                     issue, main_sha[:12], budget_seconds, worktree)
@@ -828,7 +844,9 @@ def draft_next(candidate: Any, main_sha: str, db: Any, *, repo_root: str | None 
     the same (issue, main_sha) twice and does nothing at all when
     ``NEXUS_LOCAL_DRAFTS=0``. Nothing is sent to GitHub and nothing counts
     against the budget. The lock is released on every startup failure, so a
-    later attempt can start.
+    later attempt can start. A caller-supplied *client* is never mutated
+    (#1262): when the budget raise adjusts the timeout, the draft runs on a
+    shallow copy that carries it.
     """
     global _draft_thread
     if not enabled():
@@ -852,15 +870,24 @@ def draft_next(candidate: Any, main_sha: str, db: Any, *, repo_root: str | None 
     started = False
     token: str | None = None
     try:
-        if client is None:
+        supplied = client is not None
+        if not supplied:
             from modules.llama_cpp_client import LlamaCppClient
 
             client = LlamaCppClient()
-        # #1237: the budget reads the draft client's own model rates and carries
-        # its provenance; a too-small budget is raised (capped), not refused.
-        budget, source = draft_seconds_budget(model=getattr(client, "model", None))
+        # #1262: one rate snapshot feeds the budget, the raise and the
+        # worker's first admission, so a separate reading or a re-probe
+        # cannot leave the call just below the useful-patch threshold.
+        rates = _rate_medians(model=getattr(client, "model", None))
+        budget, source = draft_seconds_budget(model=getattr(client, "model", None), rates=rates)
         logger.info("local_draft: local_draft_budget seconds=%.0f source=%s", budget, source)
-        budget, client.timeout = _raise_budget_for_useful_patch(budget, source, client=client)
+        budget, timeout = _raise_budget_for_useful_patch(budget, source, rates=rates)
+        if timeout != getattr(client, "timeout", None):
+            if supplied:
+                # #1262: never mutate a caller-supplied client; the draft runs
+                # on a shallow copy that carries the adjusted timeout.
+                client = copy.copy(client)
+            client.timeout = timeout
         conn = _connect_write(db_path)
         try:
             _ensure_table(conn)
@@ -886,6 +913,7 @@ def draft_next(candidate: Any, main_sha: str, db: Any, *, repo_root: str | None 
                 "db_path": db_path, "repo_root": root, "client": client,
                 "worker_factory": worker_factory, "claim_token": token,
                 "budget_seconds": budget, "budget_source": source,
+                "rate_snapshot": rates,
             },
             daemon=True, name=f"{DRAFT_THREAD_PREFIX}{issue}",
         )

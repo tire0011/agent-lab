@@ -2037,6 +2037,7 @@ class LocalCodingWorker:
                  samples: int = 1, sample_temperatures: tuple[float, ...] | None = None,
                  sample_tmp_root: str | None = None, patch_rounds: int = MAX_PATCH_ROUNDS,
                  likely_files: tuple[str, ...] = (),
+                 rate_snapshot: tuple[float | None, float | None] | None = None,
                  **_: Any) -> None:
         self.client = client or LlamaCppClient()
         self.max_tokens = max_tokens
@@ -2048,6 +2049,10 @@ class LocalCodingWorker:
         self.test_first = test_first
         # Measured per model, so a smaller or quantized model starts fresh (#642).
         self.rates = LocalModelRates(rates_path, model=getattr(self.client, "model", None))
+        # #1262: medians pinned by the caller (the local draft budget raise) for
+        # this run's first admission, so the raise and the admission decision
+        # read one consistent snapshot instead of two separate readings.
+        self.rate_snapshot = rate_snapshot
         self.last_plan: PromptPlan | None = None
         self.last_split: SplitOutcome | None = None
         self.generated_tests: tuple[str, ...] = ()
@@ -2089,6 +2094,18 @@ class LocalCodingWorker:
         self.last_ttft_s: float | None = None
         self._slot_saved = False
         self._first_patch_pending = True
+
+    def _admission_rates(self) -> tuple[float | None, float | None]:
+        """The rates for this run's first admission, then fresh medians (#1262).
+
+        A pinned ``rate_snapshot`` is consumed by the first admission only:
+        later decisions read the store again, so the run's own measurements
+        still count.
+        """
+        if self.rate_snapshot is not None:
+            rates, self.rate_snapshot = self.rate_snapshot, None
+            return rates
+        return self.rates.medians()
 
     def run(self, *, task: str, working_dir: str, sandbox: str,
             timeout_seconds: float = 300, experiment_logger: Any | None = None,
@@ -2238,7 +2255,7 @@ class LocalCodingWorker:
                     essential, handover, working_dir, self.client,
                     max_output_tokens=self.max_tokens,
                     n_ctx=n_ctx, n_ctx_source=n_ctx_source,
-                    rates=self.rates.medians(),
+                    rates=self._admission_rates(),
                     admission=True,
                     cached_prefix_tokens=cached_prefix,
                     likely_files=self.likely_files,

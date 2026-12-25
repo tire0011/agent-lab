@@ -32,8 +32,13 @@ class DraftTests(unittest.TestCase):
                                          draft.ENV_DRAFT_SECONDS: "1800"}))
         self.use(patch("modules.llama_cpp_client.LlamaCppClient", return_value=self.client))
         self.use(patch.object(coding, "generate_failing_tests", return_value=([], "")))
-        rates = self.use(patch.object(coding, "LocalModelRates")).return_value
-        rates.medians.return_value = (25, 3)
+        self.rates = self.use(patch.object(coding, "LocalModelRates")).return_value
+        self.rates.medians.return_value = (25, 3)
+        # #1262: the draft side reads rates through modules.local_model_rates;
+        # pin the same medians there so both sides share one snapshot.
+        self.draft_rates = self.use(
+            patch("modules.local_model_rates.LocalModelRates")).return_value
+        self.draft_rates.medians.return_value = (25, 3)
         self.use(patch.object(coding.LocalCodingWorker, "_localize",
                                side_effect=lambda task, *_: (task, 0)))
         self.use(patch.object(coding.LocalCodingWorker, "_fact_check",
@@ -87,12 +92,12 @@ class DraftTests(unittest.TestCase):
         self.assertTrue(row["reason"].startswith("context_too_small:"))
 
     def test_short_override_raises_the_budget_and_calls_the_model(self):
-        # #1237: a too-small env budget is raised instead of refused up front;
-        # both LocalModelRates names are patched so the draft-thread lookup
-        # sees the same medians as the worker.
-        with patch.dict(os.environ, {draft.ENV_DRAFT_SECONDS: "300"}), \
-                patch("modules.local_model_rates.LocalModelRates") as rates_cls:
-            rates_cls.return_value.medians.return_value = (25, 3)
+        # #1237: a too-small env budget is raised instead of refused up front.
+        # #1262: the raise and the worker's first admission share one rate
+        # snapshot - the worker's own store reading slower medians cannot
+        # refuse the call the raise budgeted for.
+        with patch.dict(os.environ, {draft.ENV_DRAFT_SECONDS: "300"}):
+            self.rates.medians.return_value = (25, 0.5)  # the worker store disagrees
             row = self.finish()
         self.client.complete.assert_awaited_once()
         self.assertNotEqual(row["outcome"], "not_called")
