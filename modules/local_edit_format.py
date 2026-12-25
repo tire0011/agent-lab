@@ -49,10 +49,17 @@ _BLOCK_RE = re.compile(
 )
 
 
-def parse_edit_blocks(text: str) -> list[EditBlock]:
-    """Parse all edit blocks in *text*, rejecting non-format output."""
-    fenced = re.search(r"```(?:\w+)?\s*\n(.*?)```", text, re.DOTALL)
-    candidate = fenced.group(1) if fenced else text
+def parse_edit_blocks(text: str, *, strip_fence: bool = True) -> list[EditBlock]:
+    """Parse all edit blocks in *text*, rejecting non-format output.
+
+    With ``strip_fence=False`` the text is parsed as-is; callers that validate
+    an outer code-fence wrapper themselves (modules/diff_trim.py, #1251) use
+    this so fences inside SEARCH/REPLACE content stay intact.
+    """
+    candidate = text
+    if strip_fence:
+        fenced = re.search(r"```(?:\w+)?\s*\n(.*?)```", text, re.DOTALL)
+        candidate = fenced.group(1) if fenced else text
     matches = list(_BLOCK_RE.finditer(candidate.strip()))
     if not matches:
         raise EditFormatError("local model did not return any SEARCH/REPLACE edit blocks")
