@@ -6,6 +6,7 @@ import hashlib
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
@@ -122,34 +123,82 @@ def _snapshot(root: Path, numstat_files: list[tuple[str, int, int]]) -> dict[str
     return snapshot
 
 
+def _replace_bytes(path: Path, data: bytes) -> None:
+    """Write *data* to *path* via a temp file + os.replace (#1257).
+
+    A link swapped in after any check is replaced atomically, never followed,
+    and a failure before the replace leaves the destination untouched."""
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".restore-")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+        raise
+
+
 def _restore(root: Path, snapshot: dict[str, bytes | None]) -> list[str]:
-    """Restore every entry without following symlinks or leaving *root*; return failures."""
-    failures = []
+    """Restore every entry without following symlinks or leaving *root*; return failures.
+
+    All-or-nothing (#1257): every destination's current bytes are staged as a
+    backup before it is touched, and when any entry fails the replacements
+    already made are rolled back, so a failed restore leaves the tree as it
+    found it and a later run can retry. An interrupt (a non-Exception
+    BaseException) propagates only after the rollback."""
+    failures, backups, done, interrupt = [], {}, [], None
     for rel, data in snapshot.items():
         path = root / rel
         try:
             if path.parent.resolve() != path.parent:
                 raise ValueError(f"unsafe parent directory for {rel}")
+            for stale in path.parent.glob(".restore-*"):
+                stale.unlink()  # temp file residue of a run killed mid-restore
             if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_nlink != 1)):
                 # Replaced meanwhile (symlink/dir/hardlink): remove it, never write through.
                 shutil.rmtree(path) if path.is_dir() and not path.is_symlink() else path.unlink()
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            except FileNotFoundError:
+                backups[path] = None  # absent: nothing to back up
+            else:
+                info = os.fstat(fd)
+                if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                    with os.fdopen(fd, "rb") as handle:  # takes ownership of fd
+                        backups[path] = handle.read()
+                else:
+                    os.close(fd)  # a link or special file swapped in: never read it
+                    backups[path] = None
             if data is None:
                 path.unlink(missing_ok=True)
             else:
                 path.parent.mkdir(parents=True, exist_ok=True)
-                # Temp file + os.replace: a link swapped in after the checks
-                # above is replaced atomically, never followed (#1257).
-                fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".restore-")
-                try:
-                    with os.fdopen(fd, "wb") as handle:
-                        handle.write(data)
-                    os.replace(tmp, path)
-                except BaseException:
-                    if os.path.lexists(tmp):
-                        os.unlink(tmp)
-                    raise
+                _replace_bytes(path, data)
+            done.append(path)
         except BaseException as exc:
             failures.append(f"{rel}: {exc}")
+            if interrupt is None and not isinstance(exc, Exception):
+                interrupt = exc
+            break
+    if failures:
+        # Roll back the replacements already made so the tree returns to the
+        # state this restore found it in (#1257).
+        for path in reversed(done):
+            try:
+                data = backups[path]
+                if data is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    _replace_bytes(path, data)
+            except BaseException as exc:
+                failures.append(f"rollback of {path.relative_to(root)}: {exc}")
+                if interrupt is None and not isinstance(exc, Exception):
+                    interrupt = exc
+    if interrupt is not None:
+        if failures and hasattr(interrupt, "add_note"):
+            interrupt.add_note("; ".join(failures))
+        raise interrupt
     return failures
 
 
