@@ -111,6 +111,10 @@ HANDOVER_OUTCOMES = (OUTCOME_APPLIED_TESTS_PASS, OUTCOME_APPLIED_TESTS_FAIL)
 
 # Why the local model never produced a draft (#1138), stored in ``reason``.
 REASON_DEADLINE = "deadline"
+# Share of the whole-draft budget one model call may take as its client timeout.
+DRAFT_TIMEOUT_SHARE = 0.45
+# max_tokens of the default draft worker (:func:`_default_worker_factory`).
+DRAFT_MAX_TOKENS = 1024
 
 # Process-local fast path on top of the database claim: never more than one
 # llama job from drafts in this process, even before the claim round-trip.
@@ -123,34 +127,84 @@ def enabled() -> bool:
     return (os.environ.get(ENV_ENABLED) or "").strip().lower() not in {"0", "false", "off", "no"}
 
 
-def draft_seconds_budget(rates_path: str | Path | None = None) -> float:
-    """Seconds budget for one whole draft run.
+def _rate_medians(rates_path: str | Path | None = None,
+                  model: str | None = None) -> tuple[float | None, float | None]:
+    """``(prompt, generation)`` tok/s medians for *model*; ``(None, None)`` when unreadable."""
+    try:
+        from modules.local_model_rates import LocalModelRates
 
-    ``NEXUS_LOCAL_DRAFT_SECONDS`` wins when set; otherwise the budget is
-    derived from the measured generation rate in :mod:`modules.local_model_rates`
-    (expected output tokens / tokens-per-second, clamped to
-    [``MIN_DRAFT_SECONDS``, ``DEFAULT_DRAFT_SECONDS``]); without a measured rate
-    the default 1800 s applies.
+        return LocalModelRates(rates_path, model=model).medians()
+    except Exception:  # noqa: BLE001 - a missing rates file means no measurement
+        return (None, None)
+
+
+def draft_seconds_budget(rates_path: str | Path | None = None,
+                         model: str | None = None) -> tuple[float, str]:
+    """``(seconds, source)`` budget for one whole draft run (#1237).
+
+    ``NEXUS_LOCAL_DRAFT_SECONDS`` wins (``"env"``); otherwise the measured
+    generation rate of *model* - the draft client's own model, not another
+    model's rates key (#1237) - clamped to [``MIN_DRAFT_SECONDS``,
+    ``DEFAULT_DRAFT_SECONDS``] (``"rates"``); without a rate, the default
+    (``"default"``).
     """
     raw = (os.environ.get(ENV_DRAFT_SECONDS) or "").strip()
     if raw:
         try:
             value = float(raw)
             if value > 0:
-                return value
+                return value, "env"
         except ValueError:
             pass
-    generation_tps = None
-    try:
-        from modules.local_model_rates import LocalModelRates
-
-        generation_tps = LocalModelRates(rates_path).medians()[1]
-    except Exception:  # noqa: BLE001 - a missing rates file means the default
-        generation_tps = None
+    generation_tps = _rate_medians(rates_path, model)[1]
     if generation_tps and generation_tps > 0:
         derived = DRAFT_EXPECTED_OUTPUT_TOKENS / float(generation_tps)
-        return max(MIN_DRAFT_SECONDS, min(DEFAULT_DRAFT_SECONDS, derived))
-    return DEFAULT_DRAFT_SECONDS
+        return max(MIN_DRAFT_SECONDS, min(DEFAULT_DRAFT_SECONDS, derived)), "rates"
+    return DEFAULT_DRAFT_SECONDS, "default"
+
+
+def _raise_budget_for_useful_patch(budget: float, source: str, *,
+                                   client: Any) -> tuple[float, float]:
+    """#1237: ``(budget, call_timeout)`` with a too-small budget raised.
+
+    When the client model's measured generation rate cannot produce the tokens
+    a useful patch needs inside ``budget * DRAFT_TIMEOUT_SHARE``, the budget is
+    raised to the smallest value that affords them, capped at
+    ``DEFAULT_DRAFT_SECONDS``; when even the cap cannot afford them the
+    worker's own admission still refuses (``local_too_slow``). The arithmetic
+    is the worker's own ``time_budget``, so the raise cannot drift from the
+    refusal it prevents.
+    """
+    from modules.local_coding_worker import (
+        MAX_GENERATION_TIME_SHARE, TIME_BUDGET_FRACTION, _min_useful_patch_tokens, time_budget,
+    )
+
+    needed = _min_useful_patch_tokens()
+    timeout = budget * DRAFT_TIMEOUT_SHARE
+    rates = _rate_medians(model=getattr(client, "model", None))
+
+    def affordable(at: float) -> int:
+        allowance = time_budget(at, DRAFT_MAX_TOKENS, rates)
+        return allowance.output_tokens if allowance is not None else DRAFT_MAX_TOKENS
+
+    if affordable(timeout) >= needed:
+        return budget, timeout
+    generation = rates[1]
+    if not generation:
+        return budget, timeout
+    cap = DEFAULT_DRAFT_SECONDS * DRAFT_TIMEOUT_SHARE
+    # Smallest timeout whose generation share yields `needed` tokens (the 1.01
+    # margin covers the int() truncation inside time_budget); verified below.
+    raised = min(cap, max(timeout, needed / (generation * TIME_BUDGET_FRACTION
+                                             * MAX_GENERATION_TIME_SHARE) * 1.01 + 1.0))
+    while affordable(raised) < needed and raised < cap:
+        raised = min(cap, raised * 1.05)
+    if raised > timeout:
+        logger.info("local_draft: budget_raised_from_%s budget %.0fs -> %.0fs, call timeout "
+                    "%.0fs -> %.0fs (need %d tokens at %.2f tok/s)",
+                    source, budget, raised / DRAFT_TIMEOUT_SHARE, timeout, raised,
+                    needed, generation)
+    return raised / DRAFT_TIMEOUT_SHARE, raised
 
 
 def _utcnow() -> datetime:
@@ -421,7 +475,7 @@ def _default_worker_factory(client: Any) -> Any:
 
     return LocalCodingWorker(
         # Reserve a compact patch in n_ctx instead of the usual 4096 tokens.
-        max_tokens=1024, patch_rounds=1,
+        max_tokens=DRAFT_MAX_TOKENS, patch_rounds=1,
         client=client, split_tasks=False, planner=_no_free_tier, test_first=True, samples=1,
     )
 
@@ -688,7 +742,7 @@ def _finalize(conn: sqlite3.Connection, *, issue: int, main_sha: str, token: str
 
 def _run_draft(*, issue: int, title: str, body: str, main_sha: str, db_path: str,
                repo_root: str, client: Any, worker_factory: Any,
-               claim_token: str, budget_seconds: float) -> None:
+               claim_token: str, budget_seconds: float, budget_source: str = "default") -> None:
     from modules.checkout_guard import GuardedWorker
     from modules.experiment_service.prompts import _build_direct_implementation_prompt
 
@@ -739,6 +793,8 @@ def _run_draft(*, issue: int, title: str, body: str, main_sha: str, db_path: str
             else:
                 outcome = OUTCOME_NO_DIFF
         seconds = time.monotonic() - started
+        # #1237: the stored reason carries where the seconds budget came from.
+        reason = f"{reason} [budget source={budget_source}]" if reason else None
         _finalize(conn, issue=issue, main_sha=main_sha, token=claim_token, outcome=outcome,
                   changed=changed, seconds=seconds, tests=tests, diff_path=diff_path,
                   reason=reason)
@@ -800,15 +856,17 @@ def draft_next(candidate: Any, main_sha: str, db: Any, *, repo_root: str | None 
     started = False
     token: str | None = None
     try:
-        budget = draft_seconds_budget()
-        if client is None:
+        fresh_client = client is None
+        if fresh_client:
             from modules.llama_cpp_client import LlamaCppClient
 
-            # At 3 tok/s admission budgets 40% of the client timeout for
-            # generation. 300s buys only 360 tokens. Give test generation
-            # and one patch up to 45% each, leaving room for verification.
             client = LlamaCppClient()
-            client.timeout = budget * 0.45
+        # #1237: the budget reads the draft client's own model rates and carries
+        # its provenance; a too-small budget is raised (capped), not refused.
+        budget, source = draft_seconds_budget(model=getattr(client, "model", None))
+        logger.info("local_draft: local_draft_budget seconds=%.0f source=%s", budget, source)
+        if fresh_client:
+            budget, client.timeout = _raise_budget_for_useful_patch(budget, source, client=client)
         conn = _connect_write(db_path)
         try:
             _ensure_table(conn)
@@ -833,7 +891,7 @@ def draft_next(candidate: Any, main_sha: str, db: Any, *, repo_root: str | None 
                 "issue": issue, "title": title, "body": body, "main_sha": str(main_sha),
                 "db_path": db_path, "repo_root": root, "client": client,
                 "worker_factory": worker_factory, "claim_token": token,
-                "budget_seconds": budget,
+                "budget_seconds": budget, "budget_source": source,
             },
             daemon=True, name=f"{DRAFT_THREAD_PREFIX}{issue}",
         )
