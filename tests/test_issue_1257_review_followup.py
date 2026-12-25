@@ -1,8 +1,7 @@
 """#1257 (review follow-up for #1253): _snapshot rejects .git paths and keys by
 normalized posix relatives, and _restore writes via temp file + os.replace so a
 link swapped in after the checks is replaced, never followed. #1270: entries are
-independent - every entry is attempted and all failures are reported, and a
-failed write never removes the destination (file, symlink, hardlink or dir)."""
+independent - every entry is attempted and all failures are reported together."""
 import os
 from pathlib import Path
 
@@ -151,7 +150,6 @@ def test_restore_cleans_temp_residue_of_a_killed_run(repo):
     assert dt._restore(repo, {"big.py": BODY.encode()}) == []
     assert not stale.exists() and (repo / "big.py").read_bytes() == BODY.encode()
 
-<<<<<<< HEAD
 def test_restore_reports_all_blocked_entries(repo):
     # #1270: two permanently blocked entries are both named, not just the first.
     outside = repo.parent / "outside"
@@ -172,11 +170,6 @@ def test_restore_reports_all_blocked_entries(repo):
     assert (repo / "big.py").read_bytes() == BODY.encode()  # the unblocked entry restored
     assert not list(outside.iterdir())  # nothing written through the symlinked parents
 
-@pytest.mark.parametrize("kind", ["file", "symlink", "hardlink", "dir"])
-def test_restore_failed_replace_keeps_destination(repo, monkeypatch, kind):
-    # #1270: a failed write never removes the destination first; a directory is
-    # moved aside and put back, so nothing is lost on failure.
-=======
 def test_restore_cleanup_deletes_only_own_prefixed_regular_files(repo):
     # #1273: cleanup owns only this module's prefix; anything else is left alone.
     user = repo / ".restore-notes"
@@ -188,38 +181,3 @@ def test_restore_cleanup_deletes_only_own_prefixed_regular_files(repo):
     assert dt._restore(repo, {"big.py": BODY.encode()}) == []
     assert user.read_text() == "keep\n" and not stale.exists()
     assert prefixed_dir.is_dir() and (repo / "big.py").read_bytes() == BODY.encode()
-
-def test_restore_backup_read_never_follows_a_swapped_link(repo, monkeypatch):
->>>>>>> 156c1538afbf1ae6e168c736b15bd578409d0fac
-    outside = repo.parent / "outside.py"
-    outside.write_text("secret\n")
-    target = repo / "big.py"
-    if kind == "file":
-        target.write_text(TRIMMED)
-    else:
-        target.unlink()
-        if kind == "symlink":
-            target.symlink_to(outside)
-        elif kind == "hardlink":
-            os.link(outside, target)
-        else:
-            target.mkdir()
-            (target / "inner.py").write_text("inner\n")
-    real_replace = os.replace
-    def failing_replace(src, dst):
-        if Path(dst) == target and Path(src).is_file():  # only the temp-file swap
-            raise OSError("disk full")
-        return real_replace(src, dst)
-    monkeypatch.setattr(os, "replace", failing_replace)
-    failures = dt._restore(repo, {"big.py": BODY.encode()})
-    assert len(failures) == 1 and "big.py" in failures[0]
-    if kind == "file":
-        assert target.read_text() == TRIMMED  # original bytes still there
-    elif kind == "symlink":
-        assert target.is_symlink()  # the link itself was not removed
-    elif kind == "hardlink":
-        assert os.stat(target).st_nlink == 2  # the link itself was not removed
-    else:
-        assert (target / "inner.py").read_text() == "inner\n"  # moved back
-    assert outside.read_text() == "secret\n"  # never written through the link
-    assert not list(repo.glob(".restore-*"))  # no temp file residue

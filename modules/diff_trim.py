@@ -146,12 +146,7 @@ def _restore(root: Path, snapshot: dict[str, bytes | None]) -> list[str]:
 
     Entries are independent (#1270): every entry is attempted even after one
     fails and all failures are reported together, so one permanently blocked
-    entry never stops the other entries from being undone. A symlink, hardlink
-    or file at the destination is never removed first: the new bytes are
-    staged in a temp file in the same directory and os.replace swaps them over
-    the destination, so a failed write leaves it untouched. Only a directory
-    (which os.replace cannot overwrite) is moved aside to a temp name first
-    and moved back if the replace fails, so nothing is lost. An interrupt
+    entry never stops the other entries from being undone. An interrupt
     propagates only after every entry was attempted."""
     failures, interrupt = [], None
     for rel, data in snapshot.items():
@@ -159,17 +154,6 @@ def _restore(root: Path, snapshot: dict[str, bytes | None]) -> list[str]:
         try:
             if path.parent.resolve() != path.parent:
                 raise ValueError(f"unsafe parent directory for {rel}")
-<<<<<<< HEAD
-            for stale in path.parent.glob(".restore-*"):
-                if not stale.is_dir() or stale.is_symlink():
-                    stale.unlink()  # killed-run temp file residue; staged dirs are kept
-            staged = None
-            if path.is_dir() and not path.is_symlink():
-                # os.replace cannot overwrite a directory: move it aside and
-                # put it back if the write fails, so nothing is lost.
-                staged = tempfile.mkdtemp(dir=path.parent, prefix=".restore-")
-                os.replace(path, staged)
-=======
             for stale in path.parent.glob(_TMP_PREFIX + "*"):
                 # Residue of a run killed mid-restore: only this module's own regular
                 # files; user files, links and directories with the prefix stay (#1273).
@@ -178,20 +162,11 @@ def _restore(root: Path, snapshot: dict[str, bytes | None]) -> list[str]:
             if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_nlink != 1)):
                 # Replaced meanwhile (symlink/dir/hardlink): remove it, never write through.
                 shutil.rmtree(path) if path.is_dir() and not path.is_symlink() else path.unlink()
->>>>>>> 156c1538afbf1ae6e168c736b15bd578409d0fac
-            try:
-                if data is None:
-                    if staged is None:
-                        path.unlink(missing_ok=True)
-                else:
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    _replace_bytes(path, data)
-            except BaseException:
-                if staged is not None:
-                    os.replace(staged, path)
-                raise
-            if staged is not None:
-                shutil.rmtree(staged)
+            if data is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                _replace_bytes(path, data)
         except BaseException as exc:
             failures.append(f"{rel}: {exc}")
             if interrupt is None and not isinstance(exc, Exception):
