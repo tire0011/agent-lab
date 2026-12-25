@@ -6,6 +6,7 @@ import hashlib
 import os
 import re
 import subprocess
+import time
 from collections import namedtuple
 from pathlib import Path
 
@@ -98,3 +99,56 @@ def apply_trim(worktree: str, blocks, baseline: str = "HEAD") -> TrimResult:
         if failures and hasattr(error, "add_note"):
             error.add_note("; ".join(failures))
         raise
+
+
+def _too_slow(exc: BaseException) -> bool:
+    """Duck-typed LocalTooSlow-like check, without importing the model client (#1253)."""
+    return "tooslow" in f"{type(exc).__name__} {getattr(exc, 'reason', '')} {exc}".lower().replace("_", "")
+
+
+def near_miss_salvage(worktree: str, numstat_files: list[tuple[str, int, int]], threshold: int,
+                      generate, run_tests, measure, attempts: int = 2) -> dict:
+    """#1242 part A: trim a near-miss diff under *threshold* via injected callables.
+
+    ``saved`` only when applied, tests pass, lines fit and the fingerprint is
+    unchanged; too-slow generate errors end ``skipped``, else restore + ``restored``."""
+    started = time.monotonic()
+    root = Path(worktree).resolve()
+    snapshot = {rel: (root / rel).read_bytes() if (root / rel).is_file() else None
+                for rel, _added, _removed in numstat_files}
+    fingerprint = protected_fingerprint(str(root))
+    before = sum(added + removed for _rel, added, removed in numstat_files)
+    after, tests_ok, outcome, used = before, False, "restored", 0
+    prompt = trim_prompt("\n".join(f"{rel}\n{data.decode('utf-8', 'replace')}"
+                                  for rel, data in snapshot.items() if data is not None),
+                         threshold, list(numstat_files))
+
+    def restore() -> None:
+        for rel, data in snapshot.items():
+            path = root / rel
+            if data is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.write_bytes(data)
+
+    for used in range(1, max(0, attempts) + 1):
+        tests_ok = False
+        try:
+            text = generate(prompt)
+        except Exception as exc:
+            outcome = "skipped" if _too_slow(exc) else "restored"
+            restore()
+            break
+        try:
+            applied = apply_trim(str(root), text).applied
+            tests_ok = bool(run_tests())
+            after = measure()
+            ok = applied and tests_ok and after <= threshold and protected_fingerprint(str(root)) == fingerprint
+        except Exception:
+            ok = False
+        if ok:
+            outcome = "saved"
+            break
+        restore()
+    return {"before": before, "after": after, "tests_ok": tests_ok, "outcome": outcome,
+            "attempts": used, "latency_s": round(time.monotonic() - started, 3)}
