@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from modules import local_draft as draft
 from modules import local_coding_worker as coding
@@ -63,30 +63,58 @@ class DraftBudgetTests(unittest.TestCase):
             with self.assertLogs("modules.local_draft", level="INFO") as logs:
                 self.assertTrue(self.start())
         draft.wait_idle(10)
-        self.assert_minimum_timeout()
+        self.assert_minimum_timeout(self.client.timeout)
         text = "\n".join(logs.output)
         for marker in ("local_draft_budget", "source=env", "budget_raised_from_env"):
             self.assertIn(marker, text)
 
-    def assert_minimum_timeout(self):
+    def assert_minimum_timeout(self, timeout):
         def tokens(seconds):
             return coding.time_budget(seconds, draft.DRAFT_MAX_TOKENS, (7.0, 2.95)).output_tokens
-        self.assertGreaterEqual(tokens(self.client.timeout), 768)
-        self.assertLess(tokens(math.nextafter(self.client.timeout, 0.0)), 768)
+        self.assertGreaterEqual(tokens(timeout), 768)
+        self.assertLess(tokens(math.nextafter(timeout, 0.0)), 768)
 
     def test_supplied_client_retries_after_failed_thread_start(self):
         _write_rates(self.rates, fake=(7.0, 2.95))
         self.client.timeout = 300
+        started = []
+
+        def fake_thread(**kwargs):
+            started.append(kwargs)
+            thread = MagicMock()
+            thread.start.side_effect = RuntimeError("failed")
+            return thread
+
+        with patch.dict(os.environ, {draft.ENV_DRAFT_SECONDS: "300"}), \
+                patch.object(draft.threading, "Thread", side_effect=fake_thread):
+            self.assertFalse(draft.draft_next(self.candidate, "abc123", self.db,
+                                              repo_root=str(self.root), client=self.client))
+        draft.wait_idle(1)
+        # #1262: the caller's client keeps its timeout; the draft runs on a
+        # shallow copy that carries the raised one.
+        self.assertEqual(self.client.timeout, 300)
+        draft_client = started[0]["kwargs"]["client"]
+        self.assertIsNot(draft_client, self.client)
+        self.assert_minimum_timeout(draft_client.timeout)
+        seen = []
+
+        def factory(c):
+            seen.append(c)
+            return SimpleNamespace(run=lambda **_kw: SimpleNamespace(
+                success=False, timed_out=False, error="stub failure"))
+
         with patch.dict(os.environ, {draft.ENV_DRAFT_SECONDS: "300"}):
-            with patch.object(draft.threading.Thread, "start", side_effect=RuntimeError("failed")):
-                self.assertFalse(self.start(self.client))
-            draft.wait_idle(1)
-            self.assert_minimum_timeout()
             self.client.timeout = 135
-            self.assertTrue(self.start(self.client))
+            self.assertTrue(draft.draft_next(self.candidate, "abc123", self.db,
+                                             repo_root=str(self.root), client=self.client,
+                                             worker_factory=factory))
             draft.wait_idle(10)
-            self.assertFalse(self.start(self.client))
-        self.assert_minimum_timeout()
+            self.assertEqual(self.client.timeout, 135)
+            self.assertIsNot(seen[0], self.client)
+            self.assert_minimum_timeout(seen[0].timeout)
+            self.assertFalse(draft.draft_next(self.candidate, "abc123", self.db,
+                                              repo_root=str(self.root), client=self.client,
+                                              worker_factory=factory))
         row, = draft.list_drafts(db_path=self.db)
         self.assertIn("budget source=env", row["reason"])
 
