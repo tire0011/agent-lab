@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import shutil
 import subprocess
 import time
 from collections import namedtuple
@@ -41,8 +42,11 @@ def trim_prompt(diff: str, threshold: int, numstat: list[tuple[str, int, int]]) 
             f"replacement\n>>>>>>> REPLACE\n{list(numstat)}\n{diff}")
 
 
-def apply_trim(worktree: str, blocks, baseline: str = "HEAD") -> TrimResult:
-    """Apply edit *blocks*; on any failure restore every attempted file byte for byte."""
+def apply_trim(worktree: str, blocks, baseline: str = "HEAD",
+               allowed: set[str] | None = None) -> TrimResult:
+    """Apply edit *blocks*; on any failure restore every attempted file byte for byte.
+
+    *allowed* (relative paths) refuses outside edits before any write (#1253)."""
     root = Path(worktree).resolve()
     originals, attempted = {}, []
     try:
@@ -58,6 +62,8 @@ def apply_trim(worktree: str, blocks, baseline: str = "HEAD") -> TrimResult:
         edits: dict[Path, str] = {}
         for block in blocks:
             path = _safe_path(root, block.path, block.number)
+            if allowed is not None and path.relative_to(root).as_posix() not in allowed:
+                raise ValueError(f"edit outside the allowed set: {block.path}")
             if (".git" in path.relative_to(root).parts or path.resolve() != path
                     or not path.is_file() or path.stat().st_nlink != 1):
                 raise ValueError(f"unsafe path: {block.path}")
@@ -101,6 +107,43 @@ def apply_trim(worktree: str, blocks, baseline: str = "HEAD") -> TrimResult:
         raise
 
 
+def _snapshot(root: Path, numstat_files: list[tuple[str, int, int]]) -> dict[str, bytes | None]:
+    """Bytes of every listed path (None when absent); unsafe paths raise pre-mutation."""
+    snapshot: dict[str, bytes | None] = {}
+    for rel, _added, _removed in numstat_files:
+        path = _safe_path(root, rel, 0)
+        if path.resolve() != path or (path.exists()
+                                      and (not path.is_file() or path.stat().st_nlink != 1)):
+            raise ValueError(f"unsafe snapshot path: {rel}")
+        snapshot[rel] = path.read_bytes() if path.is_file() else None
+    return snapshot
+
+
+def _restore(root: Path, snapshot: dict[str, bytes | None]) -> list[str]:
+    """Restore every entry without following symlinks or leaving *root*; return failures."""
+    failures = []
+    for rel, data in snapshot.items():
+        path = root / rel
+        try:
+            if path.parent.resolve() != path.parent:
+                raise ValueError(f"unsafe parent directory for {rel}")
+            if path.is_symlink() or (path.exists()
+                                     and (not path.is_file() or path.stat().st_nlink != 1)):
+                # Replaced meanwhile (symlink/dir/hardlink): remove it, never write through.
+                if path.is_dir() and not path.is_symlink():
+                    shutil.rmtree(path)
+                else:
+                    path.unlink()
+            if data is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+        except BaseException as exc:
+            failures.append(f"{rel}: {exc}")
+    return failures
+
+
 def _too_slow(exc: BaseException) -> bool:
     """Duck-typed LocalTooSlow-like check, without importing the model client (#1253)."""
     return "tooslow" in f"{type(exc).__name__} {getattr(exc, 'reason', '')} {exc}".lower().replace("_", "")
@@ -108,44 +151,45 @@ def _too_slow(exc: BaseException) -> bool:
 
 def near_miss_salvage(worktree: str, numstat_files: list[tuple[str, int, int]], threshold: int,
                       generate, run_tests, measure, attempts: int = 2) -> dict:
-    """#1242 part A: trim a near-miss diff under *threshold* via injected callables.
+    """#1242 part A: trim a near-miss diff via injected callables (#1253).
 
-    ``saved`` only when applied, tests pass, lines fit and the fingerprint is
-    unchanged; too-slow generate errors end ``skipped``, else restore + ``restored``."""
+    'saved' only when applied, tests pass, lines fit, fingerprint unchanged; too-slow
+    generate ends 'skipped', else restore + 'restored'. Restore never follows symlinks,
+    attempts every entry, recreates parents, and raises on unresolved failures."""
     started = time.monotonic()
     root = Path(worktree).resolve()
-    snapshot = {rel: (root / rel).read_bytes() if (root / rel).is_file() else None
-                for rel, _added, _removed in numstat_files}
+    snapshot = _snapshot(root, numstat_files)
     fingerprint = protected_fingerprint(str(root))
     before = sum(added + removed for _rel, added, removed in numstat_files)
     after, tests_ok, outcome, used = before, False, "restored", 0
-    prompt = trim_prompt("\n".join(f"{rel}\n{data.decode('utf-8', 'replace')}"
-                                  for rel, data in snapshot.items() if data is not None),
-                         threshold, list(numstat_files))
+    prompt = trim_prompt("\n".join(f"{rel}\n{data.decode('utf-8', 'replace')}" for rel, data
+                                  in snapshot.items() if data is not None), threshold, list(numstat_files))
 
     def restore() -> None:
-        for rel, data in snapshot.items():
-            path = root / rel
-            if data is None:
-                path.unlink(missing_ok=True)
-            else:
-                path.write_bytes(data)
+        failures = _restore(root, snapshot)
+        if failures:
+            raise RuntimeError("rollback incomplete: " + "; ".join(failures))
 
     for used in range(1, max(0, attempts) + 1):
         tests_ok = False
         try:
             text = generate(prompt)
-        except Exception as exc:
-            outcome = "skipped" if _too_slow(exc) else "restored"
+        except BaseException as exc:
             restore()
+            if not isinstance(exc, Exception):
+                raise
+            outcome = "skipped" if _too_slow(exc) else "restored"
             break
         try:
-            applied = apply_trim(str(root), text).applied
+            applied = apply_trim(str(root), text, allowed=set(snapshot)).applied
             tests_ok = bool(run_tests())
             after = measure()
             ok = applied and tests_ok and after <= threshold and protected_fingerprint(str(root)) == fingerprint
         except Exception:
             ok = False
+        except BaseException:
+            restore()
+            raise
         if ok:
             outcome = "saved"
             break
