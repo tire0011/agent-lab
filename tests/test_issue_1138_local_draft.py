@@ -61,18 +61,20 @@ class DraftTests(unittest.TestCase):
         row = self.finish()
         self.client.complete.assert_awaited_once()
         self.assertGreaterEqual(self.client.complete.await_args.kwargs["max_tokens"], 768)
-        self.assertIsNone(row["reason"])
+        self.assertIn("budget source=", row["reason"])
         self.assertIn(row["outcome"], ("no_diff", "edit_format"))
 
     def test_model_timeout(self):
         self.client.complete.side_effect = TimeoutError()
         row = self.finish()
-        self.assertEqual((row["outcome"], row["reason"]), ("too_slow", "deadline"))
+        self.assertEqual(row["outcome"], "too_slow")
+        self.assertTrue(row["reason"].startswith("deadline"))
 
     def test_worker_deadline_takes_precedence_over_refusal(self):
         result = SimpleNamespace(success=False, timed_out=True, error="local_too_slow: late")
         row = self.finish(SimpleNamespace(run=lambda **kwargs: result))
-        self.assertEqual((row["outcome"], row["reason"]), ("too_slow", "deadline"))
+        self.assertEqual(row["outcome"], "too_slow")
+        self.assertTrue(row["reason"].startswith("deadline"))
         self.verify.assert_not_called()
 
     def test_context_refusal(self):
@@ -84,14 +86,17 @@ class DraftTests(unittest.TestCase):
         self.assertEqual(coding.local_not_called_reason(row["reason"]), "context_too_small")
         self.assertTrue(row["reason"].startswith("context_too_small:"))
 
-    def test_short_override_refuses_once(self):
+    def test_short_override_raises_the_budget_and_calls_the_model(self):
+        # #1237: a too-small env budget is raised instead of refused up front;
+        # both LocalModelRates names are patched so the draft-thread lookup
+        # sees the same medians as the worker.
         with patch.dict(os.environ, {draft.ENV_DRAFT_SECONDS: "300"}), \
-                patch.object(coding, "_maybe_reprobe", return_value={}):
+                patch("modules.local_model_rates.LocalModelRates") as rates_cls:
+            rates_cls.return_value.medians.return_value = (25, 3)
             row = self.finish()
-        self.client.complete.assert_not_called()
-        self.assertEqual(row["outcome"], "not_called")
-        self.assertEqual(coding.local_not_called_reason(row["reason"]), "local_too_slow")
-        self.assertTrue(row["reason"].startswith("local_too_slow:"))
+        self.client.complete.assert_awaited_once()
+        self.assertNotEqual(row["outcome"], "not_called")
+        self.assertGreater(self.client.timeout, 300 * 0.45)
 
     def applied(self):
         self.changed.return_value = ["calc.py", "tests/test_calc.py"]
@@ -114,13 +119,14 @@ class DraftTests(unittest.TestCase):
         row = self.applied()
         self.assertEqual(row["outcome"], "applied_tests_pass")
         self.assertEqual(self.verify.call_args.args[1], ("tests.test_calc",))
-        self.assertIsNone(row["reason"])
+        self.assertIn("budget source=", row["reason"])
         self.remove.assert_called_once()
 
     def test_test_timeout_never_produces_handover(self):
         self.verify.return_value = ("timeout", True)
         row = self.applied()
-        self.assertEqual((row["outcome"], row["reason"]), ("too_slow", "deadline"))
+        self.assertEqual(row["outcome"], "too_slow")
+        self.assertTrue(row["reason"].startswith("deadline"))
         self.diff.assert_not_called()
         self.assertIsNone(row["diff_path"])
 

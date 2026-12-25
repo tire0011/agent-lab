@@ -72,6 +72,10 @@ class LocalDraftReasonApiTests(unittest.TestCase):
     def _list(self, limit: int = 10):
         return list_local_drafts(x_api_key="test-key", limit=limit, service=self.service)
 
+    def test_budget_metadata_alone_is_no_refusal(self):
+        from api_routers.experiments import _reason_kind
+        self.assertEqual(_reason_kind("[budget source=env]"), "none")
+
     def test_list_returns_reasons_parsed_numbers_and_counts(self):
         response = self._list()
         self.assertEqual(response.count, 3)

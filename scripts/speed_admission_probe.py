@@ -130,11 +130,14 @@ EXIT_USAGE = 2
 def draft_settings() -> dict[str, Any]:
     """The local-draft call settings the first verdict is computed with."""
     from modules import local_draft
+    from modules.llama_cpp_client import _DEFAULT_MODEL_NAME
 
-    return {
-        "timeout": local_draft.draft_seconds_budget() * DRAFT_TIMEOUT_SHARE,
-        "max_output_tokens": DRAFT_MAX_TOKENS,
-    }
+    # The production draft client's model, so the budget reads its own rates
+    # key instead of another model's (#1237).
+    model = (os.environ.get("LOCAL_MODEL_NAME") or os.environ.get("LLAMA_CPP_MODEL")
+             or _DEFAULT_MODEL_NAME)
+    seconds, _source = local_draft.draft_seconds_budget(model=model)
+    return {"timeout": seconds * DRAFT_TIMEOUT_SHARE, "max_output_tokens": DRAFT_MAX_TOKENS}
 
 
 def replay_settings() -> dict[str, Any]:

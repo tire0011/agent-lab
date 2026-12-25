@@ -896,18 +896,20 @@ class BudgetTests(unittest.TestCase):
             {"models": {"default": {"generation_tokens_per_second": [40.0]}}}
         ))
         # 6*4096 tokens at 40 t/s = 614.4 s, inside [300, 1800].
-        self.assertAlmostEqual(local_draft.draft_seconds_budget(rates_path=str(rates)), 614.4)
+        budget, source = local_draft.draft_seconds_budget(rates_path=str(rates))
+        self.assertAlmostEqual(budget, 614.4)
+        self.assertEqual(source, "rates")
         rates.write_text(json.dumps(
             {"models": {"default": {"generation_tokens_per_second": [1000.0]}}}
         ))
-        self.assertAlmostEqual(local_draft.draft_seconds_budget(rates_path=str(rates)),
-                               local_draft.MIN_DRAFT_SECONDS)
+        self.assertEqual(local_draft.draft_seconds_budget(rates_path=str(rates)),
+                         (local_draft.MIN_DRAFT_SECONDS, "rates"))
         # No measurable rate: the default.
         self.assertEqual(local_draft.draft_seconds_budget(rates_path=str(Path(tmp) / "none.json")),
-                         local_draft.DEFAULT_DRAFT_SECONDS)
+                         (local_draft.DEFAULT_DRAFT_SECONDS, "default"))
         # The environment override wins.
         with patch.dict(os.environ, {"NEXUS_LOCAL_DRAFT_SECONDS": "42"}):
-            self.assertEqual(local_draft.draft_seconds_budget(rates_path=str(rates)), 42.0)
+            self.assertEqual(local_draft.draft_seconds_budget(rates_path=str(rates)), (42.0, "env"))
 
     def test_deadline_across_the_whole_draft_records_too_slow(self):
         worker = FakeWorker(changes={"pkg/calc.py": "x = 1\n"}, sleep=3.0)
