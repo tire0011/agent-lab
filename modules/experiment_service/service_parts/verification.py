@@ -34,6 +34,7 @@ from modules.review_size_stats import (
     PRE_REVIEW_MEASURE_ATTEMPTS,
     PRE_REVIEW_UNMEASURED_PREFIX,
     DiffSize,
+    is_near_miss,
     parse_numstat,
     parse_numstat_files,
     pre_review_diff_too_large_reason,
@@ -47,6 +48,7 @@ from modules.targeted_verification import (
     select_tests,
 )
 from modules.test_run_log import global_heartbeat_bridge
+from modules import diff_trim
 from modules import gate_self_repair as gate_self_repair_module
 from modules import timing_check as timing_check_module
 from modules.verification_runner import (
@@ -2183,6 +2185,42 @@ class VerificationMixin:
                     if measured is not None:
                         break
                 size, files = measured if measured is not None else (None, None)
+                # #1242/#1254: one local trim attempt for a near miss before the size stop.
+                trim_note, trim_saved = "", False
+                if (size is not None and size.lines > threshold and use_local_tests
+                        and is_near_miss(size.lines, threshold)):
+                    try:
+                        def generate(prompt: str) -> str:
+                            import asyncio
+                            from modules.local_coding_worker import (
+                                LocalTooSlowError, _min_useful_patch_tokens, time_budget)
+                            worker = self.local_worker_factory(worktree_path)
+                            budget = time_budget(getattr(worker.client, "timeout", None), 2048,
+                                                 worker.rates.medians())
+                            affordable = budget.output_tokens if budget else 2048
+                            if affordable < _min_useful_patch_tokens():
+                                raise LocalTooSlowError("local_too_slow: trim budget too small")
+                            return asyncio.run(worker.client.complete(prompt, max_tokens=affordable))
+
+                        def run_tests() -> bool:
+                            run = run_verification_test_monitored(
+                                test_command, cwd=worktree_path, restrict_privileges=True,
+                                run_id=f"{experiment_id}-trim")
+                            return (run.exit_code == 0 and not run.timed_out
+                                    and run.exception is None)
+                        trim = diff_trim.near_miss_salvage(
+                            worktree_path, files, threshold, generate, run_tests,
+                            lambda: self._verification_numstat(
+                                experiment_id, worktree_path, elog)[0].lines)
+                        elog.info("verifying", "pre_review_trim",
+                                  f"Near-miss trim {trim['outcome']}", **trim)
+                        if trim["outcome"] == "saved":
+                            trim_saved = True
+                        else:
+                            trim_note = (" (trim skipped: local_too_slow)"
+                                         if trim["outcome"] == "skipped"
+                                         else f" (trim tried: {trim['after']} lines after)")
+                    except Exception: pass  # a broken trim keeps the plain size-stop reason
                 if size is None:
                     final_status = STATUS_NEEDS_REVIEW
                     error = (
@@ -2195,9 +2233,9 @@ class VerificationMixin:
                     elog.warning(
                         "verifying", "pre_review_diff_unmeasured", error, threshold=threshold,
                     )
-                elif size.lines > threshold:
+                elif size.lines > threshold and not trim_saved:
                     final_status = STATUS_NEEDS_REVIEW
-                    error = pre_review_diff_too_large_reason(size.lines, threshold, files)
+                    error = pre_review_diff_too_large_reason(size.lines, threshold, files) + trim_note
                     # #1202: when the worker already declared the diff unfit
                     # (SPLIT_NEEDED in its final message), its part titles ride
                     # along on the event so the planner's split step can reuse
