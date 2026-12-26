@@ -1,3 +1,4 @@
+import io
 import json
 import unittest
 from unittest.mock import patch
@@ -132,3 +133,79 @@ class JudgeTests(unittest.TestCase):
                 main(args, call_model=fake_model)
             self.assertEqual(len(output.read_text().splitlines()), 5)
             self.assertEqual(source.read_text().count("Local judge:"), 5)
+
+    def run_with_previous(self, previous_text, entries):
+        with TemporaryDirectory() as tmp:
+            source, output = Path(tmp) / "input", Path(tmp) / "results"
+            source.write_text(json.dumps(entries))
+            output.write_bytes(previous_text if isinstance(previous_text, bytes) else previous_text.encode())
+            with patch("sys.stdout", new_callable=io.StringIO) as captured:
+                main([str(source), "--output", str(output)], call_model=fake_model)
+            records = [json.loads(line) for line in output.read_text().splitlines()]
+        return records, captured.getvalue()
+
+    def test_malformed_previous_lines_are_skipped(self):
+        good = judge_entry(ENTRIES[0], fake_model)
+        previous = "\n".join([json.dumps(good), "{broken json", "", "   "]) + "\n"
+        records, printed = self.run_with_previous(previous, ENTRIES[1:])
+        by_key = {(r["repo"], r["number"]): r for r in records}
+        self.assertEqual(len(by_key), 5)
+        self.assertEqual(by_key[("flwrlabs/flower", 7953)], good)
+        self.assertIn("skipped 3", printed)
+
+    def test_structurally_invalid_previous_records_are_skipped(self):
+        good = judge_entry(ENTRIES[0], fake_model)
+        bad_values = [
+            ["not", "a", "dict"],
+            "just a string",
+            None,
+            {"repo": "x", "number": "7"},
+            {"repo": 7, "number": 7},
+            {"repo": "x", "number": True},
+            {"repo": "x", "number": False},
+            {"repo": "  ", "number": 7},
+            {"repo": "no/number"},
+            {"number": 7},
+        ]
+        previous = "\n".join([json.dumps(good), *(json.dumps(v) for v in bad_values)]) + "\n"
+        records, printed = self.run_with_previous(previous, ENTRIES[1:])
+        by_key = {(r["repo"], r["number"]): r for r in records}
+        self.assertEqual(len(by_key), 5)
+        self.assertEqual(by_key[("flwrlabs/flower", 7953)], good)
+        self.assertIn(f"skipped {len(bad_values)}", printed)
+
+    def test_bad_utf8_between_valid_lines_and_truncated_tail(self):
+        first, second = judge_entries(ENTRIES[:2], fake_model)
+        previous = (json.dumps(first).encode() + b'\n{"repo":"x\xff","number":1}\n'
+                    + json.dumps(second).encode() + b'\n{"repo":"partial\xe2')
+        records, printed = self.run_with_previous(previous, ENTRIES[2:])
+        self.assertEqual(records[:2], [first, second])
+        self.assertEqual(len(records), 5)
+        self.assertIn("skipped 2", printed)
+
+    def test_boolean_input_cannot_overwrite_saved_issue(self):
+        with TemporaryDirectory() as tmp:
+            source, output = Path(tmp) / "input", Path(tmp) / "results"
+            source.write_text('[{"repo":"x","number":true}]')
+            original = b'{"repo":"x","number":1}\n'
+            output.write_bytes(original)
+            with self.assertRaises(SystemExit), patch("sys.stderr", new_callable=io.StringIO):
+                main([str(source), "--output", str(output)], call_model=fake_model)
+            self.assertEqual(output.read_bytes(), original)
+
+    def test_failed_jsonl_replace_preserves_original_until_retry(self):
+        with TemporaryDirectory() as tmp:
+            source, output = Path(tmp) / "input", Path(tmp) / "results"
+            source.write_text(json.dumps(ENTRIES[1:]))
+            original = json.dumps(ENTRIES[0]).encode() + b"\n\xff"
+            output.write_bytes(original)
+            args = [str(source), "--output", str(output)]
+            for failure in (OSError("disk full"), KeyboardInterrupt()):
+                with patch.object(Path, "replace", side_effect=failure), self.assertRaises(type(failure)):
+                    main(args, call_model=fake_model)
+                self.assertEqual(output.read_bytes(), original)
+                self.assertEqual(set(Path(tmp).iterdir()), {source, output})
+            for _ in range(2):
+                main(args, call_model=fake_model)
+                records = [json.loads(line) for line in output.read_bytes().splitlines()]
+                self.assertEqual([r["number"] for r in records], [e["number"] for e in ENTRIES])

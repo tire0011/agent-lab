@@ -128,6 +128,31 @@ def write_discovery(path: Path, entries: list, records: list) -> None:
     atomic_write(path, json.dumps(annotated, indent=2) + "\n")
 
 
+def valid_issue(record) -> bool:
+    # JSON booleans compare equal to integer keys 0 and 1.
+    return (isinstance(record, dict) and isinstance(record.get("repo"), str)
+            and bool(record["repo"].strip()) and type(record.get("number")) is int)
+
+
+def load_previous(path: Path) -> tuple:
+    """Load existing JSONL records, skipping corrupted or invalid lines (#1281)."""
+    latest, skipped = {}, 0
+    if not path.exists():
+        return latest, skipped
+    with path.open("rb") as previous:
+        for line in previous:
+            try:
+                record = json.loads(line.decode("utf-8"))
+            except (ValueError, RecursionError):  # includes UnicodeDecodeError and JSONDecodeError
+                skipped += 1
+                continue
+            if valid_issue(record):
+                latest[(record["repo"], record["number"])] = record
+            else:
+                skipped += 1
+    return latest, skipped
+
+
 def main(argv=None, call_model=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("input", help="JSON list of hold-up survivors")
@@ -139,9 +164,7 @@ def main(argv=None, call_model=None) -> int:
     parser.add_argument("--write-discovery", metavar="PATH", help="write an annotated copy of the input list to PATH")
     args = parser.parse_args(argv)
     entries = json.loads(Path(args.input).read_text(encoding="utf-8"))
-    if not isinstance(entries, list) or any(
-            not isinstance(e, dict) or not isinstance(e.get("repo"), str)
-            or not isinstance(e.get("number"), int) for e in entries):
+    if not isinstance(entries, list) or any(not valid_issue(e) for e in entries):
         parser.error("input must be a JSON list of survivor objects")
     try:
         call_model = call_model or make_http_call_model(args.base_url, args.model, args.timeout)
@@ -150,8 +173,9 @@ def main(argv=None, call_model=None) -> int:
     output = Path(args.output)
     if output.resolve() in {Path(p).resolve() for p in (args.input, args.write_discovery) if p}:
         parser.error("JSONL output must be separate from input and discovery")
-    previous = output.read_text(encoding="utf-8").splitlines() if output.exists() else []
-    latest = {(r["repo"], r["number"]): r for r in map(json.loads, previous)}
+    latest, skipped = load_previous(output)
+    if skipped:
+        print(f"skipped {skipped} corrupted or invalid existing line(s) in {output}")
     records = judge_entries(entries, call_model, args.body_tokens)
     latest.update({(r["repo"], r["number"]): r for r in records})
     atomic_write(output, "".join(json.dumps(r) + "\n" for r in latest.values()))
