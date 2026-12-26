@@ -200,7 +200,8 @@ EXTERNAL_ISSUE_MARK = "External issue (owner 2026-12-23)"
 # Set by the owner: Nexus submits the finished patch (external_pull_request).
 SUBMIT_LABEL = "submit"
 DECISION_EXTERNAL_SEARCH = "external_search"
-EXTERNAL_SEARCH_EVERY = timedelta(hours=24)
+# A search often ends at once because the issue turns out to be taken.
+EXTERNAL_SEARCHES_PER_DAY = 3
 EXTERNAL_ISSUE_NOTE = (
     EXTERNAL_ISSUE_MARK + ": Nexus prepares a patch in its own checkout "
     "without waiting for a release (owner 2026-12-26). The patch is reviewed "
@@ -3408,7 +3409,7 @@ class NexusInitiativeService:
         """The open issue of another project, ahead of all other new work.
 
         Owner 2026-12-26: small free issues are often taken within a day. With
-        none open, the planner looks for one once per ``EXTERNAL_SEARCH_EVERY``.
+        none open, the planner looks for one, ``EXTERNAL_SEARCHES_PER_DAY`` times.
         """
         if self._external_issue_runner is None or self._issue_lister is None:
             return None
@@ -3461,14 +3462,15 @@ class NexusInitiativeService:
             logger.info("initiative: idle-refill planner suppressed (idle within 30min, tasks unchanged)")
             return
         kind = DECISION_EXTERNAL_SEARCH if external_search else DECISION_IDLE_REFILL
-        every = EXTERNAL_SEARCH_EVERY if external_search else IDLE_REFILL_EVERY
         try:
-            last = self._conn.execute(
-                "SELECT MAX(created_at) FROM nexus_initiative_log WHERE decision = ?",
-                (kind,),
-            ).fetchone()[0]
-            when = _parse_timestamp(str(last)) if last else None
-            if when is not None and _utcnow() - when < every:
+            # The start of the allowance: the last refill, or the third last search.
+            row = self._conn.execute(
+                "SELECT created_at FROM nexus_initiative_log WHERE decision = ? "
+                "ORDER BY created_at DESC LIMIT 1 OFFSET ?",
+                (kind, EXTERNAL_SEARCHES_PER_DAY - 1 if external_search else 0),
+            ).fetchone()
+            when = _parse_timestamp(str(row[0])) if row else None
+            if when is not None and _utcnow() - when < (timedelta(hours=24) if external_search else IDLE_REFILL_EVERY):
                 return
             # Recorded first: a failing planner is not asked again every tick.
             if external_search:

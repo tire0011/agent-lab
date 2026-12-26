@@ -221,15 +221,16 @@ class InitiativeTests(unittest.TestCase):
         self._tick([own, self._issue()])
         self.assertEqual(self.runs, [40])
 
-    def test_the_search_runs_once_a_day_although_own_work_is_open(self):
+    def test_the_search_runs_three_times_a_day_although_own_work_is_open(self):
         own = {**self._issue(), "number": 41, "body": "Own work."}
         self.fx.controller = SimpleNamespace(handle_issue=lambda *a, **k: None)
         planner = StubPlanner(title="Fix it", body="Target: acme/widget#7\nClear.")
         self._tick([own], planner)
         self.assertEqual(len(self.created), 1)
         self.assertIn("acme/widget#7", self.created[0][1])
-        self.svc._external_step("t2")
-        self.assertEqual(len(self.created), 1)
+        for tick in range(5):
+            self.svc._external_step(f"t{tick}")
+        self.assertEqual(len(self.created), 3)
 
     def test_a_released_one_runs_and_waits_with_the_result(self):
         self.fx.controller = SimpleNamespace(handle_issue=lambda *a, **k: self.fail("controller must not run"))
