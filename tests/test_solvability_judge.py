@@ -2,11 +2,12 @@
 
 import json
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from scripts.solvability_judge import (build_prompt, estimate_tokens, judge_entries,
-                                       judge_entry, main, parse_verdict, truncate_to_tokens)
+                                       judge_entry, main, make_http_call_model, parse_verdict, truncate_to_tokens)
 
 
 def ans(reproducible, expected, scope, verdict, quote):
@@ -14,18 +15,24 @@ def ans(reproducible, expected, scope, verdict, quote):
             "scope": scope, "verdict": verdict, "quote": quote}
 
 
-# The five owner-labelled fixtures from #1260: (repo, number, title, body, comments, owner label, fake answer)
+# Condensed cases from tire0011/agent-lab#1260, issuecomment-8060481676.
+# Only "holds up" is a positive recommendation. Keep the distinct owner reasons.
 FIXTURES = [
-    ("flower", 7953, "Intermittent crash", "It happens only sometimes, without a cause or a reproduction script.", "",
-     "not_solvable", ans("no", False, "small", "not_solvable", "without a cause or a reproduction script")),
-    ("shap", 3918, "Rework the explanation engine", "This needs a large rework of the whole module.", ["agreed, this is a rewrite"],
-     "not_solvable", ans("yes", True, "large", "not_solvable", "large rework of the whole module")),
-    ("flower", 101, "Crash on empty input", "Run `flower --empty`; it crashes. Expected: a clean exit.", "",
-     "solvable", ans("yes", True, "small", "solvable", "Run `flower --empty`")),
-    ("shap", 102, "Typo in docs", "The docs say 'recieve'. Expected: 'receive'.", "",
-     "solvable", ans("yes", True, "small", "solvable", "recieve")),
-    ("flower", 103, "Add --verbose flag", "Expected: `--verbose` prints each step. Small addition.", "",
-     "solvable", ans("yes", True, "small", "solvable", "Expected: `--verbose` prints each step")),
+    ("flwrlabs/flower", 7953, "Simulator run occasionally does not start",
+     "Sometimes flwr run . --stream reports success but the run does not start.", [],
+     "not solvable as it stands", ans("no", False, "small", "not_solvable", "Sometimes")),
+    ("shap/shap", 3918, "DeepExplainer additivity error with HyenaDNA",
+     "PyTorch backend lacks support for multiple operators in this model.", ["Marked stale"],
+     "large rework", ans("yes", True, "large", "not_solvable", "lacks support for multiple operators")),
+    ("mne-tools/mne-python", 14780, "cluster_test mixes channels",
+     "Use synthetic subjects with different bad channels. Expected: raise on mismatched channel names.", [],
+     "holds up", ans("yes", True, "small", "solvable", "raise on mismatched channel names")),
+    ("deepset-ai/haystack", 14458, "Compaction drops tool call rejection",
+     "Compaction loses a rejected call. I have a small fix with tests. Would you accept a PR for this?", [],
+     "not free", ans("yes", True, "small", "not_solvable", "I have a small fix with tests")),
+    ("qdrant/qdrant", 12294, "Conditional upserts with repeated point id",
+     "insert_only lets the second copy overwrite the first.", ["If this issue is parked can I solve it?"],
+     "not wanted", ans("yes", True, "small", "not_solvable", "issue is parked")),
 ]
 FIXTURE_ANSWERS = {f[1]: f[6] for f in FIXTURES}
 
@@ -79,6 +86,12 @@ class ParseTests(unittest.TestCase):
                 self.assertEqual(record["verdict"], "unclear")
                 self.assertIn("error", record)
 
+    def test_missing_or_blank_evidence(self):
+        missing = dict(FIXTURE_ANSWERS[14780])
+        del missing["quote"]
+        for data in (missing, dict(missing, quote=""), dict(missing, quote="  ")):
+            self.assertEqual(judge_entry({}, lambda _: json.dumps(data))["verdict"], "unclear")
+
     def test_timeout_gives_unclear(self):
         record = judge_entry({"repo": "r", "number": 1, "title": "t", "body": "b", "comments": ""},
                              fake_model({1: TimeoutError("too slow")}))
@@ -90,15 +103,80 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(parse_verdict(raw)["verdict"], "unclear")
 
 
+class TransportTests(unittest.TestCase):
+    @patch("httpx.post")
+    def test_local_only(self, post):
+        for url in ("https://example.org/v1", "http://localhost@evil.example",
+                    "http://127.0.0.1.evil.example", "http://192.168.1.1:8080"):
+            with self.assertRaises(ValueError):
+                make_http_call_model(url, "local", 1)
+        with TemporaryDirectory() as tmp, patch.dict("os.environ", LOCAL_MODEL_URL="http://remote"):
+            path = Path(tmp) / "in.json"
+            path.write_text(json.dumps(fixture_entries()))
+            with self.assertRaises(SystemExit):
+                main([str(path), "--output", str(path.parent / "out")])
+        post.assert_not_called()
+
+    @patch("httpx.post")
+    def test_explicit_refusal_overrides_content(self, post):
+        message = {"content": json.dumps(FIXTURE_ANSWERS[14780]), "refusal": "declined"}
+        post.return_value.json.return_value = {"choices": [{"message": message}]}
+        call = make_http_call_model("http://localhost:8080/v1/", "local", 3)
+        self.assertEqual(judge_entry({}, call)["verdict"], "unclear")
+        self.assertEqual(post.call_args.args[0], "http://127.0.0.1:8080/v1/chat/completions")
+        kwargs = post.call_args.kwargs
+        self.assertFalse(kwargs["trust_env"])
+        self.assertFalse(kwargs["follow_redirects"])
+        self.assertEqual(kwargs["json"]["temperature"], 0)
+        self.assertEqual(kwargs["json"]["seed"], 1264)
+        message.pop("refusal")
+        self.assertEqual(judge_entry({}, call)["verdict"], "solvable")
+
+
 class FixturePipelineTests(unittest.TestCase):
     def test_five_owner_labelled_fixtures(self):
         records = judge_entries(fixture_entries(), fake_model(FIXTURE_ANSWERS))
         self.assertEqual(len(records), 5)
         by_number = {r["number"]: r for r in records}
-        agreement = sum(by_number[f[1]]["verdict"] == f[5] for f in FIXTURES)
-        self.assertGreaterEqual(agreement, 4)
+        for repo, number, _, _, _, label, answer in FIXTURES:
+            record = by_number[number]
+            self.assertEqual(record["repo"], repo)
+            self.assertEqual(record["verdict"], "solvable" if label == "holds up" else "not_solvable")
+            self.assertEqual(record["quote"], answer["quote"])
         for number in (7953, 3918):  # never a false "solvable" on these two
             self.assertNotEqual(by_number[number]["verdict"], "solvable")
+
+    def test_model_crash_does_not_skip_later_issues(self):
+        answers = dict(FIXTURE_ANSWERS)
+        answers[3918] = RuntimeError("model died")
+        records = judge_entries(fixture_entries(), fake_model(answers))
+        self.assertEqual(records[1]["verdict"], "unclear")
+        self.assertEqual(records[2]["verdict"], "solvable")
+
+    def test_interruption_failed_publication_and_retry(self):
+        with TemporaryDirectory() as tmp:
+            source, output = Path(tmp) / "input", Path(tmp) / "results"
+            source.write_text(json.dumps(fixture_entries()))
+            args = [str(source), "--output", str(output), "--write-discovery", str(source)]
+            model = fake_model(FIXTURE_ANSWERS)
+            with self.assertRaises(KeyboardInterrupt):
+                main(args, call_model=unittest.mock.Mock(side_effect=[model("#7953 "), KeyboardInterrupt]))
+            self.assertFalse(output.exists())
+            replace = Path.replace
+
+            def disk_failure(path, destination):
+                if destination == source:
+                    raise OSError("disk full")
+                return replace(path, destination)
+
+            with patch.object(Path, "replace", disk_failure), self.assertRaises(OSError):
+                main(args, call_model=model)
+            self.assertEqual(json.loads(source.read_text()), fixture_entries())
+            self.assertEqual(len(output.read_text().splitlines()), 5)
+            for _ in range(2):
+                main(args, call_model=model)
+            self.assertEqual(len(output.read_text().splitlines()), 5)
+            self.assertEqual(source.read_text().count("Local judge:"), 5)
 
     def test_main_writes_jsonl_and_discovery(self):
         with TemporaryDirectory() as tmp:
