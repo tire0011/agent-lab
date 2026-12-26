@@ -181,3 +181,45 @@ def test_restore_cleanup_deletes_only_own_prefixed_regular_files(repo):
     assert dt._restore(repo, {"big.py": BODY.encode()}) == []
     assert user.read_text() == "keep\n" and not stale.exists()
     assert prefixed_dir.is_dir() and (repo / "big.py").read_bytes() == BODY.encode()
+
+@pytest.mark.parametrize("kind", ["file", "symlink"])
+def test_restore_failed_replace_keeps_destination(repo, monkeypatch, kind):
+    # #1272 part B: the destination is never unlinked first, so a failed
+    # os.replace leaves the original file or symlink in place, unchanged.
+    outside = repo.parent / "outside.py"
+    outside.write_text("secret\n")
+    target = repo / "big.py"
+    if kind == "file":
+        target.write_text(TRIMMED)
+    else:
+        target.unlink()
+        target.symlink_to(outside)
+    def failing_replace(src, dst):
+        raise OSError("disk full")
+    monkeypatch.setattr(os, "replace", failing_replace)
+    failures = dt._restore(repo, {"big.py": BODY.encode()})
+    assert len(failures) == 1 and "big.py" in failures[0]  # reported in the part A list
+    if kind == "file":
+        assert target.read_text() == TRIMMED  # the original bytes are still there
+    else:
+        assert target.is_symlink() and os.readlink(target) == str(outside)  # link not removed
+    assert outside.read_text() == "secret\n"  # never written through the link
+    assert not list(repo.glob(dt._TMP_PREFIX + "*"))  # the staged temp file is cleaned up
+
+def test_restore_failed_replace_moves_directory_back(repo, monkeypatch):
+    # #1272 part B: a directory destination is moved aside to a temp name and
+    # moved back when the replace fails, so nothing is lost.
+    target = repo / "big.py"
+    target.unlink()
+    target.mkdir()
+    (target / "inner.py").write_text("inner\n")
+    real_replace = os.replace
+    def failing_replace(src, dst):
+        if Path(dst) == target and Path(src).is_file():  # only the temp-file swap
+            raise OSError("disk full")
+        return real_replace(src, dst)
+    monkeypatch.setattr(os, "replace", failing_replace)
+    failures = dt._restore(repo, {"big.py": BODY.encode()})
+    assert len(failures) == 1 and "big.py" in failures[0]
+    assert (target / "inner.py").read_text() == "inner\n"  # the directory was moved back
+    assert not list(repo.glob(dt._TMP_PREFIX + "*"))  # no temp file or staged dir left
