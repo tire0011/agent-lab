@@ -53,6 +53,22 @@ class ModelBenchmarkScriptTests(unittest.TestCase):
         self.assertIn("skipped: 5000 MiB do not fit", result.stdout)
         self.assertEqual(list(models.iterdir()), [])
 
+    def test_extra_server_flags_are_passed_to_llama_server(self):
+        """A candidate's optional 4th field reaches the llama-server command line."""
+        args_file = self.root / "llama_args.txt"
+        tools = self.root / "bin"
+        _tool(tools, "llama-server", f'echo "$@" >> "{args_file}"; exit 0')
+        live = self.root / "live"
+        live.mkdir(exist_ok=True)
+        (live / "model.gguf").write_bytes(b"x")
+        self.env["CANDIDATES"] = (
+            'test-model|org/repo|model.gguf|--chat-template-kwargs={"enable_thinking":false}'
+        )
+        result = self._run("main")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = args_file.read_text()
+        self.assertIn('--chat-template-kwargs={"enable_thinking":false}', args)
+
 
 if __name__ == "__main__":
     unittest.main()

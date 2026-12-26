@@ -18,10 +18,13 @@
 # The llama-server unit is always started again at the end, also on failure.
 # Results: $OUT_DIR/<timestamp>/<model>.log and summary.txt.
 #
-# Candidates: CANDIDATES (newline separated "name|hf_repo|file") overrides the
-# list below. Downloaded candidates are deleted after their run (the disk has
-# room for one or two, not all); KEEP_MODELS=1 keeps them. Models already in
-# MODEL_DIR, like the one the llama-server unit serves, are never deleted.
+# Candidates: CANDIDATES (newline separated "name|hf_repo|file[|extra_flags]")
+# overrides the list below. The optional 4th field holds extra llama-server
+# flags (space separated, use --flag=value for values with spaces), e.g.
+# --chat-template-kwargs={"enable_thinking":false} to disable thinking.
+# Downloaded candidates are deleted after their run (the disk has room for one
+# or two, not all); KEEP_MODELS=1 keeps them. Models already in MODEL_DIR,
+# like the one the llama-server unit serves, are never deleted.
 
 set -u
 
@@ -48,6 +51,7 @@ qwen3-8b|Qwen/Qwen3-8B-GGUF|Qwen3-8B-Q4_K_M.gguf
 ministral-8b|bartowski/Ministral-8B-Instruct-2410-GGUF|Ministral-8B-Instruct-2410-Q4_K_M.gguf
 granite-4.2-8b|ibm-granite/granite-4.2-8b-GGUF|granite-4.2-8b-Q4_K_M.gguf
 qwen3.5-9b|unsloth/Qwen3.5-9B-GGUF|Qwen3.5-9B-IQ4_XS.gguf
+qwen3.5-4b|unsloth/Qwen3.5-4B-GGUF|Qwen3.5-4B-Q4_K_M.gguf|--chat-template-kwargs={"enable_thinking":false}
 gemma-4-e4b|ggml-org/gemma-4-E4B-it-GGUF|gemma-4-E4B-it-Q4_0.gguf
 gemma-3-12b-iq3|bartowski/google_gemma-3-12b-it-GGUF|google_gemma-3-12b-it-IQ3_XXS.gguf
 gemma-4-12b-iq3|unsloth/gemma-4-12b-it-GGUF|gemma-4-12b-it-UD-IQ3_XXS.gguf
@@ -74,7 +78,7 @@ size_mib() {
 }
 
 if [ "${1:-}" = "--check" ]; then
-    while IFS='|' read -r name repo file; do
+    while IFS='|' read -r name repo file _extra; do
         [ -n "$name" ] || continue
         code=$(curl -s -o /dev/null -w '%{http_code}' -I -L --max-time 30 "$(url_of "$repo" "$file")")
         size=$(size_mib "$(url_of "$repo" "$file")")
@@ -162,11 +166,13 @@ trap restore EXIT
 # A timeout or Ctrl-C must still restore the unit.
 trap 'exit 143' TERM INT
 
-while IFS='|' read -r name repo file; do
+while IFS='|' read -r name repo file extra; do
     [ -n "$name" ] || continue
     if [ "$ONLY" != "  " ] && [ "${ONLY#* $name }" = "$ONLY" ]; then continue; fi
     log="$RUN_DIR/$name.log"
     echo "=== $name ($file)" | tee -a "$SUMMARY"
+    extra_args=()
+    [ -n "$extra" ] && read -ra extra_args <<< "$extra"
 
     downloaded=""
     model="$MODEL_DIR/$file"
@@ -193,10 +199,12 @@ while IFS='|' read -r name repo file; do
     if [ "$(id -u)" -eq 0 ]; then
         runuser -u "$SERVICE_USER" -- llama-server --model "$model" \
             --host 127.0.0.1 --port "$PORT" --threads "$THREADS" --ctx-size "$CTX" --parallel 1 \
+            "${extra_args[@]}" \
             >>"$log" 2>&1 &
     else
         llama-server --model "$model" \
             --host 127.0.0.1 --port "$PORT" --threads "$THREADS" --ctx-size "$CTX" --parallel 1 \
+            "${extra_args[@]}" \
             >>"$log" 2>&1 &
     fi
     SERVER_PID=$!
