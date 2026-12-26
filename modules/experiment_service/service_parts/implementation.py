@@ -46,6 +46,7 @@ from modules.local_coding_worker import _goal_text, local_not_called_reason
 from modules.local_file_localizer import with_hint as with_likely_files_hint
 from modules.checkout_guard import GuardedWorker
 from modules.git_worktree_health import HostBlockerError, fetch_with_heal
+from modules.github_work_tracking import WORKTREE_START_REF
 
 from ..git_utils import _run_git
 from ..models import (
@@ -441,6 +442,9 @@ class ImplementationMixin:
         section_chars = max(0, len(implementation_prompt) - len(base_prompt) - 2)
         if github_work_tracking is not None:
             implementation_prompt = self._merge_current_main(worktree_path, elog) + implementation_prompt
+            # The checkpoint returns to this commit when the agent moved HEAD back.
+            _run_git(["update-ref", WORKTREE_START_REF, "HEAD"], cwd=worktree_path, timeout=30,
+                     elog=elog, phase="implementation")
         implementation_task_id = uuid.uuid4().hex
         use_local = (
             experiment.complexity == "small"

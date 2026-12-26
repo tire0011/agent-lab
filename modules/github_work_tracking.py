@@ -27,6 +27,8 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_API_BASE = "https://api.github.com"
 _DEFAULT_TARGET_BRANCH = "main"
+# Per-worktree ref: the commit a coding agent started on.
+WORKTREE_START_REF = "refs/worktree/nexus-start"
 _MAX_ISSUE_BODY_CHARS = 16_000
 _DEFAULT_CI_WORKFLOW = "tests.yml"
 _DEFAULT_CI_START_TIMEOUT_SECONDS = 90.0
@@ -863,9 +865,30 @@ class GitHubWorkTrackingService:
             self._persist_experiment(ref)
         return ref
 
+    def _return_to_start(self, worktree_path: str) -> None:
+        """Undo a coding agent's ``git reset main``; the files stay as they are.
+
+        A retry starts on the Issue branch. With HEAD moved back, the earlier
+        attempt on that branch looks like a foreign change to the same files,
+        and the finished work was rejected (#1272, twice on 2026-12-25).
+        """
+        def git(*args: str) -> subprocess.CompletedProcess[str]:
+            return self._git(list(args), cwd=worktree_path, check=False)
+
+        start = git("rev-parse", "--verify", "--quiet", WORKTREE_START_REF).stdout.strip()
+        if not start:
+            return
+        # When main was merged in first, the Issue branch is the first parent; a
+        # resumed run (staged on that commit) keeps its HEAD and its index.
+        merged = git("rev-parse", "--verify", "--quiet", f"{start}^2").returncode == 0
+        branch = f"{start}^1" if merged else start
+        if git("merge-base", "--is-ancestor", branch, "HEAD").returncode == 1:
+            self._git(["reset", "--quiet", "--mixed", start], cwd=worktree_path)
+
     def checkpoint_experiment(self, experiment_id: str, worktree_path: str) -> GitHubWorkRef:
         """Publish intended worktree changes without changing its HEAD or index."""
         ref = self.ensure_for_experiment(experiment_id)
+        self._return_to_start(worktree_path)
         status = self._git(
             ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
             cwd=worktree_path,
