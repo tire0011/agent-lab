@@ -179,8 +179,10 @@ def controller_turn(orchestrator, live_result):
     from modules.task_orchestrator import _ORCHESTRATOR_RESPONSE_FORMAT
 
     def run(task: str, observations: list[dict[str, Any]], *, max_tokens: int = 700) -> dict:
+        source_id = os.getenv("BENCHMARK_SOURCE_ID") or f"live-{time.time_ns()}"
+        live_result["source_id"] = source_id
         session = orchestrator.task_store.get_or_create(
-            source_type="task", source_id=f"live-{time.time_ns()}", title=task
+            source_type="task", source_id=source_id, title=task
         )
         budget = live_budget()
         prompt, meta = orchestrator._build_prompt(session, task, [], observations, budget)
@@ -191,7 +193,7 @@ def controller_turn(orchestrator, live_result):
                 session_id=session.id,
                 max_tokens=max_tokens,
                 response_format=_ORCHESTRATOR_RESPONSE_FORMAT,
-                budget_plan=budget,
+                budget_plan=None if os.getenv("BENCHMARK_SOURCE_ID") else budget,  # disable external fallback
                 role="controller",
             )
         )

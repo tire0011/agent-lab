@@ -20,3 +20,4 @@ MagicMock/
 # Prereview replay probe output (#1120): measurement artifacts, never staged.
 state/prereview_replay/
 state/llama_slots/
+state/model-benchmark/

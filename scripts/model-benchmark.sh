@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 # Compare small local models on the Nexus controller (#302).
+#   bash scripts/model-benchmark.sh --qwen-ab   # isolated checkout, installed models, no service changes
+# Only summary.json marks a completed A/B run under OUT_DIR (default state/model-benchmark).
+# The service instructions below apply only to branch runs.
 #
 #   /agent/scripts/model-benchmark.sh <branch> [name...]   # run all or the named candidates
 #   /agent/scripts/model-benchmark.sh --check               # only check the download URLs
@@ -21,7 +24,7 @@
 # Candidates: CANDIDATES (newline separated "name|hf_repo|file[|extra_flags]")
 # overrides the list below. The optional 4th field holds extra llama-server
 # flags (space separated, use --flag=value for values with spaces), e.g.
-# --chat-template-kwargs={"enable_thinking":false} to disable thinking.
+# --chat-template-kwargs {"enable_thinking":false} to disable thinking.
 # Downloaded candidates are deleted after their run (the disk has room for one
 # or two, not all); KEEP_MODELS=1 keeps them. Models already in MODEL_DIR,
 # like the one the llama-server unit serves, are never deleted.
@@ -42,7 +45,7 @@ KEEP_MODELS=${KEEP_MODELS:-0}
 # then the unit is never started again; seen on 2026-10-04 with a 14B model).
 TEST_TIMEOUT=${TEST_TIMEOUT:-2700}
 
-DEFAULT_CANDIDATES="baseline-qwen2.5-coder-7b|Qwen/Qwen2.5-Coder-7B-Instruct-GGUF|qwen2.5-coder-7b-instruct-q4_k_m.gguf
+DEFAULT_CANDIDATES='baseline-qwen2.5-coder-7b|Qwen/Qwen2.5-Coder-7B-Instruct-GGUF|qwen2.5-coder-7b-instruct-q4_k_m.gguf
 gemma-3-4b|ggml-org/gemma-3-4b-it-GGUF|gemma-3-4b-it-Q4_K_M.gguf
 qwen3-4b-2507|unsloth/Qwen3-4B-Instruct-2507-GGUF|Qwen3-4B-Instruct-2507-Q4_K_M.gguf
 llama-3.1-8b|bartowski/Meta-Llama-3.1-8B-Instruct-GGUF|Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf
@@ -51,7 +54,7 @@ qwen3-8b|Qwen/Qwen3-8B-GGUF|Qwen3-8B-Q4_K_M.gguf
 ministral-8b|bartowski/Ministral-8B-Instruct-2410-GGUF|Ministral-8B-Instruct-2410-Q4_K_M.gguf
 granite-4.2-8b|ibm-granite/granite-4.2-8b-GGUF|granite-4.2-8b-Q4_K_M.gguf
 qwen3.5-9b|unsloth/Qwen3.5-9B-GGUF|Qwen3.5-9B-IQ4_XS.gguf
-qwen3.5-4b|unsloth/Qwen3.5-4B-GGUF|Qwen3.5-4B-Q4_K_M.gguf|--chat-template-kwargs={"enable_thinking":false}
+qwen3.5-4b|unsloth/Qwen3.5-4B-GGUF|Qwen3.5-4B-Q4_K_M.gguf|--chat-template-kwargs {"enable_thinking":false}
 gemma-4-e4b|ggml-org/gemma-4-E4B-it-GGUF|gemma-4-E4B-it-Q4_0.gguf
 gemma-3-12b-iq3|bartowski/google_gemma-3-12b-it-GGUF|google_gemma-3-12b-it-IQ3_XXS.gguf
 gemma-4-12b-iq3|unsloth/gemma-4-12b-it-GGUF|gemma-4-12b-it-UD-IQ3_XXS.gguf
@@ -59,12 +62,13 @@ qwen3-14b-iq2|unsloth/Qwen3-14B-GGUF|Qwen3-14B-UD-IQ2_M.gguf
 lfm-8b|LiquidAI/LFM2.5-8B-A1B-GGUF|LFM2.5-8B-A1B-Q4_K_M.gguf
 ternary-bonsai-8b|prism-ml/Ternary-Bonsai-8B-gguf|Ternary-Bonsai-8B-Q2_0.gguf
 bonsai-27b-q1|prism-ml/Bonsai-27B-gguf|Bonsai-27B-Q1_0.gguf
-ternary-bonsai-2-27b|prism-ml/Ternary-Bonsai-2-27B-gguf|Ternary-Bonsai-2-27B-PTQ1_0.gguf"
+ternary-bonsai-2-27b|prism-ml/Ternary-Bonsai-2-27B-gguf|Ternary-Bonsai-2-27B-PTQ1_0.gguf'
 CANDIDATES=${CANDIDATES:-$DEFAULT_CANDIDATES}
 
-usage() { echo "usage: $0 <branch> [name...]   |   $0 --check   |   $0 --help"; }
+usage() { echo "usage: $0 <branch> [name...]   |   $0 --check   |   $0 --qwen-ab   |   $0 --help"; }
 
 case "${1:-}" in
+    --qwen-ab) exec python3 "$(dirname "$0")/qwen_ab.py" "$MODEL_DIR" "$DEFAULT_CANDIDATES" ;;
     -h|--help) usage; exit 0 ;;
     --check) ;;
     # An unknown option is never a branch: it would download every candidate.

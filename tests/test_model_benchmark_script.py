@@ -70,5 +70,90 @@ class ModelBenchmarkScriptTests(unittest.TestCase):
         self.assertIn('--chat-template-kwargs={"enable_thinking":false}', args)
 
 
+class QwenComparisonTests(unittest.TestCase):
+    def enterContext(self, patcher):
+        self.addCleanup(patcher.stop)
+        return patcher.start()
+
+    def setUp(self):
+        import json
+        from unittest.mock import patch
+        from scripts import qwen_ab as ab
+
+        self.ab = ab
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        _tool(self.root, "python3", 'printf "%s" "$3"')
+        self.enterContext(patch.dict(os.environ, PATH=f"{self.root}:{os.environ['PATH']}",
+                                     OUT_DIR=tmp.name))
+        self.specs = subprocess.check_output(["bash", SCRIPT, "--qwen-ab"], text=True)
+        self.launch = self.enterContext(patch.object(ab.subprocess, "Popen"))
+        self.server = self.launch.return_value
+        self.server.poll.return_value = None
+        self.enterContext(patch.object(ab.socket, "socket"))
+        response = self.enterContext(patch.object(ab.urllib.request, "urlopen"))
+        response.return_value.__enter__.return_value.read.side_effect = lambda: json.dumps(
+            {"data": [{"id": self.model()}]})
+        self.run_probe = self.enterContext(patch.object(ab.subprocess, "run", side_effect=self.probe))
+        self.failure = None
+
+    def model(self):
+        return Path(self.launch.call_args.args[0][2]).name
+
+    def probe(self, args, env, **kwargs):
+        import json
+        source = env["BENCHMARK_SOURCE_ID"]
+        candidate = "qwen3.5" in source
+        if "--label" in args:
+            self.assertEqual(args[-1], source)
+            rate = 8 if candidate else 4
+            results = [dict(name=str(i), output_tokens_per_second=rate) for i in range(5)]
+            if candidate and self.failure == "partial":
+                results[-1]["output_tokens_per_second"] = None
+            return subprocess.CompletedProcess(args, 0, json.dumps(dict(
+                label=source, results=results, summary={"all": dict(
+                    failed=0, prompts=5, output_tokens_per_second=rate)})))
+        if candidate and self.failure == "interrupt":
+            raise KeyboardInterrupt
+        if candidate and self.failure == "crash":
+            self.server.poll.return_value = -9
+        lines = ["live results (json)"]
+        drop = candidate and self.failure == "drop"
+        for case in self.ab.CASES:
+            ok = not (drop and case == "question")
+            lines.append(json.dumps(dict(source_id=source, model=self.model(), scenario=case,
+                                         provider="local", action="answer", verdict=ok, outcome="passed" if ok else "failed")))
+        return subprocess.CompletedProcess(args, int(drop), "\n".join(lines))
+
+    def test_builtin_pair_and_repeat(self):
+        import json
+        sources = set()
+        for failure in (None, "drop"):
+            self.failure = failure
+            self.ab.main(self.root, self.specs)
+            command = self.launch.call_args.args[0]
+            self.assertEqual(command[-2:], ["--chat-template-kwargs", '{"enable_thinking":false}'])
+            self.assertEqual(self.model(), "Qwen3.5-4B-Q4_K_M.gguf")
+        summaries = [json.loads(p.read_text()) for p in self.root.glob("*/summary.json")]
+        self.assertEqual(len(summaries), 2)
+        for summary in summaries:
+            a, b = summary["results"]
+            sources.update([a["source_id"], b["source_id"]])
+            self.assertEqual([a["tokens_per_second"], b["tokens_per_second"]], [4, 8])
+            self.assertEqual(summary["eligible"], b["pass_rate"] == 1)
+        self.assertEqual(len(sources), 4)
+        self.assertEqual({s["results"][1]["pass_rate"] for s in summaries}, {1, .75})
+        self.assertEqual(self.server.terminate.call_count, 4)
+
+    def test_no_decision_after_failure(self):
+        for failure in ("partial", "interrupt", "crash"):
+            self.failure = failure
+            with self.assertRaises((ValueError, KeyboardInterrupt)):
+                self.ab.main(self.root, self.specs)
+            self.assertFalse(list(self.root.glob("*/summary.json")))
+        self.assertEqual(self.server.wait.call_count, 6)
+
+
 if __name__ == "__main__":
     unittest.main()
