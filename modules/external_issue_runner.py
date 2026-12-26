@@ -1,10 +1,12 @@
 """Prepare a fix for one issue of another European AI project (owner 2026-12-23).
 
-The owner releases each issue. Nexus then works in its own checkout of that
+Owner 2026-12-26: no release needed. Nexus works in its own checkout of that
 project and saves the change as a patch on this machine. Nothing leaves it: no
 push, no pull request, no comment there. The worker must run without network
 access, because in #1088 the coding agent pushed and opened a pull request on
-its own. The owner reviews the patch and submits it.
+its own. The patch is reviewed before it is submitted. Whether the issue is
+still free is checked before and after the work: on 2026-12-25 one was taken
+within a day.
 """
 
 from __future__ import annotations
@@ -93,13 +95,33 @@ class ExternalIssueRunner:
 
     def _issue_text(self, repo: str, number: int) -> str:
         issue = json.loads(self._run(["gh", "api", f"repos/{repo}/issues/{number}"], self._root))
-        if issue.get("state") != "open":
-            raise RuntimeError("the issue is no longer open")
+        taken = self._taken(repo, number, issue)
+        if taken:
+            raise RuntimeError(f"the issue is no longer free: {taken}")
         comments = json.loads(self._run(
             ["gh", "api", f"repos/{repo}/issues/{number}/comments?per_page=50"], self._root))
         parts = [f"Title: {issue.get('title')}", str(issue.get("body") or "")]
         parts += [f"Comment by {c['user']['login']}:\n{c.get('body')}" for c in comments]
         return "\n\n".join(parts)[:_ISSUE_CHARS]
+
+    def _taken(self, repo: str, number: int, issue: dict | None = None) -> str:
+        """Why nobody else should start on the issue, or "" when it is free."""
+        if issue is None:
+            issue = json.loads(self._run(["gh", "api", f"repos/{repo}/issues/{number}"], self._root))
+        if issue.get("state") != "open":
+            return "it is closed"
+        if issue.get("assignees"):
+            return "somebody is assigned"
+        for page in range(1, 4):
+            events = json.loads(self._run(
+                ["gh", "api", f"repos/{repo}/issues/{number}/timeline?per_page=100&page={page}"], self._root))
+            for event in events:
+                source = (event.get("source") or {}).get("issue") or {}
+                if source.get("pull_request") and source.get("state") == "open":
+                    return f"open pull request {source.get('number')} mentions it"
+            if len(events) < 100:
+                break
+        return ""
 
     def _checkout(self, repo: str) -> tuple[Path, str]:
         path = self._root / repo.replace("/", "__")
@@ -135,12 +157,15 @@ class ExternalIssueRunner:
             patches = self._root / "patches"
             patches.mkdir(exist_ok=True)
             (patches / f"agent-lab-{number}.patch").write_text(patch, encoding="utf-8")
+            taken = self._taken(repo, issue_number)
         except Exception as exc:  # noqa: BLE001 - reported on the issue
             return f"The step for {name} could not run: {without_backlinks(str(exc))}"
         lines = sum(int(n) for n in re.findall(r"(\d+) (?:insertion|deletion)", stat))
+        if taken:
+            name += f" (no longer free: {taken})"
         size = f" This is over the limit of {MAX_CHANGED_LINES} lines." if lines > MAX_CHANGED_LINES else ""
         return (
-            f"A patch for {name} is ready for the owner's review: {stat}.{size}\n"
+            f"A patch for {name} is ready for review: {stat}.{size}\n"
             f"It is based on commit {base[:12]} and saved on the VM as "
             f"`external/patches/agent-lab-{number}.patch`. Nothing was sent to the project.\n\n"
             f"Report of the coding agent (not verified):\n\n{report}"

@@ -39,11 +39,11 @@ IDLE_RULE = (
 )
 
 # Owner 2026-12-16: when Nexus has nothing to do, its next step helps open
-# European AI research. Candidates come from tire0011/ai-research-graph; the
-# step is only a proposal, approved by the owner before work and reviewed by
-# the owner before anything leaves this repository.
+# European AI research. Candidates come from tire0011/ai-research-graph. Owner
+# 2026-12-26: once a day also while own work is open, and without a release;
+# the result is reviewed before anything leaves this machine.
 EU_RULE = (
-    'No open issue is workable right now, so "issue" is null. This time your '
+    'This is not about your open issues, so "issue" is null. This time your '
     '"proposal" is NOT about yourself: make it one small, concrete step that '
     "helps open European AI research. The goal is to speed it up by solving "
     "small issues in many projects. Choose one of two kinds:\n"
@@ -53,10 +53,11 @@ EU_RULE = (
     "line of the body. It must be clearly described, small, and testable on a "
     "CPU without special hardware, data or access. Judge by the issue texts "
     "and comments quoted below, not by the title or by the report's label. "
-    "Skip an issue when somebody already offered to work on it, when the "
+    "Skip an issue when somebody, also its author, already offered to work on "
+    "it or has a fix, when an open pull request mentions it, when the "
     "maintainers have not settled what they want, or when its text is not "
     "quoted. If none fits, choose kind 2. Vary the projects. The "
-    "result is a patch the owner reviews and submits; nothing is posted there.\n"
+    "result is a patch that is reviewed first; this step posts nothing there.\n"
     "2. Improve tire0011/ai-research-graph so it finds such issues better. "
     "This runs there, and Nexus merges it when its tests pass.\n"
     "In the body answer briefly: what is needed, what already exists, the "

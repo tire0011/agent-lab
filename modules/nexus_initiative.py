@@ -194,12 +194,15 @@ DECISION_CLOSED_AS_DONE = "closed_as_done"
 DECISION_IDLE_REFILL = "idle_refill"
 EU_PROPOSAL_MARK = "EU direction (owner 2026-12-16)"
 EU_MAX_OPEN = 3  # owner 2026-12-18: at most 3 open EU steps
-# Owner 2026-12-23: issues of other European projects, released one by one.
+# Issues of other European projects. Owner 2026-12-26: searched daily and
+# worked at once, ahead of Nexus' own work, one open at a time.
 EXTERNAL_ISSUE_MARK = "External issue (owner 2026-12-23)"
+DECISION_EXTERNAL_SEARCH = "external_search"
+EXTERNAL_SEARCH_EVERY = timedelta(hours=24)
 EXTERNAL_ISSUE_NOTE = (
-    EXTERNAL_ISSUE_MARK + ": this step waits for the owner (remove the "
-    "`proposal` label). Nexus then prepares a patch in its own checkout; the "
-    "owner reviews and submits it. Nothing is posted to the project."
+    EXTERNAL_ISSUE_MARK + ": Nexus prepares a patch in its own checkout "
+    "without waiting for a release (owner 2026-12-26). The patch is reviewed "
+    "before it is submitted. This step posts nothing to the project."
 )
 EU_PROPOSAL_NOTE = (
     EU_PROPOSAL_MARK + ": this step runs in tire0011/ai-research-graph and "
@@ -3083,7 +3086,10 @@ class NexusInitiativeService:
             ))
 
         extra_provider: str | None = None
-        if self.daily_budget and self._spent_today() >= self.daily_budget:
+        external = self._external_step(tick_id)
+        if external is not None:
+            found = [external]
+        elif self.daily_budget and self._spent_today() >= self.daily_budget:
             # Verified work is still adopted, and review findings still go back
             # to the coder, when the budget for new work is used up (#538).
             found = [
@@ -3393,8 +3399,26 @@ class NexusInitiativeService:
             return False
         raise RuntimeError(f"unknown candidate kind {candidate.kind!r}")
 
-    def _idle_refill(self, tick_id: str) -> None:
+    def _external_step(self, tick_id: str) -> Candidate | None:
+        """The open issue of another project, ahead of all other new work.
+
+        Owner 2026-12-26: small free issues are often taken within a day. With
+        none open, the planner looks for one once per ``EXTERNAL_SEARCH_EVERY``.
+        """
+        if self._external_issue_runner is None or self._issue_lister is None:
+            return None
+        for candidate in self._issue_candidates(record_skips=False):
+            if EXTERNAL_ISSUE_MARK in str(candidate.payload.get("body") or ""):
+                return candidate
+        if not getattr(self, "_external_issue_open", True):
+            self._idle_refill(tick_id, external_search=True)
+        return None
+
+    def _idle_refill(self, tick_id: str, *, external_search: bool = False) -> None:
         """Let the planner open the next step when nothing is workable.
+
+        ``external_search`` is the daily look for an issue of another project;
+        it runs although own work is open, and only with EU candidates.
 
         At most once per ``IDLE_REFILL_EVERY``. The planner may also split an
         issue that is out of attempts. A step whose text names a safeguard
@@ -3405,22 +3429,30 @@ class NexusInitiativeService:
             return
         # #1130: after an idle decision with an unchanged task situation, do
         # not spend another paid/subscription planner call for 30 minutes.
-        if self._planner_suppressed():
+        if not external_search and getattr(self, "_external_search_tick", None) == tick_id:
+            return  # this tick already asked the planner
+        if not external_search and self._planner_suppressed():
             logger.info("initiative: idle-refill planner suppressed (idle within 30min, tasks unchanged)")
             return
+        kind = DECISION_EXTERNAL_SEARCH if external_search else DECISION_IDLE_REFILL
+        every = EXTERNAL_SEARCH_EVERY if external_search else IDLE_REFILL_EVERY
         try:
             last = self._conn.execute(
                 "SELECT MAX(created_at) FROM nexus_initiative_log WHERE decision = ?",
-                (DECISION_IDLE_REFILL,),
+                (kind,),
             ).fetchone()[0]
             when = _parse_timestamp(str(last)) if last else None
-            if when is not None and _utcnow() - when < IDLE_REFILL_EVERY:
+            if when is not None and _utcnow() - when < every:
                 return
             # Recorded first: a failing planner is not asked again every tick.
+            if external_search:
+                self._external_search_tick = tick_id
             self._record(InitiativeDecision(
-                DECISION_IDLE_REFILL, detail="asking the planner for the next step", tick_id=uuid.uuid4().hex,
+                kind, detail="asking the planner for the next step", tick_id=uuid.uuid4().hex,
             ))
             eu_candidates = self._eu_planner_input()
+            if external_search and not eu_candidates:
+                return
             self._attach_split_notes()
             self._planner_ran_this_tick = True
             choice = self._planner.choose(
@@ -3444,10 +3476,9 @@ class NexusInitiativeService:
                 return
             title, body = choice.proposal_title, choice.proposal_body
             if eu_candidates and parse_target(body) is not None:
-                # Owner 2026-12-23: every issue of another project is released
-                # by the owner, one open at a time.
-                if self._proposal_creator is not None and not getattr(self, "_external_issue_open", False):
-                    self._proposal_creator(without_backlinks(title), f"{proposal_body(body)}\n\n---\n{EXTERNAL_ISSUE_NOTE}")
+                # Owner 2026-12-26: no release needed, one open at a time.
+                if not getattr(self, "_external_issue_open", False):
+                    self._issue_creator(without_backlinks(title), f"{proposal_body(body)}\n\n---\n{EXTERNAL_ISSUE_NOTE}")
                 return
             if eu_candidates:
                 title, body = without_backlinks(title), without_backlinks(body)
@@ -3487,7 +3518,7 @@ class NexusInitiativeService:
             self._issue_commenter(number, f"{WAITING_MARKER}\n{result.text}")
 
     def _run_external_issue(self, candidate: Candidate, body: str) -> None:
-        """A released issue of another project ends as a patch for the owner."""
+        """An issue of another project ends as a patch for review."""
         text = (
             self._external_issue_runner.run(int(candidate.ref), candidate.title, body)
             if self._external_issue_runner is not None else "No runner for external issues is configured."
