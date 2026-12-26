@@ -110,12 +110,13 @@ def make_http_call_model(base_url: str, model: str, timeout: float):
     return call
 
 
-def atomic_write(path: Path, text: str) -> None:
+def atomic_write(path: Path, data) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w", encoding="utf-8") as handle:
+    options = {"mode": "wb"} if isinstance(data, bytes) else {"mode": "w", "encoding": "utf-8"}
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, **options) as handle:
         temp = Path(handle.name)
         try:
-            handle.write(text)
+            handle.write(data)
             handle.close()
             temp.replace(path)
         finally:
@@ -129,14 +130,15 @@ def write_discovery(path: Path, entries: list, records: list) -> None:
 
 
 def valid_issue(record) -> bool:
-    # JSON booleans compare equal to integer keys 0 and 1.
+    # JSON booleans compare equal to integer keys 0 and 1. The same check guards the input
+    # list, so whitespace-only repos and boolean numbers are rejected there too (#1286).
     return (isinstance(record, dict) and isinstance(record.get("repo"), str)
             and bool(record["repo"].strip()) and type(record.get("number")) is int)
 
 
 def load_previous(path: Path) -> tuple:
-    """Load existing JSONL records, skipping corrupted or invalid lines (#1281)."""
-    latest, skipped = {}, 0
+    """Load existing JSONL records; return (latest, raw skipped lines) for quarantine (#1281)."""
+    latest, skipped = {}, []
     if not path.exists():
         return latest, skipped
     with path.open("rb") as previous:
@@ -144,12 +146,12 @@ def load_previous(path: Path) -> tuple:
             try:
                 record = json.loads(line.decode("utf-8"))
             except (ValueError, RecursionError):  # includes UnicodeDecodeError and JSONDecodeError
-                skipped += 1
+                skipped.append(line)
                 continue
             if valid_issue(record):
                 latest[(record["repo"], record["number"])] = record
             else:
-                skipped += 1
+                skipped.append(line)
     return latest, skipped
 
 
@@ -162,10 +164,13 @@ def main(argv=None, call_model=None) -> int:
     parser.add_argument("--timeout", type=float, default=120.0)
     parser.add_argument("--body-tokens", type=int, default=DEFAULT_BODY_TOKENS)
     parser.add_argument("--write-discovery", metavar="PATH", help="write an annotated copy of the input list to PATH")
+    parser.add_argument("--quarantine", metavar="PATH",
+                        help="file preserving raw lines skipped from the previous output "
+                             "(default: OUTPUT with '.quarantine' appended)")
     args = parser.parse_args(argv)
     entries = json.loads(Path(args.input).read_text(encoding="utf-8"))
     if not isinstance(entries, list) or any(not valid_issue(e) for e in entries):
-        parser.error("input must be a JSON list of survivor objects")
+        parser.error("input must be a JSON list of survivor objects with a non-blank repo string and an integer number")
     try:
         call_model = call_model or make_http_call_model(args.base_url, args.model, args.timeout)
     except ValueError as exc:
@@ -173,11 +178,17 @@ def main(argv=None, call_model=None) -> int:
     output = Path(args.output)
     if output.resolve() in {Path(p).resolve() for p in (args.input, args.write_discovery) if p}:
         parser.error("JSONL output must be separate from input and discovery")
+    quarantine = Path(args.quarantine) if args.quarantine else Path(f"{output}.quarantine")
+    if quarantine.resolve() in {Path(p).resolve() for p in (args.input, args.write_discovery, output) if p}:
+        parser.error("quarantine must be separate from input, output and discovery")
     latest, skipped = load_previous(output)
-    if skipped:
-        print(f"skipped {skipped} corrupted or invalid existing line(s) in {output}")
     records = judge_entries(entries, call_model, args.body_tokens)
     latest.update({(r["repo"], r["number"]): r for r in records})
+    if skipped:
+        # Keep the raw skipped lines inspectable after atomic_write rewrites the output (#1286).
+        atomic_write(quarantine, (quarantine.read_bytes() if quarantine.exists() else b"") + b"".join(skipped))
+        print(f"skipped {len(skipped)} corrupted or invalid existing line(s) in {output}; "
+              f"raw lines preserved in {quarantine}")
     atomic_write(output, "".join(json.dumps(r) + "\n" for r in latest.values()))
     if args.write_discovery:
         write_discovery(Path(args.write_discovery), entries, records)

@@ -6,7 +6,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from scripts.solvability_judge import (build_prompt, estimate_tokens, judge_entries,
-                                       judge_entry, main, make_http_call_model, parse_verdict)
+                                       judge_entry, main, make_http_call_model, parse_verdict,
+                                       valid_issue)
 
 
 def ans(reproducible, expected, scope, verdict, quote):
@@ -15,6 +16,11 @@ def ans(reproducible, expected, scope, verdict, quote):
 
 
 # Condensed cases from tire0011/agent-lab#1260, issuecomment-8060481676.
+# Provenance verified 2026-12-26 against the live issues (#1286): mne-tools/mne-python#14780
+# "BUG: cluster_test mixes channels when subjects have different bad channels",
+# deepset-ai/haystack#14458 "Compaction can remove a tool call rejection before the model has
+# seen it", qdrant/qdrant#12294 "insert_only and update_filter let a repeated point id
+# overwrite in one request". Bodies below are condensed paraphrases, not verbatim quotes.
 # Only "holds up" is a positive recommendation. Keep the distinct owner reasons.
 FIXTURES = [
     ("flwrlabs/flower", 7953, "Simulator run occasionally does not start",
@@ -209,3 +215,61 @@ class JudgeTests(unittest.TestCase):
                 main(args, call_model=fake_model)
                 records = [json.loads(line) for line in output.read_bytes().splitlines()]
                 self.assertEqual([r["number"] for r in records], [e["number"] for e in ENTRIES])
+
+    def test_skipped_lines_are_preserved_raw_in_quarantine(self):
+        good = judge_entry(ENTRIES[0], fake_model)
+        bad_lines = [b"{broken json\n", b'{"repo":"x\xff","number":1}\n',
+                     b'{"repo":"  ","number":7}\n', b'{"repo":"x","number":true}\n']
+        with TemporaryDirectory() as tmp:
+            source, output = Path(tmp) / "input", Path(tmp) / "results"
+            source.write_text(json.dumps(ENTRIES[1:]))
+            output.write_bytes(json.dumps(good).encode() + b"\n" + b"".join(bad_lines))
+            with patch("sys.stdout", new_callable=io.StringIO) as captured:
+                main([str(source), "--output", str(output)], call_model=fake_model)
+            quarantine = Path(f"{output}.quarantine")
+            self.assertEqual(quarantine.read_bytes(), b"".join(bad_lines))
+            self.assertEqual(len(output.read_text().splitlines()), 5)
+            self.assertIn(f"raw lines preserved in {quarantine}", captured.getvalue())
+
+    def test_quarantine_accumulates_across_runs_and_explicit_path(self):
+        with TemporaryDirectory() as tmp:
+            source, output = Path(tmp) / "input", Path(tmp) / "results"
+            quarantine = Path(tmp) / "kept.jsonl"
+            source.write_text(json.dumps(ENTRIES[1:]))
+            args = [str(source), "--output", str(output), "--quarantine", str(quarantine)]
+            output.write_bytes(b"{broken\n")
+            with patch("sys.stdout", new_callable=io.StringIO):
+                main(args, call_model=fake_model)
+            self.assertEqual(quarantine.read_bytes(), b"{broken\n")
+            output.write_bytes(b'{"repo":7,"number":1}\n')
+            with patch("sys.stdout", new_callable=io.StringIO):
+                main(args, call_model=fake_model)
+            self.assertEqual(quarantine.read_bytes(), b"{broken\n" + b'{"repo":7,"number":1}\n')
+
+    def test_quarantine_colliding_with_output_is_rejected(self):
+        with TemporaryDirectory() as tmp:
+            source, output = Path(tmp) / "input", Path(tmp) / "results"
+            source.write_text(json.dumps(ENTRIES))
+            output.write_bytes(b"{broken\n")
+            with self.assertRaises(SystemExit), patch("sys.stderr", new_callable=io.StringIO):
+                main([str(source), "--output", str(output), "--quarantine", str(output)],
+                     call_model=fake_model)
+            self.assertEqual(output.read_bytes(), b"{broken\n")
+
+    def test_whitespace_only_repo_input_is_rejected(self):
+        with TemporaryDirectory() as tmp:
+            source, output = Path(tmp) / "input", Path(tmp) / "results"
+            source.write_text('[{"repo":"  ","number":7}]')
+            original = b'{"repo":"x","number":1}\n'
+            output.write_bytes(original)
+            with self.assertRaises(SystemExit), patch("sys.stderr", new_callable=io.StringIO):
+                main([str(source), "--output", str(output)], call_model=fake_model)
+            self.assertEqual(output.read_bytes(), original)
+            self.assertFalse(Path(f"{output}.quarantine").exists())
+
+    def test_valid_issue_rejects_whitespace_repo_and_boolean_number(self):
+        self.assertTrue(valid_issue({"repo": "a/b", "number": 7}))
+        for bad in ({"repo": "  ", "number": 7}, {"repo": "", "number": 7},
+                    {"repo": "a/b", "number": True}, {"repo": "a/b", "number": False},
+                    {"repo": "a/b", "number": 1.0}, {"repo": 7, "number": 7}):
+            self.assertFalse(valid_issue(bad))
