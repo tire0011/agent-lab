@@ -197,6 +197,8 @@ EU_MAX_OPEN = 3  # owner 2026-12-18: at most 3 open EU steps
 # Issues of other European projects. Owner 2026-12-26: searched daily and
 # worked at once, ahead of Nexus' own work, one open at a time.
 EXTERNAL_ISSUE_MARK = "External issue (owner 2026-12-23)"
+# Set by the owner: Nexus submits the finished patch (external_pull_request).
+SUBMIT_LABEL = "submit"
 DECISION_EXTERNAL_SEARCH = "external_search"
 EXTERNAL_SEARCH_EVERY = timedelta(hours=24)
 EXTERNAL_ISSUE_NOTE = (
@@ -3378,7 +3380,10 @@ class NexusInitiativeService:
             self._announce_plan(candidate)
             body = str(candidate.payload.get("body") or "")
             if EXTERNAL_ISSUE_MARK in body:
-                self._run_external_issue(candidate, body)
+                if candidate.payload.get("submit"):
+                    self._submit_external_issue(int(candidate.ref))
+                else:
+                    self._run_external_issue(candidate, body)
                 return False
             if self._eu_repo_runner is not None and is_eu_step(candidate.title, body):
                 self._run_eu_step(candidate, body)
@@ -3407,11 +3412,32 @@ class NexusInitiativeService:
         """
         if self._external_issue_runner is None or self._issue_lister is None:
             return None
+        submission = self._labelled_submission()
+        if submission is not None:
+            return submission
         for candidate in self._issue_candidates(record_skips=False):
             if EXTERNAL_ISSUE_MARK in str(candidate.payload.get("body") or ""):
                 return candidate
         if not getattr(self, "_external_issue_open", True):
             self._idle_refill(tick_id, external_search=True)
+        return None
+
+    def _labelled_submission(self) -> Candidate | None:
+        """A finished external issue with the ``submit`` label. Only people with
+        write access can set labels, a comment anyone could write is not enough."""
+        try:
+            issues = self._issue_lister() or []
+        except Exception:  # noqa: BLE001 - tried again next tick
+            return None
+        for issue in issues:
+            labels = {str(label.get("name") if isinstance(label, dict) else label).lower()
+                      for label in issue.get("labels") or []}
+            if SUBMIT_LABEL in labels and EXTERNAL_ISSUE_MARK in str(issue.get("body") or ""):
+                trusted = github_authorization.is_trusted_actor(
+                    github_authorization.api_actor_login(issue.get("author")))
+                return Candidate(KIND_ISSUE, str(issue["number"]), str(issue.get("title") or ""),
+                                 "the owner released the submission",
+                                 {**issue, "submit": True, "author_trusted": trusted})
         return None
 
     def _idle_refill(self, tick_id: str, *, external_search: bool = False) -> None:
@@ -3476,6 +3502,8 @@ class NexusInitiativeService:
                 return
             title, body = choice.proposal_title, choice.proposal_body
             if eu_candidates and parse_target(body) is not None:
+                if "#".join(map(str, parse_target(body))) in self._tried_external_issues():
+                    return
                 # Owner 2026-12-26: no release needed, one open at a time.
                 if not getattr(self, "_external_issue_open", False):
                     self._issue_creator(without_backlinks(title), f"{proposal_body(body)}\n\n---\n{EXTERNAL_ISSUE_NOTE}")
@@ -3518,13 +3546,23 @@ class NexusInitiativeService:
             self._issue_commenter(number, f"{WAITING_MARKER}\n{result.text}")
 
     def _run_external_issue(self, candidate: Candidate, body: str) -> None:
-        """An issue of another project ends as a patch for review."""
-        text = (
-            self._external_issue_runner.run(int(candidate.ref), candidate.title, body)
-            if self._external_issue_runner is not None else "No runner for external issues is configured."
-        )
-        if self._issue_commenter is not None:
-            self._issue_commenter(int(candidate.ref), f"{WAITING_MARKER}\n{text}")
+        """An issue of another project ends as a patch for review. Without a
+        usable one the issue is closed, which frees the place for the next."""
+        if self._external_issue_runner is None:
+            return
+        result = self._external_issue_runner.run(int(candidate.ref), candidate.title, body)
+        if result.ready:
+            if self._issue_commenter is not None:
+                self._issue_commenter(int(candidate.ref), (
+                    f"{WAITING_MARKER}\n{result.text}\n\nThe label `{SUBMIT_LABEL}` releases the submission."))
+        elif self._issue_closer is not None:
+            self._issue_closer(int(candidate.ref), result.text)
+
+    def _submit_external_issue(self, number: int) -> None:
+        """Sent or not, the issue is closed: a failed one is never sent twice by itself."""
+        _sent, text = self._external_issue_runner.submit(number)
+        if self._issue_closer is not None:
+            self._issue_closer(number, text)
 
     def _eu_planner_input(self) -> str:
         """Candidates plus the EU steps already open (owner 2026-12-18: #1096
@@ -3534,6 +3572,9 @@ class NexusInitiativeService:
         if len(open_titles) >= EU_MAX_OPEN:
             return ""
         candidates = self._read_eu_candidates()
+        if candidates and self._tried_external_issues():
+            candidates = "ALREADY TRIED, never choose again: " + ", ".join(
+                self._tried_external_issues()) + "\n\n" + candidates
         if candidates and getattr(self, "_external_issue_open", False):
             candidates = "An external issue is already open: choose kind 2 this time.\n\n" + candidates
         if not candidates or not open_titles:
@@ -3543,6 +3584,10 @@ class NexusInitiativeService:
             + "\n".join(f"- {title}" for title in open_titles)
             + "\n\n" + candidates
         )
+
+    def _tried_external_issues(self) -> list[str]:
+        tried = getattr(self._external_issue_runner, "tried", None)
+        return tried() if callable(tried) else []
 
     def _read_eu_candidates(self) -> str:
         """The ai-research-graph candidates, or "" (best effort)."""

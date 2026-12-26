@@ -17,6 +17,7 @@ import nexus_tick
 from modules.codex_worker import CodexWorker
 from modules.external_issue_runner import (
     ExternalIssueRunner,
+    ExternalResult,
     parse_target,
     proposal_body,
     without_backlinks,
@@ -66,6 +67,8 @@ class RunnerTests(unittest.TestCase):
         self._git("add", "-A")
         self._git("-c", "user.name=T", "-c", "user.email=t@example.org", "commit", "-q", "-m", "base")
         self.commands, self.issue_state, self.timeline = [], "open", []
+        self.checks = (True, "the tests pass with the change and fail without it")
+        self.verdict = '{"verdict": "approve", "summary": "Sets x.", "problems": []}'
 
     def _git(self, *args):
         subprocess.run(["git", *args], cwd=self.upstream, check=True, capture_output=True)
@@ -88,8 +91,11 @@ class RunnerTests(unittest.TestCase):
             return SimpleNamespace(success=success, error="crashed", stderr="",
                                    final_message="Fixed acme/widget#7, tests ran.")
 
-        text = ExternalIssueRunner(str(self.root), SimpleNamespace(run=work), runner=self._command).run(40, "t", body)
-        return text, prompts
+        self.runner = ExternalIssueRunner(
+            str(self.root), SimpleNamespace(run=work), runner=self._command,
+            checker=SimpleNamespace(run=lambda *args: self.checks), review=lambda prompt: self.verdict)
+        self.result = self.runner.run(40, "t", body)
+        return self.result.text, prompts
 
     def test_a_change_is_saved_as_a_patch_and_never_sent(self):
         for _ in range(2):  # the second run starts from a clean checkout again
@@ -130,6 +136,25 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("ready for review", text.replace(" (no longer free: open pull request 9 mentions it) is", " is"))
         self.assertIn("no longer free: open pull request 9", text)
 
+    def test_only_a_tested_and_approved_patch_is_ready(self):
+        def change(d):
+            (d / "a.py").write_text("x = 2\n")
+
+        self._run(change)
+        self.assertTrue(self.result.ready)
+        spec = json.loads((self.root / "external/patches/agent-lab-40.json").read_text())
+        self.assertEqual((spec["repo"], spec["issue"], spec["ready"], spec["summary"]),
+                         ("acme/widget", 7, True, "Sets x."))
+        self.assertEqual(self.runner.tried(), ["acme/widget#7"])
+        for checks, verdict in (((False, "the tests fail with the change"), self.verdict),
+                                (self.checks, '{"verdict": "block", "summary": "Wrong.", "problems": ["x"]}'),
+                                (self.checks, "no json")):
+            with self.subTest(checks=checks, verdict=verdict):
+                self.checks, self.verdict = checks, verdict
+                text, _ = self._run(change)
+                self.assertFalse(self.result.ready)
+                self.assertIn("Ready to submit: no", text)
+
     def test_a_large_patch_says_so(self):
         text, _ = self._run(lambda d: (d / "b.py").write_text("y\n" * 400))
         self.assertIn("over the limit", text)
@@ -148,6 +173,7 @@ class InitiativeTests(unittest.TestCase):
         self.fx = InitiativeFixture()
         self.created, self.proposed, self.comments, self.runs = [], [], [], []
         self.budget = None
+        self.ready, self.tried, self.submitted, self.closed = True, [], [], []
 
     def _tick(self, issues=(), planner=None):
         svc = self.fx.service(
@@ -155,7 +181,11 @@ class InitiativeTests(unittest.TestCase):
             issue_creator=lambda t, b: self.created.append((t, b)) or 901,
             proposal_creator=lambda t, b: self.proposed.append((t, b)),
             eu_candidate_reader=lambda: "- acme/widget#7",
-            external_issue_runner=SimpleNamespace(run=lambda n, t, b: self.runs.append(n) or "patch ready"),
+            external_issue_runner=SimpleNamespace(
+                run=lambda n, t, b: self.runs.append(n) or ExternalResult(self.ready, "patch ready"),
+                submit=lambda n: self.submitted.append(n) or (True, "opened"),
+                tried=lambda: self.tried),
+            issue_closer=lambda n, t: self.closed.append((n, t)),
             issue_commenter=lambda n, t: self.comments.append((n, t)),
             proposal_releaser=lambda n, t: self.fail("only the owner releases it"),
         )
@@ -206,7 +236,29 @@ class InitiativeTests(unittest.TestCase):
         self._tick([self._issue()])
         self.assertEqual(self.runs, [40])
         [(number, text)] = self.comments
-        self.assertEqual((number, text), (40, f"{WAITING_MARKER}\npatch ready"))
+        self.assertEqual(number, 40)
+        self.assertTrue(text.startswith(f"{WAITING_MARKER}\npatch ready"))
+        self.assertEqual(self.closed, [])
+
+    def test_an_unusable_result_closes_the_issue_and_frees_the_place(self):
+        self.ready = False
+        self._tick([self._issue()])
+        self.assertEqual((self.closed, self.comments), ([(40, "patch ready")], []))
+
+    def test_only_the_label_submits_a_finished_patch(self):
+        waiting = {"body": f"{WAITING_MARKER}\npatch", "author": {"login": "tire0011"},
+                   "createdAt": "2020-01-02T00:00:00Z"}
+        self._tick([{**self._issue(), "comments": [waiting]}])
+        self.assertEqual((self.submitted, self.runs), ([], []))
+        self._tick([{**self._issue(["submit"]), "comments": [waiting]}])
+        self.assertEqual((self.submitted, self.runs, self.closed), ([40], [], [(40, "opened")]))
+
+    def test_an_issue_tried_before_is_not_taken_again(self):
+        self.tried = ["acme/widget#7"]
+        planner = StubPlanner(title="Fix it", body="Target: acme/widget#7\nClear.")
+        self._tick(planner=planner)
+        self.assertIn("ALREADY TRIED", planner.kwargs["eu_candidates"])
+        self.assertEqual(self.created, [])
 
     def test_the_prompt_asks_for_a_target(self):
         self.assertIn("Target: owner/repo#123", planning_prompt([], idle=True, eu_candidates="x"))
