@@ -1,3 +1,4 @@
+import io
 import json
 import unittest
 from unittest.mock import patch
@@ -132,3 +133,40 @@ class JudgeTests(unittest.TestCase):
                 main(args, call_model=fake_model)
             self.assertEqual(len(output.read_text().splitlines()), 5)
             self.assertEqual(source.read_text().count("Local judge:"), 5)
+
+    def run_with_previous(self, previous_text, entries):
+        with TemporaryDirectory() as tmp:
+            source, output = Path(tmp) / "input", Path(tmp) / "results"
+            source.write_text(json.dumps(entries))
+            output.write_text(previous_text)
+            with patch("sys.stdout", new_callable=io.StringIO) as captured:
+                main([str(source), "--output", str(output)], call_model=fake_model)
+            records = [json.loads(line) for line in output.read_text().splitlines()]
+        return records, captured.getvalue()
+
+    def test_malformed_previous_lines_are_skipped(self):
+        good = judge_entry(ENTRIES[0], fake_model)
+        previous = "\n".join([json.dumps(good), "{broken json", "", "   "]) + "\n"
+        records, printed = self.run_with_previous(previous, ENTRIES[1:])
+        by_key = {(r["repo"], r["number"]): r for r in records}
+        self.assertEqual(len(by_key), 5)
+        self.assertEqual(by_key[("flwrlabs/flower", 7953)], good)
+        self.assertIn("skipped 3", printed)
+
+    def test_structurally_invalid_previous_records_are_skipped(self):
+        good = judge_entry(ENTRIES[0], fake_model)
+        bad_values = [
+            ["not", "a", "dict"],
+            "just a string",
+            None,
+            {"repo": "x", "number": "7"},
+            {"repo": 7, "number": 7},
+            {"repo": "no/number"},
+            {"number": 7},
+        ]
+        previous = "\n".join([json.dumps(good), *(json.dumps(v) for v in bad_values)]) + "\n"
+        records, printed = self.run_with_previous(previous, ENTRIES[1:])
+        by_key = {(r["repo"], r["number"]): r for r in records}
+        self.assertEqual(len(by_key), 5)
+        self.assertEqual(by_key[("flwrlabs/flower", 7953)], good)
+        self.assertIn("skipped 7", printed)

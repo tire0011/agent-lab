@@ -128,6 +128,24 @@ def write_discovery(path: Path, entries: list, records: list) -> None:
     atomic_write(path, json.dumps(annotated, indent=2) + "\n")
 
 
+def load_previous(path: Path) -> tuple:
+    """Load existing JSONL records, skipping corrupted or invalid lines (#1281)."""
+    latest, skipped = {}, 0
+    if path.exists():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                skipped += 1
+                continue
+            if (isinstance(record, dict) and isinstance(record.get("repo"), str)
+                    and isinstance(record.get("number"), int)):
+                latest[(record["repo"], record["number"])] = record
+            else:
+                skipped += 1
+    return latest, skipped
+
+
 def main(argv=None, call_model=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("input", help="JSON list of hold-up survivors")
@@ -150,8 +168,9 @@ def main(argv=None, call_model=None) -> int:
     output = Path(args.output)
     if output.resolve() in {Path(p).resolve() for p in (args.input, args.write_discovery) if p}:
         parser.error("JSONL output must be separate from input and discovery")
-    previous = output.read_text(encoding="utf-8").splitlines() if output.exists() else []
-    latest = {(r["repo"], r["number"]): r for r in map(json.loads, previous)}
+    latest, skipped = load_previous(output)
+    if skipped:
+        print(f"skipped {skipped} corrupted or invalid existing line(s) in {output}")
     records = judge_entries(entries, call_model, args.body_tokens)
     latest.update({(r["repo"], r["number"]): r for r in records})
     atomic_write(output, "".join(json.dumps(r) + "\n" for r in latest.values()))
