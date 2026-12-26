@@ -270,12 +270,19 @@ def _eu_repo_runner(db_path: str, repo_root: str):
 
 
 def _external_issue_runner(db_path: str):
-    """Released issues of other projects: no network, so nothing can be sent."""
+    """Issues of other projects: no network for the coding agent, so it can send
+    nothing. Tests run on GitHub; Azure reviews, as it only sees text."""
     from modules.codex_worker import CodexWorker
+    from modules.external_check import ExternalCheck
     from modules.external_issue_runner import ExternalIssueRunner
+    from modules.nexus_reviewer import _run_azure
 
-    return ExternalIssueRunner(str(Path(db_path).resolve().parent / "repos"),
-                               CodexWorker(db_path=db_path, offline=True))
+    root = str(Path(db_path).resolve().parent / "repos")
+    return ExternalIssueRunner(
+        root, CodexWorker(db_path=db_path, offline=True),
+        checker=ExternalCheck(str(Path(db_path).resolve().parent)),
+        review=lambda prompt: _run_azure(prompt, root, db_path, phase="external_review"),
+    )
 
 
 def _open_part_issue(repo_root: str, title: str, body: str) -> int | None:
