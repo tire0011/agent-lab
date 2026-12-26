@@ -26,6 +26,20 @@ _OWN = "tire0011/"
 
 _NAME = r"[A-Za-z0-9][A-Za-z0-9_.-]*"
 _TITLE_RE = re.compile(r"^PR title:\s*`?(.{8,90}?)`?\s*$", re.M)
+# Somebody wants the issue or has a fix (real sentences: see the test). A false
+# hit only skips an issue; a miss costs a run and doubles someone's work.
+_CLAIM_RE = re.compile(
+    r"\b(?:"
+    r"i(?:'d| would) (?:like|love|be (?:happy|glad)) to (?:\w+ and )?(?:work|take|fix|implement|investigate|tackle|contribute|open|submit)"
+    r"|i(?:'ll| will| can|'m going to| plan to) (?:work on|take|fix|implement|open|submit|send|prepare)"
+    r"|i(?:'m| am) (?:working on|taking) (?:this|it)"
+    r"|i(?: already)?(?:'ve| have)(?: already)?(?: got| prepared| written)? (?:a|the)(?: \w+)? (?:fix|patch|pr|pull request|solution)"
+    r"|happy to (?:share|open|submit|send|contribute|work|implement|take|fix)"
+    r"|(?:fix|patch)(?: and (?:a )?tests?)? (?:is|are) ready"
+    r"|(?:please |to be )assign(?:ed)?\b|assign (?:this|it) to me"
+    r"|would you accept (?:a|this)"
+    r"|can i (?:work on|take|pick)"
+    r")|^/(?:take|assign)\b", re.I | re.M)
 TARGET_RE = re.compile(rf"^Target: `?({_NAME}/{_NAME})#(\d+)`?\s*$", re.M)
 _LINK_RE = re.compile(rf"https?://(?:www\.)?github\.com/({_NAME}/{_NAME})/(?:issues|pull)/(\d+)(?:#[\w-]+)?")
 _SHORT_RE = re.compile(rf"(?<![\w`/.-])({_NAME}/{_NAME})#(\d+)\b")
@@ -146,6 +160,12 @@ class ExternalIssueRunner:
             return "it is closed"
         if issue.get("assignees"):
             return "somebody is assigned"
+        comments = json.loads(self._run(
+            ["gh", "api", f"repos/{repo}/issues/{number}/comments?per_page=100"], self._root))
+        for text in [issue.get("body"), *(comment.get("body") for comment in comments)]:
+            claim = _CLAIM_RE.search((text or "").replace("\u2019", "'"))
+            if claim:
+                return f'somebody offers to do it ("{claim.group(0).strip()}")'
         for page in range(1, 4):
             events = json.loads(self._run(
                 ["gh", "api", f"repos/{repo}/issues/{number}/timeline?per_page=100&page={page}"], self._root))
