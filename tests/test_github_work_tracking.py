@@ -15,6 +15,7 @@ from modules.github_work_tracking import (
     GitHubWorkTrackingError,
     GitHubWorkTrackingService,
     failing_test_names,
+    WORKTREE_START_REF,
 )
 
 
@@ -322,6 +323,39 @@ class GitHubWorkTrackingTests(unittest.TestCase):
             check=True, text=True, capture_output=True,
         ).stdout
         self.assertEqual(remote_text, "first experiment\n")
+
+    def test_an_agents_reset_to_main_does_not_lose_its_work(self):
+        # #1272: the retry agent ran `git reset main`, and its finished work was
+        # rejected as "Issue branch changed the same files as the worktree".
+        for main_merged in (False, True):
+            with self.subTest(main_merged=main_merged):
+                self.tearDown()
+                self.setUp()
+                repo, remote, ref, base_sha = self._checkpoint_repo()
+
+                def git(*args):
+                    return subprocess.run(["git", *args], cwd=repo, check=True, text=True,
+                                          capture_output=True).stdout.strip()
+
+                (repo / "feature.py").write_text("first attempt\n", encoding="utf-8")
+                git("commit", "-qam", "first attempt")
+                first = git("rev-parse", "HEAD")
+                git("push", "-q", "origin", f"HEAD:refs/heads/{ref.branch_name}")
+                self.fake.refs[ref.branch_name] = first
+                main_sha = base_sha
+                if main_merged:
+                    main_sha = git("commit-tree", f"{base_sha}^{{tree}}", "-p", base_sha, "-m", "main moves")
+                    git("merge", "-q", "--no-edit", main_sha)
+                start = git("rev-parse", "HEAD")
+                git("update-ref", WORKTREE_START_REF, "HEAD")
+                (repo / "feature.py").write_text("second attempt\n", encoding="utf-8")
+                git("reset", "-q", main_sha)
+
+                self.service.checkpoint_experiment("checkpoint-exp", str(repo))
+
+                sha = self.service.for_experiment("checkpoint-exp").checkpoint_sha
+                self.assertEqual(git(f"--git-dir={remote}", "show", f"{sha}:feature.py"), "second attempt")
+                self.assertEqual(git(f"--git-dir={remote}", "rev-parse", f"{sha}^"), start)
 
     def test_checkpoint_rejects_issue_branch_commit_missing_from_worktree(self):
         repo, _, ref, base_sha = self._checkpoint_repo()
