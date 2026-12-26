@@ -146,8 +146,13 @@ def _restore(root: Path, snapshot: dict[str, bytes | None]) -> list[str]:
 
     Entries are independent (#1270): every entry is attempted even after one
     fails and all failures are reported together, so one permanently blocked
-    entry never stops the other entries from being undone. An interrupt
-    propagates only after every entry was attempted."""
+    entry never stops the other entries from being undone. The destination is
+    never unlinked first (#1272 part B): new bytes are staged in a temp file in
+    the same directory and os.replace swaps them over the destination, so a
+    failed write leaves a file, symlink or hardlink untouched. Only a directory
+    (which os.replace cannot overwrite) is moved aside to a temp name and moved
+    back if the replace fails, so nothing is lost. An interrupt propagates only
+    after every entry was attempted."""
     failures, interrupt = [], None
     for rel, data in snapshot.items():
         path = root / rel
@@ -159,14 +164,25 @@ def _restore(root: Path, snapshot: dict[str, bytes | None]) -> list[str]:
                 # files; user files, links and directories with the prefix stay (#1273).
                 if stale.is_file() and not stale.is_symlink():
                     stale.unlink()
-            if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_nlink != 1)):
-                # Replaced meanwhile (symlink/dir/hardlink): remove it, never write through.
-                shutil.rmtree(path) if path.is_dir() and not path.is_symlink() else path.unlink()
-            if data is None:
-                path.unlink(missing_ok=True)
-            else:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                _replace_bytes(path, data)
+            staged = None
+            if path.is_dir() and not path.is_symlink():
+                # os.replace cannot overwrite a directory: move it aside to a temp
+                # name and put it back if the replace fails, so nothing is lost.
+                staged = Path(tempfile.mkdtemp(dir=path.parent, prefix=_TMP_PREFIX))
+                os.replace(path, staged)
+            try:
+                if data is None:
+                    if staged is None:
+                        path.unlink(missing_ok=True)
+                else:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    _replace_bytes(path, data)
+            except BaseException:
+                if staged is not None:
+                    os.replace(staged, path)
+                raise
+            if staged is not None:
+                shutil.rmtree(staged)
         except BaseException as exc:
             failures.append(f"{rel}: {exc}")
             if interrupt is None and not isinstance(exc, Exception):
