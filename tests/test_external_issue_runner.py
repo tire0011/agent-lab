@@ -18,6 +18,7 @@ from modules.codex_worker import CodexWorker
 from modules.external_issue_runner import (
     ExternalIssueRunner,
     ExternalResult,
+    _CLAIM_RE,
     parse_target,
     proposal_body,
     without_backlinks,
@@ -67,6 +68,7 @@ class RunnerTests(unittest.TestCase):
         self._git("add", "-A")
         self._git("-c", "user.name=T", "-c", "user.email=t@example.org", "commit", "-q", "-m", "base")
         self.commands, self.issue_state, self.timeline = [], "open", []
+        self.issue_body = "x is wrong"
         self.checks = (True, "the tests pass with the change and fail without it")
         self.verdict = '{"verdict": "approve", "summary": "Sets x.", "problems": []}'
 
@@ -77,7 +79,7 @@ class RunnerTests(unittest.TestCase):
         self.commands.append(argv)
         if argv[0] == "gh":
             data = self.timeline if "timeline" in argv[2] else ([{"user": {"login": "bob"}, "body": "me too"}] if "comments" in argv[2]
-                    else {"title": "Crash", "body": "x is wrong", "state": self.issue_state})
+                    else {"title": "Crash", "body": self.issue_body, "state": self.issue_state})
             return subprocess.CompletedProcess(argv, 0, json.dumps(data), "")
         argv = [f"file://{self.upstream}" if a.startswith("https://github.com/") else a for a in argv]
         return subprocess.run(argv, **kwargs)
@@ -154,6 +156,30 @@ class RunnerTests(unittest.TestCase):
                 text, _ = self._run(change)
                 self.assertFalse(self.result.ready)
                 self.assertIn("Ready to submit: no", text)
+
+    def test_an_offer_to_do_it_is_a_claim(self):
+        for text in (
+            "I have a small fix with tests: the hooks mark the later parts. Would you accept a PR for this?",
+            "Would you accept this behavior? Happy to share the patch and offset tests.",
+            "Asking it to be assigned. I already have a fix and a test ready.",
+            "If so, I would like to investigate and implement a fix.",
+            "I\u2019d like to take this one",
+            "Please assign me.",
+            "/take",
+        ):
+            with self.subTest(text=text):
+                self.assertIsNotNone(_CLAIM_RE.search(text.replace("\u2019", "'")))
+        for text in ("I can reproduce this on main.", "The fix would be to clamp the value.",
+                     "A fix is welcome directly as a pull request.", "I have a dataframe with two columns.",
+                     "This assigns the wrong value.", "I would like to see an error here."):
+            with self.subTest(text=text):
+                self.assertIsNone(_CLAIM_RE.search(text))
+
+    def test_a_claim_in_the_text_stops_the_work(self):
+        self.issue_body = "x is wrong. I would like to implement a fix."
+        text, prompts = self._run(lambda d: None)
+        self.assertIn('somebody offers to do it ("I would like to implement")', text)
+        self.assertEqual(prompts, [])
 
     def test_a_large_patch_says_so(self):
         text, _ = self._run(lambda d: (d / "b.py").write_text("y\n" * 400))
