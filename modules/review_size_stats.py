@@ -14,8 +14,8 @@ back:
 - :func:`size_vs_verdict` groups finished experiments by changed lines and
   reports, per bucket, how many merged, were blocked by the review or ended
   ``needs_review``;
-- :func:`pre_review_size_probe` counts, in a time window, the paid review
-  calls on over-threshold diffs and the ``diff_too_large`` stops (#1183);
+- :func:`pre_review_size_events` counts the logged paid reviews on
+  over-threshold diffs and the ``diff_too_large`` stops in a window (#1183);
 - :func:`split_guard_applies` is the planner-side rule: two review-blocked
   attempts that were both large are not retried a third time but split;
 - :func:`forecast_diff_lines` forecasts an issue's changed lines from the
@@ -32,6 +32,7 @@ Nothing here writes to GitHub.
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
@@ -39,6 +40,7 @@ import sqlite3
 import subprocess
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from statistics import median
 from typing import Any, Iterable
 
@@ -194,7 +196,11 @@ def size_vs_verdict(db: Any, days: int = 30, *, now: datetime | None = None) -> 
                 """,
                 (since,),
             ).fetchall()
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            # #1183: only a database without the tables yet reads as empty; a
+            # locked or broken DB must not turn into false zero counts.
+            if "no such table" not in str(exc):
+                raise
             rows = []
     finally:
         if owned:
@@ -228,86 +234,80 @@ def size_vs_verdict(db: Any, days: int = 30, *, now: datetime | None = None) -> 
             "unsized": unsized, "buckets": buckets}
 
 
-def _window_ts(value: Any) -> datetime | None:
-    """*value* as an aware UTC datetime; ``None`` stays ``None`` (#1183)."""
-    if value is None:
+def _log_ts(value: Any) -> datetime | None:
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
         return None
-    if isinstance(value, datetime):
-        parsed = value
-    else:
-        try:
-            parsed = datetime.fromisoformat(str(value))
-        except ValueError:
-            return None
     return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed
 
 
-def pre_review_size_probe(
-    db: Any, threshold: int = DEFAULT_SPLIT_DIFF_LINES, *, since: Any = None, until: Any = None,
+SIZE_EVENTS = ("pre_review_size_ok", "pre_review_size_stop", "pre_review_diff_too_large")
+
+
+def pre_review_size_events(
+    log_dir: Any, threshold: int = DEFAULT_SPLIT_DIFF_LINES, *, since: Any = None, until: Any = None,
 ) -> dict[str, Any]:
-    """Paid reviews on over-threshold diffs and ``diff_too_large`` stops (#1183).
+    """Count the pre-review size events in the experiment logs (#1183).
 
-    The guard's ``pre_review_size_ok`` log event means a paid review started;
-    its durable DB record is the ``nexus_pr_reviews`` row (one per reviewer
-    call, ``unreviewed`` placeholders excluded), joined to the experiment's
-    stored diff size - the same numstat :func:`size_vs_verdict` reads. A
-    ``pre_review_size_stop`` with a ``diff_too_large:`` reason persists as the
-    adoption reason, the experiment error or the verification-run error, so
-    the stops are the distinct experiments behind those rows. *since*/*until*
-    (datetimes or ISO strings, UTC) bound the window half-open; ``None`` is
-    unbounded. Missing tables count as empty. Returns ``paid_review_calls``,
-    ``paid_reviews_over_threshold``, ``paid_reviews_unsized`` and
-    ``diff_too_large_stops`` for the window.
+    Reads every ``*.jsonl`` under *log_dir* (rotated parts included), read-only.
+    ``pre_review_size_ok`` means a paid review started; its ``diff_lines`` tells
+    whether that diff was over *threshold*. ``pre_review_size_stop`` with a
+    ``diff_too_large:`` message and the verification's
+    ``pre_review_diff_too_large`` are the stops. *since*/*until* (ISO strings,
+    UTC) bound the window half-open. A missing *log_dir* reads as empty; an
+    unreadable file raises. The same entry seen twice (a copied rotation
+    part) counts once; unparsable lines are counted in ``unparsed_lines``.
     """
-    lo, hi = _window_ts(since), _window_ts(until)
-
-    def in_window(ts: Any) -> bool:
-        moment = _window_ts(ts)
-        return moment is not None and (lo is None or moment >= lo) and (hi is None or moment < hi)
-
-    conn, owned = _connect(db)
-    try:
-        conn.row_factory = sqlite3.Row
-
-        def fetch(sql: str, args: tuple[Any, ...] = ()) -> list[sqlite3.Row]:
-            try:
-                return conn.execute(sql, args).fetchall()
-            except sqlite3.OperationalError:
-                return []
-
-        too_large = PRE_REVIEW_TOO_LARGE_PREFIX + "%"
-        stop_rows = []
-        for sql in (
-            "SELECT experiment_id, ended_at FROM experiment_adoptions WHERE reason LIKE ?",
-            "SELECT id AS experiment_id, ended_at FROM experiments WHERE error LIKE ?",
-            "SELECT experiment_id, ended_at FROM verification_runs WHERE error LIKE ?",
-        ):
-            stop_rows.extend(fetch(sql, (too_large,)))
-        stopped = {row["experiment_id"] for row in stop_rows if in_window(row["ended_at"])}
-        calls = over = unsized = 0
-        for row in fetch(
-            "SELECT r.created_at AS created_at, e.diff_added AS diff_added, "
-            "e.diff_removed AS diff_removed FROM nexus_pr_reviews r "
-            "LEFT JOIN experiments e ON e.id = r.experiment_id "
-            "WHERE r.verdict != 'unreviewed'"
-        ):
-            if not in_window(row["created_at"]):
-                continue
-            calls += 1
-            if row["diff_added"] is None or row["diff_removed"] is None:
-                unsized += 1
-            elif int(row["diff_added"]) + int(row["diff_removed"]) > threshold:
-                over += 1
-    finally:
-        if owned:
-            conn.close()
-    return {
-        "threshold": threshold,
-        "paid_review_calls": calls,
-        "paid_reviews_over_threshold": over,
-        "paid_reviews_unsized": unsized,
-        "diff_too_large_stops": len(stopped),
+    lo, hi = (None if v is None else _log_ts(v) for v in (since, until))
+    if (since is not None and lo is None) or (until is not None and hi is None):
+        raise ValueError(f"bad window bound: since={since!r} until={until!r}")
+    result: dict[str, Any] = {
+        "threshold": threshold, "paid_reviews": 0, "paid_reviews_over_threshold": 0,
+        "paid_reviews_unsized": 0, "diff_too_large_stops": 0, "unparsed_lines": 0,
+        "over_threshold_experiments": [],
     }
+    directory = Path(str(log_dir))
+    if not directory.is_dir():
+        return result
+    seen: set[tuple[Any, ...]] = set()
+    over: set[str] = set()
+    for path in sorted(directory.glob("*.jsonl")):
+        with path.open(encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                if not any(event in line for event in SIZE_EVENTS):
+                    continue
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    result["unparsed_lines"] += 1
+                    continue
+                event = entry.get("event") if isinstance(entry, dict) else None
+                if event not in SIZE_EVENTS:
+                    continue
+                moment = _log_ts(entry.get("timestamp"))
+                if moment is None:
+                    result["unparsed_lines"] += 1
+                    continue
+                if (lo and moment < lo) or (hi and moment >= hi):
+                    continue
+                key = (entry.get("experiment_id"), entry.get("timestamp"), event)
+                if key in seen:
+                    continue
+                seen.add(key)
+                if event == "pre_review_size_ok":
+                    result["paid_reviews"] += 1
+                    lines = entry.get("diff_lines")
+                    if lines is None:
+                        result["paid_reviews_unsized"] += 1
+                    elif int(lines) > threshold:
+                        result["paid_reviews_over_threshold"] += 1
+                        over.add(str(entry.get("experiment_id")))
+                elif event == "pre_review_diff_too_large" or str(
+                        entry.get("message") or "").startswith(PRE_REVIEW_TOO_LARGE_PREFIX):
+                    result["diff_too_large_stops"] += 1
+    result["over_threshold_experiments"] = sorted(over)
+    return result
 
 
 def split_diff_lines() -> int:

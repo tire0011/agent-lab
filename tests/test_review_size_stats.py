@@ -9,6 +9,7 @@ per-file rows into the reason. No network, no git.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import tempfile
 import unittest
@@ -121,63 +122,83 @@ class PreReviewCheckFilesTests(unittest.TestCase):
         self.assertIsNone(check.reason)
 
 
-class PreReviewSizeProbeTests(unittest.TestCase):
-    def test_window_counts_paid_reviews_over_threshold_and_stops(self):
-        db = str(Path(tempfile.mkdtemp(prefix="nexus-1183-probe-")) / "agent.db")
-        conn = sqlite3.connect(db)
-        conn.executescript(
-            """
-            CREATE TABLE experiments (id TEXT PRIMARY KEY, ended_at TEXT,
-                error TEXT, diff_added INTEGER, diff_removed INTEGER);
-            CREATE TABLE experiment_adoptions (experiment_id TEXT, ended_at TEXT, reason TEXT);
-            CREATE TABLE verification_runs (experiment_id TEXT, ended_at TEXT, error TEXT);
-            CREATE TABLE nexus_pr_reviews (experiment_id TEXT, reviewer TEXT,
-                verdict TEXT, created_at TEXT);
-            """
-        )
-        # e1: 250-line diff, reviewed inside the window; e2: 400 lines, reviewed
-        # inside; e3: 400 lines, reviewed before the window; e4: no size, reviewed
-        # inside; e5: unreviewed placeholder (no paid call).
-        rows = [
-            ("e1", "2026-12-20T10:00:00+00:00", None, 200, 50),
-            ("e2", "2026-12-20T10:00:00+00:00", None, 300, 100),
-            ("e3", "2026-12-01T10:00:00+00:00", None, 300, 100),
-            ("e4", "2026-12-20T10:00:00+00:00", None, None, None),
-            ("e5", "2026-12-20T10:00:00+00:00", None, 100, 100),
-            ("e6", "2026-12-21T10:00:00+00:00",
-             "diff_too_large: 574 lines > 300; split the issue", 500, 74),
-        ]
-        conn.executemany(
-            "INSERT INTO experiments (id, ended_at, error, diff_added, diff_removed) "
-            "VALUES (?, ?, ?, ?, ?)", rows)
-        conn.executemany(
-            "INSERT INTO nexus_pr_reviews VALUES (?, 'codex', ?, ?)",
-            [("e1", "approve", "2026-12-20T11:00:00+00:00"),
-             ("e2", "block", "2026-12-20T12:00:00+00:00"),
-             ("e3", "approve", "2026-12-01T11:00:00+00:00"),
-             ("e4", "approve", "2026-12-20T13:00:00+00:00"),
-             ("e5", "unreviewed", "2026-12-20T14:00:00+00:00")])
-        # e6 stops at verification; e7 stops at adoption (same window).
-        conn.execute("INSERT INTO verification_runs VALUES ('e6', '2026-12-21T10:00:00+00:00', ?)",
-                     ("diff_too_large: 574 lines > 300; split the issue",))
-        conn.execute("INSERT INTO experiment_adoptions VALUES ('e7', '2026-12-22T10:00:00+00:00', ?)",
-                     ("diff_too_large: 305 lines > 300; split the issue",))
-        conn.execute("INSERT INTO experiment_adoptions VALUES ('e8', '2026-12-01T10:00:00+00:00', ?)",
-                     ("diff_too_large: 900 lines > 300; split the issue",))
-        conn.commit()
-        conn.close()
+def _ev(exp, ts, event, message="", **extra):
+    return json.dumps({"timestamp": ts, "experiment_id": exp, "event": event,
+                       "message": message, **extra}) + "\n"
 
-        probe = rss.pre_review_size_probe(
-            db, since="2026-12-15T00:00:00+00:00", until="2026-12-25T00:00:00+00:00")
-        self.assertEqual(probe["paid_review_calls"], 3)
-        self.assertEqual(probe["paid_reviews_over_threshold"], 1)
-        self.assertEqual(probe["paid_reviews_unsized"], 1)
-        self.assertEqual(probe["diff_too_large_stops"], 2)
-        # An unbounded window also takes the old review and the old stop in.
-        wide = rss.pre_review_size_probe(db)
-        self.assertEqual(wide["paid_review_calls"], 4)
-        self.assertEqual(wide["paid_reviews_over_threshold"], 2)
-        self.assertEqual(wide["diff_too_large_stops"], 3)
+
+class PreReviewSizeEventsTests(unittest.TestCase):
+    """#1183: counts come from the logged events, read-only."""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix="nexus-1183-"))
+
+    def write(self, name, *lines):
+        (self.dir / name).write_text("".join(lines), encoding="utf-8")
+
+    def test_window_counts_paid_reviews_and_stops(self):
+        ok_big = _ev("e2", "2026-12-24T10:00:00.000Z", "pre_review_size_ok", diff_lines=420)
+        self.write("e1.jsonl",
+                   _ev("e1", "2026-12-24T09:00:00.000Z", "pre_review_size_ok", diff_lines=250),
+                   _ev("e1", "2026-12-24T09:01:00.000Z", "review_started"))
+        # e2: one over-threshold paid review, also present in a copied rotation part.
+        self.write("e2.jsonl", ok_big)
+        self.write("e2-1.jsonl", ok_big)
+        self.write("e3.jsonl",
+                   _ev("e3", "2026-12-24T11:00:00.000Z", "pre_review_size_ok", "check is off"),
+                   _ev("e3", "2026-12-24T12:00:00.000Z", "pre_review_size_stop",
+                       "diff_too_large: 574 lines > 300", diff_lines=574),
+                   _ev("e3", "2026-12-24T13:00:00.000Z", "pre_review_size_stop",
+                       "diff_unmeasured: git failed"),
+                   _ev("e3", "2026-12-24T14:00:00.000Z", "pre_review_diff_too_large",
+                       "diff_too_large: 900 lines > 300", diff_lines=900),
+                   _ev("e3", "2026-12-01T10:00:00.000Z", "pre_review_size_ok", diff_lines=999))
+        # A crash mid-write leaves a torn last line; the rest still counts.
+        self.write("e4.jsonl",
+                   _ev("e4", "2026-12-24T15:00:00.000Z", "pre_review_size_ok", diff_lines=301),
+                   '{"timestamp": "2026-12-24T16:00:00.000Z", "event": "pre_review_size_ok", "diff_')
+        before = {p.name: p.read_bytes() for p in self.dir.iterdir()}
+        args = dict(since="2026-12-23T00:37:21+00:00", until="2026-12-26T00:00:00+00:00")
+        result = rss.pre_review_size_events(self.dir, **args)
+        self.assertEqual(result, {
+            "threshold": 300, "paid_reviews": 4, "paid_reviews_over_threshold": 2,
+            "paid_reviews_unsized": 1, "diff_too_large_stops": 2, "unparsed_lines": 1,
+            "over_threshold_experiments": ["e2", "e4"],
+        })
+        # Run twice: same numbers, log files untouched.
+        self.assertEqual(rss.pre_review_size_events(self.dir, **args), result)
+        self.assertEqual({p.name: p.read_bytes() for p in self.dir.iterdir()}, before)
+        self.assertEqual(rss.pre_review_size_events(self.dir)["paid_reviews_over_threshold"], 3)
+
+    def test_missing_log_dir_is_empty_but_read_errors_and_bad_bounds_raise(self):
+        empty = rss.pre_review_size_events(self.dir / "absent")
+        self.assertEqual((empty["paid_reviews"], empty["diff_too_large_stops"]), (0, 0))
+        with self.assertRaises(ValueError):
+            rss.pre_review_size_events(self.dir, since="yesterday")
+        (self.dir / "broken.jsonl").mkdir()
+        with self.assertRaises(OSError):
+            rss.pre_review_size_events(self.dir)
+
+
+class SizeVsVerdictReadErrorTests(unittest.TestCase):
+    def test_only_missing_tables_read_as_empty(self):
+        db = str(Path(tempfile.mkdtemp(prefix="nexus-1183-db-")) / "agent.db")
+        self.assertEqual(rss.size_vs_verdict(db, 14)["sized"], 0)
+        conn = sqlite3.connect(db)
+        conn.execute("CREATE TABLE experiments (id TEXT)")
+        conn.execute("CREATE TABLE experiment_adoptions (experiment_id TEXT)")
+        conn.commit()
+        with self.assertRaises(sqlite3.OperationalError):
+            rss.size_vs_verdict(conn, 14)  # schema without the columns
+        locker = sqlite3.connect(db)
+        locker.execute("BEGIN EXCLUSIVE")
+        try:
+            with self.assertRaises(sqlite3.OperationalError):
+                rss.size_vs_verdict(sqlite3.connect(db, timeout=0), 14)
+        finally:
+            locker.rollback()
+            locker.close()
+            conn.close()
 
 
 if __name__ == "__main__":
