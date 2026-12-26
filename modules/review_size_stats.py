@@ -14,6 +14,8 @@ back:
 - :func:`size_vs_verdict` groups finished experiments by changed lines and
   reports, per bucket, how many merged, were blocked by the review or ended
   ``needs_review``;
+- :func:`pre_review_size_probe` counts, in a time window, the paid review
+  calls on over-threshold diffs and the ``diff_too_large`` stops (#1183);
 - :func:`split_guard_applies` is the planner-side rule: two review-blocked
   attempts that were both large are not retried a third time but split;
 - :func:`forecast_diff_lines` forecasts an issue's changed lines from the
@@ -224,6 +226,88 @@ def size_vs_verdict(db: Any, days: int = 30, *, now: datetime | None = None) -> 
         })
     return {"days": days, "since": since, "sized": sum(b["count"] for b in buckets),
             "unsized": unsized, "buckets": buckets}
+
+
+def _window_ts(value: Any) -> datetime | None:
+    """*value* as an aware UTC datetime; ``None`` stays ``None`` (#1183)."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        parsed = value
+    else:
+        try:
+            parsed = datetime.fromisoformat(str(value))
+        except ValueError:
+            return None
+    return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed
+
+
+def pre_review_size_probe(
+    db: Any, threshold: int = DEFAULT_SPLIT_DIFF_LINES, *, since: Any = None, until: Any = None,
+) -> dict[str, Any]:
+    """Paid reviews on over-threshold diffs and ``diff_too_large`` stops (#1183).
+
+    The guard's ``pre_review_size_ok`` log event means a paid review started;
+    its durable DB record is the ``nexus_pr_reviews`` row (one per reviewer
+    call, ``unreviewed`` placeholders excluded), joined to the experiment's
+    stored diff size - the same numstat :func:`size_vs_verdict` reads. A
+    ``pre_review_size_stop`` with a ``diff_too_large:`` reason persists as the
+    adoption reason, the experiment error or the verification-run error, so
+    the stops are the distinct experiments behind those rows. *since*/*until*
+    (datetimes or ISO strings, UTC) bound the window half-open; ``None`` is
+    unbounded. Missing tables count as empty. Returns ``paid_review_calls``,
+    ``paid_reviews_over_threshold``, ``paid_reviews_unsized`` and
+    ``diff_too_large_stops`` for the window.
+    """
+    lo, hi = _window_ts(since), _window_ts(until)
+
+    def in_window(ts: Any) -> bool:
+        moment = _window_ts(ts)
+        return moment is not None and (lo is None or moment >= lo) and (hi is None or moment < hi)
+
+    conn, owned = _connect(db)
+    try:
+        conn.row_factory = sqlite3.Row
+
+        def fetch(sql: str, args: tuple[Any, ...] = ()) -> list[sqlite3.Row]:
+            try:
+                return conn.execute(sql, args).fetchall()
+            except sqlite3.OperationalError:
+                return []
+
+        too_large = PRE_REVIEW_TOO_LARGE_PREFIX + "%"
+        stop_rows = []
+        for sql in (
+            "SELECT experiment_id, ended_at FROM experiment_adoptions WHERE reason LIKE ?",
+            "SELECT id AS experiment_id, ended_at FROM experiments WHERE error LIKE ?",
+            "SELECT experiment_id, ended_at FROM verification_runs WHERE error LIKE ?",
+        ):
+            stop_rows.extend(fetch(sql, (too_large,)))
+        stopped = {row["experiment_id"] for row in stop_rows if in_window(row["ended_at"])}
+        calls = over = unsized = 0
+        for row in fetch(
+            "SELECT r.created_at AS created_at, e.diff_added AS diff_added, "
+            "e.diff_removed AS diff_removed FROM nexus_pr_reviews r "
+            "LEFT JOIN experiments e ON e.id = r.experiment_id "
+            "WHERE r.verdict != 'unreviewed'"
+        ):
+            if not in_window(row["created_at"]):
+                continue
+            calls += 1
+            if row["diff_added"] is None or row["diff_removed"] is None:
+                unsized += 1
+            elif int(row["diff_added"]) + int(row["diff_removed"]) > threshold:
+                over += 1
+    finally:
+        if owned:
+            conn.close()
+    return {
+        "threshold": threshold,
+        "paid_review_calls": calls,
+        "paid_reviews_over_threshold": over,
+        "paid_reviews_unsized": unsized,
+        "diff_too_large_stops": len(stopped),
+    }
 
 
 def split_diff_lines() -> int:

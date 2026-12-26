@@ -9,7 +9,10 @@ per-file rows into the reason. No network, no git.
 
 from __future__ import annotations
 
+import sqlite3
+import tempfile
 import unittest
+from pathlib import Path
 
 from modules import review_size_stats as rss
 
@@ -116,6 +119,65 @@ class PreReviewCheckFilesTests(unittest.TestCase):
         )
         self.assertTrue(check.allowed)
         self.assertIsNone(check.reason)
+
+
+class PreReviewSizeProbeTests(unittest.TestCase):
+    def test_window_counts_paid_reviews_over_threshold_and_stops(self):
+        db = str(Path(tempfile.mkdtemp(prefix="nexus-1183-probe-")) / "agent.db")
+        conn = sqlite3.connect(db)
+        conn.executescript(
+            """
+            CREATE TABLE experiments (id TEXT PRIMARY KEY, ended_at TEXT,
+                error TEXT, diff_added INTEGER, diff_removed INTEGER);
+            CREATE TABLE experiment_adoptions (experiment_id TEXT, ended_at TEXT, reason TEXT);
+            CREATE TABLE verification_runs (experiment_id TEXT, ended_at TEXT, error TEXT);
+            CREATE TABLE nexus_pr_reviews (experiment_id TEXT, reviewer TEXT,
+                verdict TEXT, created_at TEXT);
+            """
+        )
+        # e1: 250-line diff, reviewed inside the window; e2: 400 lines, reviewed
+        # inside; e3: 400 lines, reviewed before the window; e4: no size, reviewed
+        # inside; e5: unreviewed placeholder (no paid call).
+        rows = [
+            ("e1", "2026-12-20T10:00:00+00:00", None, 200, 50),
+            ("e2", "2026-12-20T10:00:00+00:00", None, 300, 100),
+            ("e3", "2026-12-01T10:00:00+00:00", None, 300, 100),
+            ("e4", "2026-12-20T10:00:00+00:00", None, None, None),
+            ("e5", "2026-12-20T10:00:00+00:00", None, 100, 100),
+            ("e6", "2026-12-21T10:00:00+00:00",
+             "diff_too_large: 574 lines > 300; split the issue", 500, 74),
+        ]
+        conn.executemany(
+            "INSERT INTO experiments (id, ended_at, error, diff_added, diff_removed) "
+            "VALUES (?, ?, ?, ?, ?)", rows)
+        conn.executemany(
+            "INSERT INTO nexus_pr_reviews VALUES (?, 'codex', ?, ?)",
+            [("e1", "approve", "2026-12-20T11:00:00+00:00"),
+             ("e2", "block", "2026-12-20T12:00:00+00:00"),
+             ("e3", "approve", "2026-12-01T11:00:00+00:00"),
+             ("e4", "approve", "2026-12-20T13:00:00+00:00"),
+             ("e5", "unreviewed", "2026-12-20T14:00:00+00:00")])
+        # e6 stops at verification; e7 stops at adoption (same window).
+        conn.execute("INSERT INTO verification_runs VALUES ('e6', '2026-12-21T10:00:00+00:00', ?)",
+                     ("diff_too_large: 574 lines > 300; split the issue",))
+        conn.execute("INSERT INTO experiment_adoptions VALUES ('e7', '2026-12-22T10:00:00+00:00', ?)",
+                     ("diff_too_large: 305 lines > 300; split the issue",))
+        conn.execute("INSERT INTO experiment_adoptions VALUES ('e8', '2026-12-01T10:00:00+00:00', ?)",
+                     ("diff_too_large: 900 lines > 300; split the issue",))
+        conn.commit()
+        conn.close()
+
+        probe = rss.pre_review_size_probe(
+            db, since="2026-12-15T00:00:00+00:00", until="2026-12-25T00:00:00+00:00")
+        self.assertEqual(probe["paid_review_calls"], 3)
+        self.assertEqual(probe["paid_reviews_over_threshold"], 1)
+        self.assertEqual(probe["paid_reviews_unsized"], 1)
+        self.assertEqual(probe["diff_too_large_stops"], 2)
+        # An unbounded window also takes the old review and the old stop in.
+        wide = rss.pre_review_size_probe(db)
+        self.assertEqual(wide["paid_review_calls"], 4)
+        self.assertEqual(wide["paid_reviews_over_threshold"], 2)
+        self.assertEqual(wide["diff_too_large_stops"], 3)
 
 
 if __name__ == "__main__":
