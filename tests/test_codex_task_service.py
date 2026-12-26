@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock
 
-from modules.codex_worker import CodexResult
+from modules.codex_worker import CodexResult, CodexWorker
 from modules.codex_task_service import (
     STATUS_FAILED,
     STATUS_QUEUED,
@@ -168,6 +168,27 @@ class RunTaskSuccessTests(CodexTaskServiceTestCase):
 
         call_kwargs = self.worker.run.call_args.kwargs
         self.assertNotIn("output_schema", call_kwargs)
+
+    def test_effort_forwarded_to_codex_worker(self):
+        # A spec'd mock satisfies the isinstance(worker, CodexWorker) gate
+        # that real Codex workers satisfy in production.
+        self.service.worker = MagicMock(spec=CodexWorker)
+        self.service.worker.run.return_value = _make_result()
+        task = self.service.create_task(prompt="task", working_dir="/agent")
+
+        self.service.run_task(task.id, effort="low")
+
+        self.assertEqual(self.service.worker.run.call_args.kwargs.get("effort"), "low")
+
+    def test_effort_not_forwarded_to_non_codex_worker(self):
+        # A plain mock stands in for another provider's worker: the Codex-only
+        # kwarg must not reach it.
+        self.worker.run.return_value = _make_result()
+        task = self.service.create_task(prompt="task", working_dir="/agent")
+
+        self.service.run_task(task.id, effort="low")
+
+        self.assertNotIn("effort", self.worker.run.call_args.kwargs)
 
 
 class RunTaskFailureTests(CodexTaskServiceTestCase):

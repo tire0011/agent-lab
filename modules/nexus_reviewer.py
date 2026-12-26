@@ -373,6 +373,8 @@ def _run_codex(prompt: str, worktree_path: str, db_path: str | None = None) -> s
     result = CodexWorker(db_path=db_path).run(
         task=prompt, working_dir=worktree_path, sandbox="read-only",
         timeout_seconds=_AGENT_TIMEOUT_SECONDS, stall_seconds=_AGENT_STALL_SECONDS, phase="review",
+        # Read-only review, not implementation: low reasoning effort (#1283).
+        effort="low",
     )
     if not result.success:
         raise RuntimeError(result.error or "codex review failed")
