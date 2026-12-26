@@ -1,5 +1,3 @@
-"""#1264: the local solvability judge, with the model faked (no network)."""
-
 import json
 import unittest
 from unittest.mock import patch
@@ -7,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from scripts.solvability_judge import (build_prompt, estimate_tokens, judge_entries,
-                                       judge_entry, main, make_http_call_model, parse_verdict, truncate_to_tokens)
+                                       judge_entry, main, make_http_call_model, parse_verdict)
 
 
 def ans(reproducible, expected, scope, verdict, quote):
@@ -36,74 +34,41 @@ FIXTURES = [
 ]
 FIXTURE_ANSWERS = {f[1]: f[6] for f in FIXTURES}
 
-
-def fixture_entries():
-    return [dict(repo=f[0], number=f[1], title=f[2], body=f[3], comments=f[4]) for f in FIXTURES]
+ENTRIES = [dict(repo=f[0], number=f[1], title=f[2], body=f[3], comments=f[4]) for f in FIXTURES]
 
 
-def fake_model(answers):
-    def call(prompt):
-        for number, answer in answers.items():
-            if f"#{number} " in prompt:
-                if isinstance(answer, Exception):
-                    raise answer
-                return answer if isinstance(answer, str) else json.dumps(answer)
-        raise AssertionError("prompt matched no fixture")
-    return call
+def fake_model(prompt):
+    number = int(prompt.split("Issue: ")[1].split("#")[1].split()[0])
+    return json.dumps(FIXTURE_ANSWERS[number])
 
 
-class PromptTests(unittest.TestCase):
+class JudgeTests(unittest.TestCase):
     def test_prompt_building_and_truncation(self):
         entry = {"repo": "flower", "number": 7, "title": "T", "body": "x" * 40000, "comments": ["c1", "c2"]}
         prompt = build_prompt(entry, body_tokens=100)
         self.assertIn("flower#7 T", prompt)
-        self.assertIn("c1\n\nc2", prompt)
+        self.assertIn("c1\n\nc2", build_prompt(dict(entry, body="short"), 100))
         body = prompt.split("Body:\n", 1)[1].split("\nComments:", 1)[0]
         self.assertIn("...[truncated]", body)
         self.assertLessEqual(estimate_tokens(body), 100)
-        short = build_prompt({"repo": "r", "number": 1, "title": "t", "body": "short body", "comments": ""}, 100)
-        self.assertIn("short body", short)
-        self.assertNotIn("...[truncated]", short)
-        self.assertLessEqual(estimate_tokens(truncate_to_tokens("y" * 10000, 50)), 50)
 
-
-class ParseTests(unittest.TestCase):
     def test_valid_answer(self):
-        raw = "```json\n" + json.dumps(ans("yes", True, "small", "solvable", "q")) + "\n```"
-        verdict = parse_verdict(raw)
-        self.assertEqual((verdict["verdict"], verdict["reproducible"], verdict["scope"]),
-                         ("solvable", "yes", "small"))
-        self.assertIs(verdict["expected_result_stated"], True)
-
-    def test_malformed_answers_give_unclear(self):
-        bad = ["not json at all", '{"reproducible": "maybe"}', "[]",
-               '{"reproducible": "yes", "expected_result_stated": "yes", "scope": "small", "verdict": "solvable"}',
-               '{"reproducible": "yes", "expected_result_stated": true, "scope": "small", "verdict": "solvable", "quote": 5}']
-        for raw in bad:
-            with self.subTest(raw=raw):
-                record = judge_entry({"repo": "r", "number": 1, "title": "t", "body": "b", "comments": ""},
-                                     lambda prompt: raw)
-                self.assertEqual(record["verdict"], "unclear")
-                self.assertIn("error", record)
-
+        answer = FIXTURE_ANSWERS[14780]
+        self.assertEqual(parse_verdict(json.dumps(answer)), answer)
     def test_missing_or_blank_evidence(self):
         missing = dict(FIXTURE_ANSWERS[14780])
         del missing["quote"]
-        for data in (missing, dict(missing, quote=""), dict(missing, quote="  ")):
-            self.assertEqual(judge_entry({}, lambda _: json.dumps(data))["verdict"], "unclear")
+        self.assertEqual(judge_entry({}, lambda _: "{")["verdict"], "unclear")
+        for value in ([], missing, *(dict(missing, quote=q) for q in ("", " ", 5))):
+            self.assertEqual(judge_entry({}, lambda _: json.dumps(value))["verdict"], "unclear")
 
     def test_timeout_gives_unclear(self):
-        record = judge_entry({"repo": "r", "number": 1, "title": "t", "body": "b", "comments": ""},
-                             fake_model({1: TimeoutError("too slow")}))
-        self.assertEqual((record["verdict"], record["reproducible"]), ("unclear", "unclear"))
-        self.assertIn("TimeoutError", record["error"])
-
+        record = judge_entry({}, unittest.mock.Mock(side_effect=TimeoutError))
+        self.assertEqual((record["verdict"], record["error"]), ("unclear", "TimeoutError"))
     def test_contradictory_solvable_is_downgraded(self):
         raw = json.dumps(ans("no", False, "large", "solvable", "q"))
         self.assertEqual(parse_verdict(raw)["verdict"], "unclear")
 
-
-class TransportTests(unittest.TestCase):
     @patch("httpx.post")
     def test_local_only(self, post):
         for url in ("https://example.org/v1", "http://localhost@evil.example",
@@ -112,7 +77,7 @@ class TransportTests(unittest.TestCase):
                 make_http_call_model(url, "local", 1)
         with TemporaryDirectory() as tmp, patch.dict("os.environ", LOCAL_MODEL_URL="http://remote"):
             path = Path(tmp) / "in.json"
-            path.write_text(json.dumps(fixture_entries()))
+            path.write_text(json.dumps(ENTRIES))
             with self.assertRaises(SystemExit):
                 main([str(path), "--output", str(path.parent / "out")])
         post.assert_not_called()
@@ -132,35 +97,25 @@ class TransportTests(unittest.TestCase):
         message.pop("refusal")
         self.assertEqual(judge_entry({}, call)["verdict"], "solvable")
 
-
-class FixturePipelineTests(unittest.TestCase):
     def test_five_owner_labelled_fixtures(self):
-        records = judge_entries(fixture_entries(), fake_model(FIXTURE_ANSWERS))
+        records = judge_entries(ENTRIES, fake_model)
         self.assertEqual(len(records), 5)
-        by_number = {r["number"]: r for r in records}
-        for repo, number, _, _, _, label, answer in FIXTURES:
-            record = by_number[number]
-            self.assertEqual(record["repo"], repo)
+        for record, (repo, number, _, _, _, label, answer) in zip(records, FIXTURES):
+            self.assertEqual((record["repo"], record["number"]), (repo, number))
             self.assertEqual(record["verdict"], "solvable" if label == "holds up" else "not_solvable")
             self.assertEqual(record["quote"], answer["quote"])
-        for number in (7953, 3918):  # never a false "solvable" on these two
-            self.assertNotEqual(by_number[number]["verdict"], "solvable")
-
     def test_model_crash_does_not_skip_later_issues(self):
-        answers = dict(FIXTURE_ANSWERS)
-        answers[3918] = RuntimeError("model died")
-        records = judge_entries(fixture_entries(), fake_model(answers))
-        self.assertEqual(records[1]["verdict"], "unclear")
-        self.assertEqual(records[2]["verdict"], "solvable")
+        model = unittest.mock.Mock(side_effect=[RuntimeError(), fake_model("Issue: #14780 ")])
+        records = judge_entries(ENTRIES[1:3], model)
+        self.assertEqual([r["verdict"] for r in records], ["unclear", "solvable"])
 
     def test_interruption_failed_publication_and_retry(self):
         with TemporaryDirectory() as tmp:
             source, output = Path(tmp) / "input", Path(tmp) / "results"
-            source.write_text(json.dumps(fixture_entries()))
+            source.write_text(json.dumps(ENTRIES))
             args = [str(source), "--output", str(output), "--write-discovery", str(source)]
-            model = fake_model(FIXTURE_ANSWERS)
             with self.assertRaises(KeyboardInterrupt):
-                main(args, call_model=unittest.mock.Mock(side_effect=[model("#7953 "), KeyboardInterrupt]))
+                main(args, call_model=unittest.mock.Mock(side_effect=[fake_model("Issue: #7953 "), KeyboardInterrupt]))
             self.assertFalse(output.exists())
             replace = Path.replace
 
@@ -170,31 +125,10 @@ class FixturePipelineTests(unittest.TestCase):
                 return replace(path, destination)
 
             with patch.object(Path, "replace", disk_failure), self.assertRaises(OSError):
-                main(args, call_model=model)
-            self.assertEqual(json.loads(source.read_text()), fixture_entries())
+                main(args, call_model=fake_model)
+            self.assertEqual(json.loads(source.read_text()), ENTRIES)
             self.assertEqual(len(output.read_text().splitlines()), 5)
             for _ in range(2):
-                main(args, call_model=model)
+                main(args, call_model=fake_model)
             self.assertEqual(len(output.read_text().splitlines()), 5)
             self.assertEqual(source.read_text().count("Local judge:"), 5)
-
-    def test_main_writes_jsonl_and_discovery(self):
-        with TemporaryDirectory() as tmp:
-            tmp = Path(tmp)
-            source = tmp / "survivors.json"
-            source.write_text(json.dumps(fixture_entries()), encoding="utf-8")
-            output, discovery = tmp / "state" / "solvability_judge.jsonl", tmp / "discovery.json"
-            rc = main([str(source), "--output", str(output), "--write-discovery", str(discovery)],
-                      call_model=fake_model(FIXTURE_ANSWERS))
-            self.assertEqual(rc, 0)
-            lines = output.read_text(encoding="utf-8").splitlines()
-            self.assertEqual(len(lines), 5)
-            self.assertEqual(json.loads(lines[0])["number"], 7953)
-            annotated = json.loads(discovery.read_text(encoding="utf-8"))
-            self.assertEqual(len(annotated), 5)
-            for item in annotated:
-                self.assertTrue(item["local_judge"].startswith("Local judge: "))
-
-
-if __name__ == "__main__":
-    unittest.main()

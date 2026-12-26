@@ -1,14 +1,6 @@
 #!/usr/bin/env python3
 """Free local-model solvability judge for hold-up survivors (#1264).
-
-Reads a JSON list of survivors (repo, number, title, body, comments) and asks
-the local llama-server (fixed seed, temperature 0, no paid provider) for one
-JSON verdict per issue (reproducible, expected_result_stated, scope, verdict,
-quote). Body/comments are cut to --body-tokens tokens first (bytes/4, #789).
-Latest verdict per issue is saved to state/solvability_judge.jsonl; --write-discovery PATH
-writes an annotated copy of the input with a local_judge line per entry.
-Safety: timeout, refusal or unparseable/contradictory answers record "unclear",
-never "solvable" ("solvable" needs reproducible=yes, scope=small).
+Uses loopback only. Budgets estimate four bytes per token (#789).
 """
 
 import argparse
@@ -17,13 +9,10 @@ import os
 import re
 import statistics
 import tempfile
-import sys
 import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8080/v1"
 DEFAULT_MODEL = "qwen2.5-coder-7b-instruct"
@@ -43,39 +32,30 @@ Answer with exactly one JSON object and nothing else:
 
 
 def estimate_tokens(text: str) -> int:
-    """The bytes/4 token estimate, rounded up: ceil(utf-8 bytes / 4) (#789)."""
     return -(-len(text.encode("utf-8")) // 4)
 
 
 def truncate_to_tokens(text: str, max_tokens: int) -> str:
-    """Cut *text* to at most *max_tokens* estimated tokens, marker included."""
-    budget = max(0, max_tokens * 4 - len(TRUNCATED_MARKER.encode("utf-8")))
+    limit = max(0, max_tokens * 4)
     raw = text.encode("utf-8")
-    if max_tokens < 4:
-        return raw[:max(0, max_tokens * 4)].decode("utf-8", errors="ignore")
-    if len(raw) <= max_tokens * 4:
+    if len(raw) <= limit:
         return text
-    return raw[:budget].decode("utf-8", errors="ignore").rstrip() + TRUNCATED_MARKER
+    marker = TRUNCATED_MARKER if limit >= len(TRUNCATED_MARKER) else ""
+    return raw[:limit - len(marker)].decode("utf-8", errors="ignore") + marker
 
 
 def build_prompt(entry: dict, body_tokens: int = DEFAULT_BODY_TOKENS) -> str:
-    """The judge prompt for one survivor, body and comments truncated first."""
+    body = truncate_to_tokens(str(entry.get("body") or ""), body_tokens)
     comments = entry.get("comments") or ""
     if isinstance(comments, list):
         comments = "\n\n".join(str(c) for c in comments)
     return PROMPT_TEMPLATE.format(
-        repo=entry.get("repo", "?"), number=entry.get("number", "?"), title=entry.get("title") or "",
-        body=truncate_to_tokens(str(entry.get("body") or ""), body_tokens),
-        comments=truncate_to_tokens(str(comments), body_tokens))
+        repo=entry.get("repo"), number=entry.get("number"), title=truncate_to_tokens(entry.get("title") or "", 100),
+        body=body, comments=truncate_to_tokens(str(comments), body_tokens - estimate_tokens(body)))
 
 
 def parse_verdict(text: str) -> dict:
-    """Strictly parse one model answer; ValueError when malformed. A "solvable" verdict contradicting the evidence fields (not reproducible or large scope) is downgraded to "unclear", never upgraded."""
-    cleaned = text.strip()
-    if cleaned.startswith("```"):
-        cleaned = "\n".join(l for l in cleaned.splitlines()
-                            if not l.strip().startswith("```")).strip()
-    data = json.loads(cleaned)
+    data = json.loads(text)
     if not isinstance(data, dict):
         raise ValueError("verdict is not a JSON object")
     for field, allowed in (("reproducible", ("yes", "no", "unclear")),
@@ -88,29 +68,20 @@ def parse_verdict(text: str) -> dict:
     quote = data.get("quote")
     if not isinstance(quote, str) or (data["verdict"] == "solvable" and not quote.strip()):
         raise ValueError(f"bad quote: {quote!r}")
-    verdict = data["verdict"]
-    if verdict == "solvable" and (data["reproducible"] != "yes"
-                                  or not data["expected_result_stated"] or data["scope"] != "small"):
-        verdict = "unclear"
-    return {"reproducible": data["reproducible"],
-            "expected_result_stated": data["expected_result_stated"],
-            "scope": data["scope"], "verdict": verdict, "quote": quote}
+    if data["verdict"] == "solvable" and (
+            data["reproducible"] != "yes" or not data["expected_result_stated"] or data["scope"] != "small"):
+        data["verdict"] = "unclear"
+    return {key: data[key] for key in FALLBACK_VERDICT}
 
 
 def judge_entry(entry: dict, call_model, body_tokens: int = DEFAULT_BODY_TOKENS, clock=time.monotonic) -> dict:
-    """Judge one survivor; any failure records "unclear", never "solvable"."""
     started = clock()
     try:
         verdict = parse_verdict(call_model(build_prompt(entry, body_tokens)))
-        error = None
-    except Exception as exc:  # timeout, refusal, malformed answer
-        verdict, error = dict(FALLBACK_VERDICT), f"{type(exc).__name__}: {exc}"[:300]
-    record = {"repo": entry.get("repo"), "number": entry.get("number"),
-              "title": entry.get("title"), **verdict,
-              "seconds": round(clock() - started, 2)}
-    if error:
-        record["error"] = error
-    return record
+    except Exception as exc:
+        verdict = dict(FALLBACK_VERDICT, error=type(exc).__name__)
+    return {"repo": entry.get("repo"), "number": entry.get("number"), "title": entry.get("title"),
+            **verdict, "seconds": round(clock() - started, 2)}
 
 
 def judge_entries(entries: list, call_model, body_tokens: int = DEFAULT_BODY_TOKENS) -> list:
@@ -118,7 +89,6 @@ def judge_entries(entries: list, call_model, body_tokens: int = DEFAULT_BODY_TOK
 
 
 def make_http_call_model(base_url: str, model: str, timeout: float):
-    """The real caller: one chat completion against the local llama-server."""
     import httpx  # lazy: importing this module never requires network or httpx
 
     match = re.fullmatch(r"http://(?:127[.]0[.]0[.]1|localhost)(:[0-9]{1,5})?(?:/v1)?/?", base_url)
@@ -136,10 +106,7 @@ def make_http_call_model(base_url: str, model: str, timeout: float):
         message = choice["message"]
         if any(part.get("refusal") for part in (payload, choice, message)) or choice.get("finish_reason") not in (None, "stop"):
             raise ValueError("refused or incomplete completion")
-        content = message["content"]
-        if not content or not content.strip():
-            raise ValueError("empty response (refusal?)")
-        return content
+        return message["content"]
     return call
 
 
@@ -156,14 +123,8 @@ def atomic_write(path: Path, text: str) -> None:
 
 
 def write_discovery(path: Path, entries: list, records: list) -> None:
-    """Annotated copy of the input list: each entry gains a local_judge line."""
-    annotated = []
-    for entry, record in zip(entries, records):
-        item = dict(entry)
-        item["local_judge"] = (f"Local judge: verdict={record['verdict']}; reproducible={record['reproducible']}; "
-                               f"scope={record['scope']}; expected_result_stated={record['expected_result_stated']}; "
-                               f"quote={record['quote']!r}")
-        annotated.append(item)
+    annotated = [dict(e, local_judge=f"Local judge: {r['verdict']} {r['quote']!r}")
+                 for e, r in zip(entries, records, strict=True)]
     atomic_write(path, json.dumps(annotated, indent=2) + "\n")
 
 
@@ -182,27 +143,22 @@ def main(argv=None, call_model=None) -> int:
             not isinstance(e, dict) or not isinstance(e.get("repo"), str)
             or not isinstance(e.get("number"), int) for e in entries):
         parser.error("input must be a JSON list of survivor objects")
-    if call_model is None:
-        try:
-            call_model = make_http_call_model(args.base_url, args.model, args.timeout)
-        except ValueError as exc:
-            parser.error(str(exc))
+    try:
+        call_model = call_model or make_http_call_model(args.base_url, args.model, args.timeout)
+    except ValueError as exc:
+        parser.error(str(exc))
     output = Path(args.output)
     if output.resolve() in {Path(p).resolve() for p in (args.input, args.write_discovery) if p}:
         parser.error("JSONL output must be separate from input and discovery")
     previous = output.read_text(encoding="utf-8").splitlines() if output.exists() else []
     latest = {(r["repo"], r["number"]): r for r in map(json.loads, previous)}
     records = judge_entries(entries, call_model, args.body_tokens)
-    for record in records:
-        latest[record["repo"], record["number"]] = record
+    latest.update({(r["repo"], r["number"]): r for r in records})
     atomic_write(output, "".join(json.dumps(r) + "\n" for r in latest.values()))
     if args.write_discovery:
         write_discovery(Path(args.write_discovery), entries, records)
-    counts = {v: sum(1 for r in records if r["verdict"] == v) for v in {r["verdict"] for r in records}}
-    seconds = [r["seconds"] for r in records]
-    median = f"{statistics.median(seconds):.2f}" if seconds else "-"
-    print(f"judged {len(records)} issue(s): {counts}; median seconds per issue: {median}")
-    print(f"verdicts saved to {output}")
+    median = f"{statistics.median(r['seconds'] for r in records):.2f}" if records else "-"
+    print(f"judged {len(records)} issue(s), median seconds per issue: {median}")
     return 0
 
 
