@@ -196,6 +196,7 @@ class CodexWorker:
         timeout_seconds: int = _DEFAULT_TIMEOUT_SECONDS,
         output_schema: dict | None = None,
         skip_git_repo_check: bool = False,
+        effort: str | None = None,
         experiment_logger: Any | None = None,
         phase: str = "codex",
         stall_seconds: float | None = None,
@@ -211,13 +212,16 @@ class CodexWorker:
         timeout_seconds with ``timed_out=True``. output_schema is written to a
         secure temp file for ``--output-schema`` and always removed afterwards.
         skip_git_repo_check is for intentionally non-git scratch directories.
+        effort is the optional reasoning effort passed as ``--effort`` (Codex
+        CLI 0.180.0+), e.g. ``"low"`` for read-only reviews/triage; ``None``
+        leaves the CLI's configured default (used for implementation).
         With stall_seconds the run is progress-watched (#327): stopped only after
         a silent stall, with timeout_seconds as the absolute cap.
         """
         with audit_run(self._db_path, PROVIDER, phase, task) as audit:
 
             try:
-                self._validate(task, working_dir, sandbox)
+                self._validate(task, working_dir, sandbox, effort)
             except WorkerConfigError as exc:
                 if experiment_logger is not None:
                     experiment_logger.error(
@@ -254,7 +258,7 @@ class CodexWorker:
                     with os.fdopen(fd, "w") as f:
                         json.dump(output_schema, f)
 
-                cmd = self._build_command(task, working_dir, sandbox, schema_path, skip_git_repo_check)
+                cmd = self._build_command(task, working_dir, sandbox, schema_path, skip_git_repo_check, effort)
                 cmd = worker_command(cmd)
 
                 if experiment_logger is not None:
@@ -329,8 +333,10 @@ class CodexWorker:
 
     # Validation
 
-    def _validate(self, task: str, working_dir: str, sandbox: str) -> None:
+    def _validate(self, task: str, working_dir: str, sandbox: str, effort: str | None = None) -> None:
         validate_worker_config(task, working_dir, sandbox)
+        if effort is not None and (not isinstance(effort, str) or not effort.strip()):
+            raise WorkerConfigError(f"effort must be a non-empty string, got {effort!r}")
 
     # Command construction (no shell=True, no string composition)
 
@@ -341,6 +347,7 @@ class CodexWorker:
         sandbox: str,
         schema_path: str | None = None,
         skip_git_repo_check: bool = False,
+        effort: str | None = None,
     ) -> list[str]:
         cmd = [
             self.codex_bin,
@@ -354,6 +361,10 @@ class CodexWorker:
             cmd.append("--ephemeral")
         if self.model:
             cmd += ["--model", self.model]
+        if effort:
+            # Dedicated flag (CLI 0.180.0+) replacing the deprecated
+            # "-c model_reasoning_effort=..." override.
+            cmd += ["--effort", effort]
         if skip_git_repo_check:
             cmd.append("--skip-git-repo-check")
         # The CLI rejects `--sandbox` together with `--approve-for-me`, and the
@@ -362,6 +373,11 @@ class CodexWorker:
         # read-only mode writes are blocked outright; danger-full-access uses
         # --dangerously-bypass-approvals-and-sandbox only when explicitly requested.
         if self.offline and sandbox == "workspace-write":
+            # No dedicated `codex exec` flag exists for approval_policy or
+            # sandbox_workspace_write.network_access as of CLI 0.180.0 (verified
+            # against the CLI source: --effort/--web-search/--approvals-reviewer
+            # cover other keys only), so these deprecated -c overrides stay
+            # until the CLI grows dedicated flags (#1283).
             cmd += ["--sandbox", sandbox, "-c", 'approval_policy="never"',
                     "-c", "sandbox_workspace_write.network_access=false"]
         elif sandbox == "workspace-write":
@@ -516,6 +532,11 @@ def _build_cli_parser() -> argparse.ArgumentParser:
         help=f"Timeout in seconds (default: {_DEFAULT_TIMEOUT_SECONDS})",
     )
     parser.add_argument(
+        "--effort",
+        default=None,
+        help="Reasoning effort passed as --effort (Codex CLI 0.180.0+; default: CLI configured)",
+    )
+    parser.add_argument(
         "--db",
         default=None,
         help="SQLite db path for audit logging (default: no logging)",
@@ -541,6 +562,7 @@ def main(argv: list[str] | None = None) -> int:
         working_dir=args.working_dir,
         sandbox=args.sandbox,
         timeout_seconds=args.timeout,
+        effort=args.effort,
     )
 
     if args.json_output:

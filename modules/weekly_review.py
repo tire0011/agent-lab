@@ -211,7 +211,9 @@ def _run_codex(prompt: str, repo_root: str, db_path: str | None = None) -> str:
     # cost (#810); without it the weekly review left no cost trace.
     result = CodexWorker(db_path=db_path).run(
         task=prompt, working_dir=repo_root, sandbox="read-only",
-        timeout_seconds=TIMEOUT_SECONDS, stall_seconds=STALL_SECONDS, phase="weekly_review")
+        timeout_seconds=TIMEOUT_SECONDS, stall_seconds=STALL_SECONDS, phase="weekly_review",
+        # Read-only review, not implementation: low reasoning effort (#1283).
+        effort="low")
     if not result.success:
         raise RuntimeError(result.error or "codex review failed")
     return result.final_message or ""

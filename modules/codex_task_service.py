@@ -282,11 +282,14 @@ class CodexTaskService:
 
     # run_task
 
-    def run_task(self, task_id: str) -> CodexTask:
+    def run_task(self, task_id: str, *, effort: str | None = None) -> CodexTask:
         """Execute *task_id* via the worker for its recorded provider: load (raises
         ``TaskNotFoundError``), atomically transition queued -> running (rejects a
         second start), run, persist the result; any exception persists ``failed``
-        instead of leaving the task ``running``."""
+        instead of leaving the task ``running``. *effort* is forwarded as
+        ``--effort`` only when the task's worker is a ``CodexWorker`` (read-only
+        analysis/triage callers pass ``"low"``, #1283); other providers' workers
+        never receive the Codex-only kwarg."""
         task = self.get_task(task_id)  # raises TaskNotFoundError if missing
 
         started_at = _utcnow_iso()
@@ -304,12 +307,17 @@ class CodexTaskService:
             )
 
         try:
-            result = self._worker_for(task).run(
+            worker = self._worker_for(task)
+            extra: dict[str, Any] = {}
+            if effort is not None and isinstance(worker, CodexWorker):
+                extra["effort"] = effort
+            result = worker.run(
                 task=task.prompt,
                 working_dir=task.working_dir,
                 sandbox=task.sandbox,
                 timeout_seconds=task.timeout_seconds,
                 phase="task",
+                **extra,
             )
         except Exception as exc:  # noqa: BLE001 - must never leave task 'running'
             self._finalize(

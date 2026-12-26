@@ -297,7 +297,11 @@ class NexusDelegationService:
             created = await asyncio.to_thread(
                 service.create_task, prompt, self.repo_root, "read-only", 120, provider
             )
-            finished = await asyncio.to_thread(service.run_task, created.id)
+            # Read-only specialist analysis/triage, not implementation: low
+            # reasoning effort on the Codex path (#1283). Other providers keep
+            # the exact call shape they had before.
+            run_kwargs = {"effort": "low"} if provider == PROVIDER_CODEX else {}
+            finished = await asyncio.to_thread(service.run_task, created.id, **run_kwargs)
             content = (
                 finished.final_message
                 or finished.error

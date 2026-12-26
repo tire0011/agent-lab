@@ -188,6 +188,11 @@ class ValidationTests(unittest.TestCase):
         self.assertFalse(result.success)
         self.assertIn("invalid sandbox", result.error)
 
+    def test_blank_effort_rejected(self):
+        result = self.worker.run("do thing", self.tmp.name, effort="  ")
+        self.assertFalse(result.success)
+        self.assertIn("effort", result.error)
+
     def test_valid_subdir_is_allowed(self):
         subdir = Path(self.tmp.name) / "sub"
         subdir.mkdir()
@@ -393,6 +398,31 @@ class SuccessfulRunTests(unittest.TestCase):
 
         cmd = mock_run.call_args[0][0]
         self.assertIn("--skip-git-repo-check", cmd)
+
+    @patch("subprocess.run")
+    def test_no_effort_flag_by_default(self, mock_run):
+        mock_run.return_value = _completed_proc(stdout=SAMPLE_JSONL)
+        self.worker.run("task", self.tmp.name)
+
+        cmd = mock_run.call_args[0][0]
+        self.assertNotIn("--effort", cmd)
+
+    @patch("subprocess.run")
+    def test_effort_flag_present_when_given(self, mock_run):
+        mock_run.return_value = _completed_proc(stdout=SAMPLE_JSONL)
+        self.worker.run("task", self.tmp.name, effort="low")
+
+        cmd = mock_run.call_args[0][0]
+        idx = cmd.index("--effort")
+        self.assertEqual(cmd[idx + 1], "low")
+        # The task stays a single element after '--'.
+        self.assertEqual(cmd[cmd.index("--") + 1], "task")
+
+    def test_effort_flag_in_build_command(self):
+        cmd = CodexWorker()._build_command("t", "/w", "read-only", effort="low")
+        idx = cmd.index("--effort")
+        self.assertEqual(cmd[idx + 1], "low")
+        self.assertNotIn("--effort", CodexWorker()._build_command("t", "/w", "read-only"))
 
     @patch("subprocess.run")
     def test_schema_file_removed_after_exception(self, mock_run):
