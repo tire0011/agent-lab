@@ -128,18 +128,25 @@ def write_discovery(path: Path, entries: list, records: list) -> None:
     atomic_write(path, json.dumps(annotated, indent=2) + "\n")
 
 
+def valid_issue(record) -> bool:
+    # JSON booleans compare equal to integer keys 0 and 1.
+    return (isinstance(record, dict) and isinstance(record.get("repo"), str)
+            and bool(record["repo"].strip()) and type(record.get("number")) is int)
+
+
 def load_previous(path: Path) -> tuple:
     """Load existing JSONL records, skipping corrupted or invalid lines (#1281)."""
     latest, skipped = {}, 0
-    if path.exists():
-        for line in path.read_text(encoding="utf-8").splitlines():
+    if not path.exists():
+        return latest, skipped
+    with path.open("rb") as previous:
+        for line in previous:
             try:
-                record = json.loads(line)
-            except json.JSONDecodeError:
+                record = json.loads(line.decode("utf-8"))
+            except (ValueError, RecursionError):  # includes UnicodeDecodeError and JSONDecodeError
                 skipped += 1
                 continue
-            if (isinstance(record, dict) and isinstance(record.get("repo"), str)
-                    and isinstance(record.get("number"), int)):
+            if valid_issue(record):
                 latest[(record["repo"], record["number"])] = record
             else:
                 skipped += 1
@@ -157,9 +164,7 @@ def main(argv=None, call_model=None) -> int:
     parser.add_argument("--write-discovery", metavar="PATH", help="write an annotated copy of the input list to PATH")
     args = parser.parse_args(argv)
     entries = json.loads(Path(args.input).read_text(encoding="utf-8"))
-    if not isinstance(entries, list) or any(
-            not isinstance(e, dict) or not isinstance(e.get("repo"), str)
-            or not isinstance(e.get("number"), int) for e in entries):
+    if not isinstance(entries, list) or any(not valid_issue(e) for e in entries):
         parser.error("input must be a JSON list of survivor objects")
     try:
         call_model = call_model or make_http_call_model(args.base_url, args.model, args.timeout)
