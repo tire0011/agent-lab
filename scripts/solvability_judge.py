@@ -157,7 +157,8 @@ def load_previous(path: Path) -> tuple:
 
 def main(argv=None, call_model=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("input", help="JSON list of hold-up survivors")
+    parser.add_argument("input", help="JSON list of hold-up survivors, each with a non-blank"
+                                      " repo string and an integer number (#1286)")
     parser.add_argument("--output", default=str(ROOT / "state" / "solvability_judge.jsonl"))
     parser.add_argument("--base-url", default=os.getenv("LOCAL_MODEL_URL") or DEFAULT_BASE_URL)
     parser.add_argument("--model", default=os.getenv("LOCAL_MODEL_NAME") or DEFAULT_MODEL)
@@ -186,7 +187,15 @@ def main(argv=None, call_model=None) -> int:
     latest.update({(r["repo"], r["number"]): r for r in records})
     if skipped:
         # Keep the raw skipped lines inspectable after atomic_write rewrites the output (#1286).
-        atomic_write(quarantine, (quarantine.read_bytes() if quarantine.exists() else b"") + b"".join(skipped))
+        # A run that crashed after this write but before rewriting the output skips the same
+        # lines again on retry, so an exact tail batch is not appended twice; a newline
+        # separator keeps an unterminated previous batch from merging with the new lines.
+        existing = quarantine.read_bytes() if quarantine.exists() else b""
+        batch = b"".join(skipped)
+        if existing != batch and not existing.endswith(b"\n" + batch):
+            if existing and not existing.endswith(b"\n"):
+                existing += b"\n"
+            atomic_write(quarantine, existing + batch)
         print(f"skipped {len(skipped)} corrupted or invalid existing line(s) in {output}; "
               f"raw lines preserved in {quarantine}")
     atomic_write(output, "".join(json.dumps(r) + "\n" for r in latest.values()))

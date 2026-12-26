@@ -246,6 +246,76 @@ class JudgeTests(unittest.TestCase):
                 main(args, call_model=fake_model)
             self.assertEqual(quarantine.read_bytes(), b"{broken\n" + b'{"repo":7,"number":1}\n')
 
+    def test_quarantine_separates_unterminated_first_batch(self):
+        # Regression: without a newline separator an unterminated first batch merges with the
+        # next run's skipped lines into one unreadable record (review of #1281, issue #1286).
+        with TemporaryDirectory() as tmp:
+            source, output = Path(tmp) / "input", Path(tmp) / "results"
+            quarantine = Path(f"{output}.quarantine")
+            source.write_text(json.dumps(ENTRIES[1:]))
+            args = [str(source), "--output", str(output)]
+            output.write_bytes(b"{broken")  # unterminated corrupted tail
+            with patch("sys.stdout", new_callable=io.StringIO):
+                main(args, call_model=fake_model)
+            self.assertEqual(quarantine.read_bytes(), b"{broken")
+            output.write_bytes(b'{"repo":7,"number":1}\n')
+            with patch("sys.stdout", new_callable=io.StringIO):
+                main(args, call_model=fake_model)
+            self.assertEqual(quarantine.read_bytes(), b'{broken\n{"repo":7,"number":1}\n')
+
+    def test_quarantine_halfway_crash_retry_does_not_duplicate(self):
+        # A crash after the quarantine write but before the output rewrite leaves the corrupted
+        # lines in the output, so the retry skips them again; the raw lines must not be
+        # appended twice, and a clean re-run must not touch the quarantine at all.
+        with TemporaryDirectory() as tmp:
+            source, output = Path(tmp) / "input", Path(tmp) / "results"
+            quarantine = Path(f"{output}.quarantine")
+            source.write_text(json.dumps(ENTRIES[1:]))
+            args = [str(source), "--output", str(output)]
+            replace = Path.replace
+
+            def crash_output_publish(path, destination):
+                if destination == output:
+                    raise OSError("disk full")
+                return replace(path, destination)
+
+            output.write_bytes(b"{first\n")
+            with patch.object(Path, "replace", crash_output_publish), self.assertRaises(OSError):
+                main(args, call_model=fake_model)
+            self.assertEqual(quarantine.read_bytes(), b"{first\n")
+            self.assertEqual(output.read_bytes(), b"{first\n")
+            output.write_bytes(b"{second")  # unterminated batch on top of existing quarantine
+            with patch.object(Path, "replace", crash_output_publish), self.assertRaises(OSError):
+                main(args, call_model=fake_model)
+            self.assertEqual(quarantine.read_bytes(), b"{first\n{second")
+            main(args, call_model=fake_model)  # retry after the halfway crash
+            self.assertEqual(quarantine.read_bytes(), b"{first\n{second")
+            self.assertEqual(len(output.read_text().splitlines()), 4)
+            main(args, call_model=fake_model)  # clean re-run changes nothing
+            self.assertEqual(quarantine.read_bytes(), b"{first\n{second")
+            self.assertEqual(len(output.read_text().splitlines()), 4)
+
+    def test_quarantine_publish_crash_leaves_no_partial_state(self):
+        # An interrupted or failed quarantine write must leave the output untouched (the
+        # corrupted lines are still there to retry) and leave no temp files behind.
+        with TemporaryDirectory() as tmp:
+            source, output = Path(tmp) / "input", Path(tmp) / "results"
+            quarantine = Path(f"{output}.quarantine")
+            source.write_text(json.dumps(ENTRIES[1:]))
+            args = [str(source), "--output", str(output)]
+            original = b"{broken\n"
+            output.write_bytes(original)
+            for failure in (OSError("disk full"), KeyboardInterrupt()):
+                with patch.object(Path, "replace", side_effect=failure), \
+                        self.assertRaises(type(failure)):
+                    main(args, call_model=fake_model)
+                self.assertEqual(output.read_bytes(), original)
+                self.assertFalse(quarantine.exists())
+                self.assertEqual(set(Path(tmp).iterdir()), {source, output})
+            main(args, call_model=fake_model)  # retry succeeds without duplication
+            self.assertEqual(quarantine.read_bytes(), original)
+            self.assertEqual(len(output.read_text().splitlines()), 4)
+
     def test_quarantine_colliding_with_output_is_rejected(self):
         with TemporaryDirectory() as tmp:
             source, output = Path(tmp) / "input", Path(tmp) / "results"
