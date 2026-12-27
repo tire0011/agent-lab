@@ -9,6 +9,7 @@ per-file rows into the reason. No network, no git.
 
 from __future__ import annotations
 
+import sqlite3
 import unittest
 
 from modules import review_size_stats as rss
@@ -116,6 +117,64 @@ class PreReviewCheckFilesTests(unittest.TestCase):
         )
         self.assertTrue(check.allowed)
         self.assertIsNone(check.reason)
+
+
+class PaidReviewsBySizeTests(unittest.TestCase):
+    """#1308: paid_reviews_by_size reads the experiment_logs size events."""
+
+    def setUp(self):
+        self.conn = sqlite3.connect(":memory:")
+        self.conn.execute(
+            "CREATE TABLE experiment_logs (experiment_id TEXT, timestamp TEXT, "
+            "event TEXT, diff_lines INTEGER)"
+        )
+        self.conn.executemany(
+            "INSERT INTO experiment_logs VALUES (?, ?, ?, ?)",
+            [
+                ("e1", "2026-01-05T10:00:00+00:00", "pre_review_size_ok", 120),
+                ("e2", "2026-01-05T11:00:00+00:00", "pre_review_size_ok", 340),
+                ("e3", "2026-01-05T12:00:00+00:00", "pre_review_size_stop", 410),
+                ("e4", "2026-01-04T23:59:59+00:00", "pre_review_size_ok", 500),
+                ("e5", "2026-01-06T00:00:00+00:00", "pre_review_size_ok", 500),
+                ("e6", "2026-01-05T13:00:00+00:00", "pre_review_size_ok", None),
+                ("e3", "2026-01-05T13:10:00+00:00", "pre_review_size_stop", None),
+                ("e3", "2026-01-05T13:20:00+00:00", "pre_review_size_stop", "bad"),
+                ("e7", "2026-01-05T14:00:00+00:00", "review_completed", 999),
+            ],
+        )
+        self.conn.commit()
+
+    def tearDown(self):
+        self.conn.close()
+
+    def test_counts_and_half_open_window(self):
+        result = rss.paid_reviews_by_size(
+            self.conn, "2026-01-05T00:00:00+00:00", "2026-01-06T00:00:00+00:00",
+        )
+        self.assertEqual(result, {"paid_reviews_over": 1, "paid_reviews_under": 1,
+                                  "size_stops": 3, "experiments": 4, "unparsed": 3})
+        # since inclusive, until exclusive: e1 at since counts, e2 at until does not
+        result = rss.paid_reviews_by_size(
+            self.conn, "2026-01-05T10:00:00+00:00", "2026-01-05T11:00:00+00:00",
+        )
+        self.assertEqual(result["paid_reviews_under"], 1)
+        self.assertEqual(result["paid_reviews_over"], 0)
+        self.assertEqual(result["experiments"], 1)
+
+    def test_retry_after_interrupted_read(self):
+        def interrupt(cursor, row):
+            if row[0] == "e2":
+                raise sqlite3.OperationalError("interrupted")
+            return row
+
+        self.conn.row_factory = interrupt
+        with self.assertRaisesRegex(sqlite3.OperationalError, "interrupted"):
+            rss.paid_reviews_by_size(self.conn, None, None)
+        self.conn.row_factory = None
+        for _ in range(2):
+            result = rss.paid_reviews_by_size(self.conn, None, None, threshold=340)
+            self.assertEqual(result, {"paid_reviews_over": 2, "paid_reviews_under": 2,
+                                      "size_stops": 3, "experiments": 6, "unparsed": 3})
 
 
 if __name__ == "__main__":
