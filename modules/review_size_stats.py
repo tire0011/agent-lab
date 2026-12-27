@@ -226,6 +226,55 @@ def size_vs_verdict(db: Any, days: int = 30, *, now: datetime | None = None) -> 
             "unsized": unsized, "buckets": buckets}
 
 
+def paid_reviews_by_size(
+    conn: sqlite3.Connection, since: Any, until: Any, threshold: int = 300,
+) -> dict[str, int]:
+    """Count ``pre_review_size_ok``/``pre_review_size_stop`` logs in [since, until) (#1308).
+
+    Reads ``experiment_logs`` rows in the half-open window; *since*/*until*
+    are ISO strings or datetimes, ``None`` unbounded. Ok events count as
+    ``over``/``under`` by ``diff_lines`` vs *threshold*; unparseable line
+    counts go to ``unparsed``, never guessed. ``experiments`` counts distinct
+    experiment ids. A missing table reads as zeros.
+    """
+    def bound(value: Any) -> str | None:
+        if value is None:
+            return None
+        return value.isoformat() if isinstance(value, datetime) else str(value)
+
+    lo, hi = bound(since), bound(until)
+    result = {"paid_reviews_over": 0, "paid_reviews_under": 0,
+              "size_stops": 0, "experiments": 0, "unparsed": 0}
+    sql = ("SELECT experiment_id, event, diff_lines FROM experiment_logs "
+           "WHERE event IN ('pre_review_size_ok', 'pre_review_size_stop')")
+    args: list[Any] = []
+    if lo is not None:
+        sql += " AND timestamp >= ?"
+        args.append(lo)
+    if hi is not None:
+        sql += " AND timestamp < ?"
+        args.append(hi)
+    try:
+        rows = conn.execute(sql, args).fetchall()
+    except sqlite3.OperationalError:
+        return result
+    experiments: set[str] = set()
+    for experiment_id, event, diff_lines in rows:
+        if experiment_id is not None:
+            experiments.add(str(experiment_id))
+        if event == "pre_review_size_stop":
+            result["size_stops"] += 1
+            continue
+        try:
+            lines = int(diff_lines)
+        except (TypeError, ValueError):
+            result["unparsed"] += 1
+            continue
+        result["paid_reviews_over" if lines > threshold else "paid_reviews_under"] += 1
+    result["experiments"] = len(experiments)
+    return result
+
+
 def split_diff_lines() -> int:
     raw = os.environ.get(SPLIT_DIFF_LINES_ENV, "").strip()
     try:
