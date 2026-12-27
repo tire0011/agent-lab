@@ -222,7 +222,7 @@ class GuardedDriftRunTests(unittest.TestCase):
             return Process()
 
         with patch("modules.timing_check.subprocess.Popen", side_effect=popen):
-            self.assertEqual(self._guarded(), "error")
+            self.assertEqual(self._guarded(), "error: canary_missing")
 
     def test_callback_failure_and_interrupt_close_the_child_on_the_guarded_path(self) -> None:
         self._write(PASSING)
@@ -246,7 +246,10 @@ class GuardedDriftRunTests(unittest.TestCase):
                 raise RuntimeError("observer failed")
 
         with patch("modules.timing_check.subprocess.Popen", side_effect=popen):
-            self.assertEqual(self._guarded(on_process=callback), "error")
+            self.assertEqual(
+                self._guarded(on_process=callback),
+                "error: exception RuntimeError: observer failed",
+            )
         self.assertIsNotNone(events[0].poll())
         self.assertIsNone(events[-1])
 

@@ -69,7 +69,9 @@ def test_callback_failure_and_keyboard_interrupt_close_child(tmp_path: Path, int
         with pytest.raises(KeyboardInterrupt):
             run_timing_check(tmp_path, ["anything.py"], on_process=callback)
     else:
-        assert run_timing_check(tmp_path, ["anything.py"], on_process=callback) == "error"
+        assert run_timing_check(tmp_path, ["anything.py"], on_process=callback) == (
+            "error: exception RuntimeError: observer failed"
+        )
     child = events[0]
     assert child.poll() is not None
     assert events[-1] is None

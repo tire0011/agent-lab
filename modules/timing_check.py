@@ -15,6 +15,7 @@ import xml.etree.ElementTree as ElementTree
 from pathlib import Path, PurePosixPath
 from typing import Callable, Iterable
 
+from modules.redaction import redact_outbound
 from modules.verification_runner import HungTest, WatchdogConfig, run_verification_test_monitored
 from modules.verification_env import CLOCK_DRIFT_ENV, build_verification_test_env
 
@@ -239,6 +240,36 @@ def _failed_ids(output: str) -> list[str]:
     headers = list(_SUMMARY_HEADER.finditer(output))
     summary = output[headers[-1].end():] if headers else output
     return list(dict.fromkeys(_FAILED_TEST.findall(summary)))
+
+
+def _output_tail(output: str, lines: int = 5, cap: int = 600) -> str:
+    """The last *lines* non-empty output lines, redacted and capped (#1305)."""
+    kept = [line for line in output.splitlines() if line.strip()][-lines:]
+    return redact_outbound(" | ".join(kept))[:cap]
+
+
+# The reason codes a fail-closed check can carry (#1305), so "timing check
+# failed closed: error" is diagnosable and host faults can be told apart from
+# experiment faults. The ``error`` prefix stays: flagged_tests, _probe_status,
+# reverify's allowed prefixes and the gate self-repair matching keep working.
+_ERROR_KIND = re.compile(
+    r"^error: (no_failed_ids|pytest_exit|canary_missing|exception|observer)(?: rc=(-?\d+))?"
+)
+
+
+def error_kind(result: str) -> tuple[str, int | None] | None:
+    """The ``(reason code, rc)`` of a fail-closed ``error: ...`` result (#1305).
+
+    None for ``ok``, a ``timing_sensitive: ...`` verdict, or any string that
+    carries no known reason code, so callers fail open on what they do not
+    recognize. *rc* is the pytest exit code for ``pytest_exit`` (negative when
+    the child was killed by a signal) and ``no_failed_ids``.
+    """
+    match = _ERROR_KIND.match(result or "")
+    if match is None:
+        return None
+    rc = int(match.group(2)) if match.group(2) is not None else None
+    return match.group(1), rc
 
 
 def drift_env(drift_ms: int | float = 50) -> dict[str, str]:
@@ -644,14 +675,25 @@ def _run_timing_check_env(
             result = "ok"
         elif returncode == 1:
             failed = _failed_ids(output or "")
-            result = f"{TIMING_SENSITIVE_PREFIX}{', '.join(failed)}" if failed else "error"
+            result = (
+                f"{TIMING_SENSITIVE_PREFIX}{', '.join(failed)}"
+                if failed else "error: no_failed_ids rc=1"
+            )
+        else:
+            # 2 = usage or collection error, 4 = usage error, 5 = nothing
+            # collected, negative = killed by a signal: no test verdict.
+            result = f"error: pytest_exit rc={returncode}"
+            if returncode in (2, 4, 5):
+                tail = _output_tail(output or "")
+                if tail:
+                    result = f"{result} output: {tail}"
         if require_active_drift and result == "ok":
             # A zero exit status alone proves nothing: a flagged test skipped
             # during setup never runs the canary. Every selected id must show
             # a successful call with completed canary checks in the report.
             unverified = _canary_unverified(canary_report, test_list)
             if unverified is None:
-                result = "error"
+                result = "error: canary_missing"
             elif unverified:
                 result = f"{TIMING_SENSITIVE_PREFIX}{', '.join(unverified)}"
         if tails is not None and returncode != 0 and report.is_file():
@@ -661,8 +703,8 @@ def _run_timing_check_env(
                 pass  # tails are diagnostics; the verdict does not depend on them
     except HungTest:
         raise
-    except Exception:  # spawning, observers, and malformed process results are check errors
-        result = "error"
+    except Exception as exc:  # spawning, observers, and malformed process results are check errors
+        result = f"error: exception {type(exc).__name__}: {redact_outbound(str(exc))[:120]}"
     finally:
         if proc is not None:
             _stop(proc)
@@ -670,7 +712,8 @@ def _run_timing_check_env(
             try:
                 on_process(None)
             except Exception:
-                result = "error"
+                if not result.startswith("error"):
+                    result = "error: observer"
         report_dir.cleanup()
     return result
 

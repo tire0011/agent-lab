@@ -154,7 +154,18 @@ def _run(issue_text: str, worktree: Path, started: float, budget: float) -> Pref
     result = timing_check.run_timing_check(
         worktree, tests, drift_ms=0, on_process=observe, tails=tails
     )
-    if timed_out.is_set() or result == "error":
+    if timed_out.is_set():
+        return PreflightResult("skipped")
+    kind = timing_check.error_kind(result)
+    if kind is not None:
+        # #1305: a host fault (collection or usage error, nothing collected, a
+        # crashed check) blocks the paid start the same way tests failing
+        # without drift do - the block holds only while main and the issue
+        # text are unchanged, so a recovered host or a new main re-opens it.
+        # Any other no-verdict result keeps failing open, as before.
+        code, rc = kind
+        if code == "exception" or (code == "pytest_exit" and rc in (2, 4, 5)):
+            return PreflightResult("blocked")
         return PreflightResult("skipped")
     failing = sorted(set(timing_check.flagged_tests(result)))
     if failing:

@@ -791,7 +791,16 @@ class VerificationMixin:
             error = self._triage_timing_failures(
                 experiment_id, worktree_path, tails, sorted(paths), error, elog,
             )
-        elog.warning("verifying", "timing_check_failed_closed", error, tails=tails)
+        # #1305: the reason code as its own field, so a fail-closed run is
+        # diagnosable from the event alone. Host-fault kinds (pytest_exit with
+        # rc 2/4/5, exception) are marked as host blockers by the gate
+        # preflight, which fails the paid start closed on the same main SHA -
+        # the treatment a fails_without_drift verdict gets via its drift-0 run.
+        kind = timing_check_module.error_kind(result)
+        elog.warning(
+            "verifying", "timing_check_failed_closed", error, tails=tails,
+            **({"error_kind": kind[0]} if kind is not None else {}),
+        )
         return STATUS_NEEDS_REVIEW, error
 
     def _triage_timing_failures(
