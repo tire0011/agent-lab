@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import unittest
 import zipfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -257,6 +258,12 @@ class InitiativeTests(unittest.TestCase):
         for tick in range(5):
             self.svc._external_step(f"t{tick}")
         self.assertEqual(len(self.created), 3)
+        # Late searches of yesterday do not use up today's.
+        self.svc._conn.execute(
+            "UPDATE nexus_initiative_log SET created_at = ? WHERE decision = 'external_search'",
+            ((datetime.now(timezone.utc) - timedelta(days=1)).replace(hour=23, minute=59).isoformat(),))
+        self.svc._external_step("next day")
+        self.assertEqual(len(self.created), 4)
 
     def test_a_released_one_runs_and_waits_with_the_result(self):
         self.fx.controller = SimpleNamespace(handle_issue=lambda *a, **k: self.fail("controller must not run"))
