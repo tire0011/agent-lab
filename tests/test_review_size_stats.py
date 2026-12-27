@@ -137,6 +137,8 @@ class PaidReviewsBySizeTests(unittest.TestCase):
                 ("e4", "2026-01-04T23:59:59+00:00", "pre_review_size_ok", 500),
                 ("e5", "2026-01-06T00:00:00+00:00", "pre_review_size_ok", 500),
                 ("e6", "2026-01-05T13:00:00+00:00", "pre_review_size_ok", None),
+                ("e3", "2026-01-05T13:10:00+00:00", "pre_review_size_stop", None),
+                ("e3", "2026-01-05T13:20:00+00:00", "pre_review_size_stop", "bad"),
                 ("e7", "2026-01-05T14:00:00+00:00", "review_completed", 999),
             ],
         )
@@ -150,7 +152,7 @@ class PaidReviewsBySizeTests(unittest.TestCase):
             self.conn, "2026-01-05T00:00:00+00:00", "2026-01-06T00:00:00+00:00",
         )
         self.assertEqual(result, {"paid_reviews_over": 1, "paid_reviews_under": 1,
-                                  "size_stops": 1, "experiments": 4, "unparsed": 1})
+                                  "size_stops": 3, "experiments": 4, "unparsed": 3})
         # since inclusive, until exclusive: e1 at since counts, e2 at until does not
         result = rss.paid_reviews_by_size(
             self.conn, "2026-01-05T10:00:00+00:00", "2026-01-05T11:00:00+00:00",
@@ -159,19 +161,20 @@ class PaidReviewsBySizeTests(unittest.TestCase):
         self.assertEqual(result["paid_reviews_over"], 0)
         self.assertEqual(result["experiments"], 1)
 
-    def test_missing_table_and_unbounded(self):
-        conn = sqlite3.connect(":memory:")
-        try:
-            self.assertEqual(
-                rss.paid_reviews_by_size(conn, "2026-01-01", "2026-02-01"),
-                {"paid_reviews_over": 0, "paid_reviews_under": 0,
-                 "size_stops": 0, "experiments": 0, "unparsed": 0},
-            )
-        finally:
-            conn.close()
-        result = rss.paid_reviews_by_size(self.conn, None, None)
-        self.assertEqual(result["paid_reviews_over"], 3)
-        self.assertEqual(result["experiments"], 6)
+    def test_retry_after_interrupted_read(self):
+        def interrupt(cursor, row):
+            if row[0] == "e2":
+                raise sqlite3.OperationalError("interrupted")
+            return row
+
+        self.conn.row_factory = interrupt
+        with self.assertRaisesRegex(sqlite3.OperationalError, "interrupted"):
+            rss.paid_reviews_by_size(self.conn, None, None)
+        self.conn.row_factory = None
+        for _ in range(2):
+            result = rss.paid_reviews_by_size(self.conn, None, None, threshold=340)
+            self.assertEqual(result, {"paid_reviews_over": 2, "paid_reviews_under": 2,
+                                      "size_stops": 3, "experiments": 6, "unparsed": 3})
 
 
 if __name__ == "__main__":

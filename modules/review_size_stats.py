@@ -255,8 +255,10 @@ def paid_reviews_by_size(
         sql += " AND timestamp < ?"
         args.append(hi)
     try:
-        rows = conn.execute(sql, args).fetchall()
-    except sqlite3.OperationalError:
+        rows = conn.execute(sql, args)
+    except sqlite3.OperationalError as exc:
+        if str(exc) != "no such table: experiment_logs":
+            raise
         return result
     experiments: set[str] = set()
     for experiment_id, event, diff_lines in rows:
@@ -264,13 +266,15 @@ def paid_reviews_by_size(
             experiments.add(str(experiment_id))
         if event == "pre_review_size_stop":
             result["size_stops"] += 1
-            continue
         try:
-            lines = int(diff_lines)
-        except (TypeError, ValueError):
+            lines = int(str(diff_lines))
+            if lines < 0:
+                raise ValueError
+        except ValueError:
             result["unparsed"] += 1
             continue
-        result["paid_reviews_over" if lines > threshold else "paid_reviews_under"] += 1
+        if event == "pre_review_size_ok":
+            result["paid_reviews_over" if lines > threshold else "paid_reviews_under"] += 1
     result["experiments"] = len(experiments)
     return result
 
