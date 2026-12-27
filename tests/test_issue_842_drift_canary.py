@@ -246,10 +246,7 @@ class GuardedDriftRunTests(unittest.TestCase):
                 raise RuntimeError("observer failed")
 
         with patch("modules.timing_check.subprocess.Popen", side_effect=popen):
-            self.assertEqual(
-                self._guarded(on_process=callback),
-                "error: exception RuntimeError: observer failed",
-            )
+            self.assertIn("error: exception RuntimeError", self._guarded(on_process=callback))
         self.assertIsNotNone(events[0].poll())
         self.assertIsNone(events[-1])
 

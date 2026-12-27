@@ -730,11 +730,8 @@ class VerificationMixin:
         except (KeyboardInterrupt, SystemExit) as exc:
             result, control = f"error: interrupted ({type(exc).__name__})", None
         except Exception as exc:  # noqa: BLE001 - a crashed check is no verdict
-            # #1305: the same reason code as a check-internal exception, so the
-            # host-blocker marking recognizes a crash outside the check too.
-            result, control = (
-                f"error: exception {type(exc).__name__}: {redact_outbound(str(exc))[:120]}", None,
-            )
+            control = None
+            result = f"error: exception {type(exc).__name__}: {redact_outbound(str(exc))[:120]}"
 
         if result == "ok":
             elog.info("verifying", "timing_check_passed", "Slow-machine check passed")
@@ -797,24 +794,13 @@ class VerificationMixin:
             error = self._triage_timing_failures(
                 experiment_id, worktree_path, tails, sorted(paths), error, elog,
             )
-        # #1305: the reason code as its own field, so a fail-closed run is
-        # diagnosable from the event alone. Host-fault kinds (pytest_exit with
-        # rc 2/4/5, exception) are marked as host blockers in the initiative's
-        # retry selection, which parks the issue until main moves, and in the
-        # gate preflight - the treatment a fails_without_drift verdict gets
-        # via its drift-0 run.
-        kind = timing_check_module.error_kind(result)
-        if kind and (kind[0] == "exception" or (kind[0] == "pytest_exit" and kind[1] in (2, 4, 5))):
+        if timing_check_module.host_fault(result):
+            # Retry selection holds the issue while main is at this commit (#1305).
             from modules.gate_preflight import main_sha
 
-            # The experiment base can be an issue branch. Persist main with the
-            # verdict so retry selection does not depend on a separate log write.
-            sha = main_sha(self.repo_root)
-            error += f"\nmain_sha={sha or 'unknown'}"
-        elog.warning(
-            "verifying", "timing_check_failed_closed", error, tails=tails,
-            **({"error_kind": kind[0]} if kind is not None else {}),
-        )
+            error += f"\nmain_sha={main_sha(self.repo_root) or 'unknown'}"
+        elog.warning("verifying", "timing_check_failed_closed", error, tails=tails,
+                     error_kind=timing_check_module.error_kind(result))
         return STATUS_NEEDS_REVIEW, error
 
     def _triage_timing_failures(

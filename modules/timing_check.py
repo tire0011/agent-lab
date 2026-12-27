@@ -138,9 +138,9 @@ def control_check(
 
     A test that also fails without drift is not shown to be timing-sensitive -
     it fails on this host anyway (a missing test dependency, host state), for
-    instance when the normal run that passed was GitHub CI. Returns a coded error string or
-    None for an unrecognized verdict. *tails* receives the control run's
-    failure tails, as in ``run_timing_check``.
+    instance when the normal run that passed was GitHub CI. Returns None when
+    the control run gives no verdict, or its reason-coded error (#1305).
+    *tails* receives its failure tails, as in ``run_timing_check``.
     """
     tests = list(flagged)
     # Drift 0 keeps the fixture installed but adds nothing, so the clocks are real.
@@ -244,34 +244,20 @@ def _failed_ids(output: str) -> list[str]:
     return list(dict.fromkeys(_FAILED_TEST.findall(summary)))
 
 
-def _output_tail(output: str, lines: int = 5, cap: int = 600) -> str:
-    """The last *lines* non-empty output lines, redacted and capped (#1305)."""
-    kept = [line for line in output.splitlines() if line.strip()][-lines:]
-    return redact_outbound(" | ".join(kept))[:cap]
+# Reason codes of a fail-closed check (#1305). Host faults cannot be fixed by a
+# paid retry on the same main: collection/usage error, nothing collected, crash.
+_ERROR_KIND = re.compile(r"error: (no_failed_ids|pytest_exit|canary_missing|exception|observer)\b")
+_HOST_FAULT = re.compile(r"error: (?:pytest_exit rc=[245]\b|exception )")
 
 
-# The reason codes a fail-closed check can carry (#1305), so "timing check
-# failed closed: error" is diagnosable and host faults can be told apart from
-# experiment faults. The ``error`` prefix stays: flagged_tests, _probe_status,
-# reverify's allowed prefixes and the gate self-repair matching keep working.
-_ERROR_KIND = re.compile(
-    r"^error: (no_failed_ids|pytest_exit|canary_missing|exception|observer)(?: rc=(-?\d+))?"
-)
+def error_kind(result: str) -> str | None:
+    """The reason code of an ``error: ...`` result, None without a known one."""
+    match = _ERROR_KIND.match(result)
+    return match[1] if match else None
 
 
-def error_kind(result: str) -> tuple[str, int | None] | None:
-    """The ``(reason code, rc)`` of a fail-closed ``error: ...`` result (#1305).
-
-    None for ``ok``, a ``timing_sensitive: ...`` verdict, or any string that
-    carries no known reason code, so callers fail open on what they do not
-    recognize. *rc* is the pytest exit code for ``pytest_exit`` (negative when
-    the child was killed by a signal) and ``no_failed_ids``.
-    """
-    match = _ERROR_KIND.match(result or "")
-    if match is None:
-        return None
-    rc = int(match.group(2)) if match.group(2) is not None else None
-    return match.group(1), rc
+def host_fault(result: str) -> bool:
+    return _HOST_FAULT.match(result) is not None
 
 
 def drift_env(drift_ms: int | float = 50) -> dict[str, str]:
@@ -677,18 +663,12 @@ def _run_timing_check_env(
             result = "ok"
         elif returncode == 1:
             failed = _failed_ids(output or "")
-            result = (
-                f"{TIMING_SENSITIVE_PREFIX}{', '.join(failed)}"
-                if failed else "error: no_failed_ids rc=1"
-            )
+            result = f"{TIMING_SENSITIVE_PREFIX}{', '.join(failed)}" if failed else "error: no_failed_ids rc=1"
         else:
-            # 2 = usage or collection error, 4 = usage error, 5 = nothing
-            # collected, negative = killed by a signal: no test verdict.
             result = f"error: pytest_exit rc={returncode}"
             if returncode in (2, 4, 5):
-                tail = _output_tail(output or "")
-                if tail:
-                    result = f"{result} output: {tail}"
+                lines = [line for line in (output or "").splitlines() if line.strip()]
+                result += f" output: {redact_outbound(' | '.join(lines[-5:]))[:600]}"
         if require_active_drift and result == "ok":
             # A zero exit status alone proves nothing: a flagged test skipped
             # during setup never runs the canary. Every selected id must show

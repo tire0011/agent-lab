@@ -198,6 +198,8 @@ def check_commit(commit: str, *, timeout: float, drift_ms: float) -> dict:
                 control = None
             elif control is None:
                 record["result"] = "error: control run without drift gave no verdict"
+            elif isinstance(control, str):
+                record["result"], control = control, None
             else:
                 record["drift_only"], record["fails_without_drift"] = control
         record["verdict"] = verdict(record["result"], control)

@@ -26,8 +26,7 @@ class PreflightResult:
     # The main commit the verdict is for; a blocked issue is retried only
     # once main has moved past it (or the issue text changed).
     main_sha: str = ""
-    # #1305: the fail-closed reason of a host-fault block (``error: ...``), so
-    # the block record says which fault refused the paid start.
+    # The host fault (``error: ...``) behind a block without failing ids (#1305).
     error: str = ""
 
     def __post_init__(self) -> None:
@@ -160,19 +159,9 @@ def _run(issue_text: str, worktree: Path, started: float, budget: float) -> Pref
     )
     if timed_out.is_set():
         return PreflightResult("skipped")
-    kind = timing_check.error_kind(result)
-    if kind is not None:
-        # #1305: a host fault (collection or usage error, nothing collected, a
-        # crashed check) blocks the paid start the same way tests failing
-        # without drift do - the block holds only while main and the issue
-        # text are unchanged, so a recovered host or a new main re-opens it.
-        # Any other no-verdict result keeps failing open, as before.
-        code, rc = kind
-        if code == "exception" or (code == "pytest_exit" and rc in (2, 4, 5)):
-            # The reason travels with the block (#1305): the record must say
-            # which host fault refused the paid start, not just "blocked".
-            return PreflightResult("blocked", error=result)
-        return PreflightResult("skipped")
+    if timing_check.host_fault(result):
+        # Blocks like tests failing without drift, until main moves (#1305).
+        return PreflightResult("blocked", error=result)
     failing = sorted(set(timing_check.flagged_tests(result)))
     if failing:
         return PreflightResult("blocked", failing, tails)
