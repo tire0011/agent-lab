@@ -3463,14 +3463,16 @@ class NexusInitiativeService:
             return
         kind = DECISION_EXTERNAL_SEARCH if external_search else DECISION_IDLE_REFILL
         try:
-            # The start of the allowance: the last refill, or the third last search.
             row = self._conn.execute(
                 "SELECT created_at FROM nexus_initiative_log WHERE decision = ? "
                 "ORDER BY created_at DESC LIMIT 1 OFFSET ?",
                 (kind, EXTERNAL_SEARCHES_PER_DAY - 1 if external_search else 0),
             ).fetchone()
             when = _parse_timestamp(str(row[0])) if row else None
-            if when is not None and _utcnow() - when < (timedelta(hours=24) if external_search else IDLE_REFILL_EVERY):
+            # Searches count per calendar day (UTC), so each day starts with
+            # fresh ones in the morning and not when yesterday's run out.
+            if when is not None and (when.date() == _utcnow().date() if external_search
+                                     else _utcnow() - when < IDLE_REFILL_EVERY):
                 return
             # Recorded first: a failing planner is not asked again every tick.
             if external_search:
