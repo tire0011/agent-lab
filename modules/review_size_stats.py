@@ -14,6 +14,9 @@ back:
 - :func:`size_vs_verdict` groups finished experiments by changed lines and
   reports, per bucket, how many merged, were blocked by the review or ended
   ``needs_review``;
+- :func:`paid_reviews_by_size` counts the pre-review size guard's
+  ``pre_review_size_ok``/``pre_review_size_stop`` JSONL log events in a time
+  window, with UTC-normalised bounds (#1308, #1311);
 - :func:`split_guard_applies` is the planner-side rule: two review-blocked
   attempts that were both large are not retried a third time but split;
 - :func:`forecast_diff_lines` forecasts an issue's changed lines from the
@@ -37,6 +40,7 @@ import sqlite3
 import subprocess
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from statistics import median
 from typing import Any, Iterable
 
@@ -226,55 +230,108 @@ def size_vs_verdict(db: Any, days: int = 30, *, now: datetime | None = None) -> 
             "unsized": unsized, "buckets": buckets}
 
 
-def paid_reviews_by_size(
-    conn: sqlite3.Connection, since: Any, until: Any, threshold: int = 300,
-) -> dict[str, int]:
-    """Count ``pre_review_size_ok``/``pre_review_size_stop`` logs in [since, until) (#1308).
+def _utc_bound(value: Any, name: str) -> datetime | None:
+    """Normalise a *since*/*until* bound to an aware UTC datetime (#1311).
 
-    Reads ``experiment_logs`` rows in the half-open window; *since*/*until*
-    are ISO strings or datetimes, ``None`` unbounded. Ok events count as
-    ``over``/``under`` by ``diff_lines`` vs *threshold*; unparseable line
-    counts go to ``unparsed``, never guessed. ``experiments`` counts distinct
-    experiment ids. A missing table reads as zeros.
+    Naive datetimes and naive ISO strings are read as UTC; aware values are
+    converted. ``None`` (or an empty string) stays unbounded. Anything
+    unparseable raises ``ValueError`` - a bad bound is a caller bug, not an
+    empty window.
     """
-    def bound(value: Any) -> str | None:
-        if value is None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        moment = value
+    else:
+        text = str(value).strip()
+        if not text:
             return None
-        return value.isoformat() if isinstance(value, datetime) else str(value)
+        moment = _parse_iso(text, name)
+    if moment.tzinfo is None:
+        return moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc)
 
-    lo, hi = bound(since), bound(until)
+
+def _parse_iso(text: str, what: str) -> datetime:
+    """Parse an ISO timestamp, accepting a ``Z`` suffix on any Python (#1311)."""
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        return datetime.fromisoformat(text)
+    except ValueError:
+        raise ValueError(f"unparseable {what}: {text!r}") from None
+
+
+def _entry_moment(entry: dict[str, Any]) -> datetime | None:
+    """The log entry's timestamp as an aware UTC datetime, or ``None`` (#1311)."""
+    raw = entry.get("timestamp")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        moment = _parse_iso(raw.strip(), "log timestamp")
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        return moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc)
+
+
+def paid_reviews_by_size(
+    log_dir: Any, since: Any, until: Any, threshold: int = 300,
+) -> dict[str, int]:
+    """Count ``pre_review_size_ok``/``pre_review_size_stop`` events in [since, until) (#1308).
+
+    The events are not rows of a database table: ``elog`` writes them as JSON
+    lines to ``<log_dir>/<experiment_id>.jsonl`` (:mod:`modules.central_logging`,
+    #1311), so this scans those files with its defensive reader. *log_dir* is
+    the log directory (``None`` means :data:`central_logging.DEFAULT_LOG_DIR`);
+    a missing directory reads as zeros. *since*/*until* are ISO strings or
+    datetimes, ``None`` unbounded; both bounds and the entry timestamps are
+    normalised to UTC and compared as datetimes, never as strings, so a naive
+    bound, a ``Z`` suffix or a non-UTC offset cannot filter wrongly (#1311).
+    Ok events count as ``over``/``under`` by ``diff_lines`` vs *threshold*;
+    unparseable line counts go to ``unparsed``, never guessed. ``experiments``
+    counts distinct experiment ids.
+    """
+    from modules import central_logging
+
+    lo = _utc_bound(since, "since")
+    hi = _utc_bound(until, "until")
     result = {"paid_reviews_over": 0, "paid_reviews_under": 0,
               "size_stops": 0, "experiments": 0, "unparsed": 0}
-    sql = ("SELECT experiment_id, event, diff_lines FROM experiment_logs "
-           "WHERE event IN ('pre_review_size_ok', 'pre_review_size_stop')")
-    args: list[Any] = []
-    if lo is not None:
-        sql += " AND timestamp >= ?"
-        args.append(lo)
-    if hi is not None:
-        sql += " AND timestamp < ?"
-        args.append(hi)
-    try:
-        rows = conn.execute(sql, args)
-    except sqlite3.OperationalError as exc:
-        if str(exc) != "no such table: experiment_logs":
-            raise
+    directory = Path(str(log_dir)) if log_dir is not None else Path(central_logging.DEFAULT_LOG_DIR)
+    if not directory.is_dir():
         return result
     experiments: set[str] = set()
-    for experiment_id, event, diff_lines in rows:
-        if experiment_id is not None:
-            experiments.add(str(experiment_id))
-        if event == "pre_review_size_stop":
-            result["size_stops"] += 1
-        try:
-            lines = int(str(diff_lines))
-            if lines < 0:
-                raise ValueError
-        except ValueError:
-            result["unparsed"] += 1
+    for path in sorted(directory.glob("*.jsonl")):
+        if not path.is_file():
             continue
-        if event == "pre_review_size_ok":
-            result["paid_reviews_over" if lines > threshold else "paid_reviews_under"] += 1
+        for entry in central_logging.read_log_entries(path):
+            event = entry.get("event")
+            if event not in ("pre_review_size_ok", "pre_review_size_stop"):
+                continue
+            if lo is not None or hi is not None:
+                moment = _entry_moment(entry)
+                if moment is None:
+                    continue  # unplaceable in the window, never guessed
+                if lo is not None and moment < lo:
+                    continue
+                if hi is not None and moment >= hi:
+                    continue
+            experiment_id = entry.get("experiment_id")
+            if experiment_id is not None:
+                experiments.add(str(experiment_id))
+            if event == "pre_review_size_stop":
+                result["size_stops"] += 1
+            try:
+                lines = int(str(entry.get("diff_lines")))
+                if lines < 0:
+                    raise ValueError
+            except ValueError:
+                result["unparsed"] += 1
+                continue
+            if event == "pre_review_size_ok":
+                result["paid_reviews_over" if lines > threshold else "paid_reviews_under"] += 1
     result["experiments"] = len(experiments)
     return result
 
