@@ -15,12 +15,12 @@ from typing import Any, Sequence
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from modules.review_size_stats import backtest  # noqa: E402
+from modules.review_size_stats import CAP_GROUPS, backtest, line_cap_stats  # noqa: E402
 
 DECISION_PRECISION = 0.7
 DECISION_RECALL = 0.4
 
-_GOAL_HEADING_RE = re.compile(r"^GitHub Issue #\d+:[^\n]*(\n|$)")
+_GOAL_HEADING_RE = re.compile(r"^GitHub Issue #(\d+):[^\n]*(\n|$)")
 
 
 def connect_read_only(db_path: str) -> sqlite3.Connection:
@@ -49,6 +49,7 @@ def load_rows(
 ) -> tuple[list[tuple[str, datetime, str, int]], dict[str, int]]:
     """Return the usable rows plus how many rows were excluded, by reason (#1233).
 
+    Each row is ``(issue_number, ended_at, body, changed_lines)`` (#1319).
     ``excluded`` splits into ``ended_at`` (unparseable or outside the trailing
     window) and ``no_heading`` (goal without a conforming "GitHub Issue #N:"
     heading, so no issue body), so "rows: 0" can be told apart from "all rows
@@ -70,7 +71,9 @@ def load_rows(
         if not body:
             excluded["no_heading"] += 1
             continue
-        rows.append((str(row[0]), ended, body, int(row[3]) + int(row[4])))
+        heading = _GOAL_HEADING_RE.match(str(row[2] or ""))
+        rows.append((heading.group(1) if heading else str(row[0]), ended, body,
+                     int(row[3]) + int(row[4])))
     return rows, excluded
 
 
@@ -104,6 +107,42 @@ def format_markdown(report: dict[str, Any]) -> str:
     ])
 
 
+def format_cap_markdown(report: dict[str, Any]) -> str:
+    """The --by-cap report as two Markdown tables, per issue and per experiment (#1319)."""
+    threshold = report["threshold"]
+    header = (f"| group | experiments | issues | median lines | share over {threshold} "
+              "| within stated cap |")
+
+    def _fmt(value: Any, spec: str) -> str:
+        return "n/a" if value is None else format(value, spec)
+
+    tables = []
+    for view, title in (("per_issue", "Per issue (first sized experiment only)"),
+                        ("per_experiment", "Per experiment (all rows)")):
+        lines = [f"**{title}**", "", header, "| --- | --- | --- | --- | --- | --- |"]
+        for group in CAP_GROUPS:
+            stats = report[view][group]
+            within = stats["within_cap"]
+            within_text = f"{within[0]}/{within[1]}" if within else "n/a"
+            lines.append(
+                f"| {group} | {stats['experiments']} | {stats['issues']} | "
+                f"{_fmt(stats['median'], 'g')} | {_fmt(stats['over_share'], '.3f')} | "
+                f"{within_text} |"
+            )
+        tables.append("\n".join(lines))
+    return "\n\n".join(tables)
+
+
+def cap_verdict(report: dict[str, Any]) -> str:
+    """The #1319 decision rule, fixed before measuring, over the per-issue view."""
+    stats = report["per_issue"]
+    if stats["whole_diff_cap"]["issues"] < 15 or stats["no_cap"]["issues"] < 15:
+        return "not decided (fewer than 15 different issues in a group)"
+    gap = stats["no_cap"]["over_share"] - stats["whole_diff_cap"]["over_share"]
+    verdict = "PASS" if gap >= 0.20 else "FAIL"
+    return f"{verdict} (share over 300 lower by {gap:.3f}; rule: >= 0.200)"
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="diff_forecast_backtest.py",
@@ -114,6 +153,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                              "or AGENT_DB_PATH)")
     parser.add_argument("--days", type=int, default=30,
                         help="trailing window in days (default: %(default)s)")
+    parser.add_argument("--by-cap", action="store_true",
+                        help="group sized experiments by the issue's stated line cap (#1319)")
     args = parser.parse_args(argv)
     db_path = (args.db or os.environ.get("NEXUS_PROD_DB_SNAPSHOT")
                or os.environ.get("AGENT_DB_PATH"))
@@ -133,6 +174,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     except sqlite3.Error as exc:
         print(f"error: cannot read database {db_path}: {exc}", file=sys.stderr)
         return 1
+    if args.by_cap:
+        report = line_cap_stats(rows)
+        print(format_cap_markdown(report))
+        print(f"rows: {len(rows)}, threshold: {report['threshold']} changed lines")
+        print(f"excluded: {sum(excluded.values())} {excluded}")
+        print(f"decision rule (fixed before measuring): {cap_verdict(report)}")
+        return 0
     report = backtest(rows)
     report["excluded"] = excluded
     print(format_markdown(report))
