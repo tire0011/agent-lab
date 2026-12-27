@@ -25,9 +25,6 @@ back:
   (#1213);
 - :func:`backtest` backtests :func:`forecast_diff_lines` purely over
   ``(experiment_id, ended_at, body, real_lines)`` rows (#1225);
-- :func:`cap_group_of` and :func:`line_cap_stats` group sized experiments by
-  the issue's stated line cap (whole-diff / tests-only / none) for the
-  read-only ``--by-cap`` probe (#1319);
 - :func:`backfill_diff_sizes` fills the numbers for older rows from branches
   that still exist.
 
@@ -564,49 +561,28 @@ def explicit_line_cap(issue_body: Any) -> int | None:
     return int(match.group(1) or match.group(2))
 
 
-_CAP_TEST_WORD_RE = re.compile(r"\btests?\b", re.IGNORECASE)
-CAP_GROUPS: tuple[str, ...] = ("whole_diff_cap", "tests_only_cap", "no_cap")
+CAP_GROUPS = ("whole_diff_cap", "tests_only_cap", "no_cap")
 
 
 def cap_group_of(issue_body: Any) -> tuple[str, int | None]:
-    """Classify a body's stated line limit for the --by-cap probe (#1319).
-
-    Returns ``(group, cap)``: ``whole_diff_cap`` when a limit applies to the
-    whole diff ('Keep the whole diff under 180 lines'), ``tests_only_cap``
-    when only the tests are limited ('tests kept to N lines'), else ``no_cap``.
-    The wording is the same ``_CAP_RE`` :func:`explicit_line_cap` uses - it
-    already recognises 'under N lines', so ``forecast_diff_lines`` is
-    unchanged. A limit whose clause names the tests (a test word in the 30
-    characters before it, back to the previous sentence or line break) is
-    tests-only; a body with both kinds counts as ``whole_diff_cap``.
-    """
-    body = str(issue_body or "")
-    tests_cap: int | None = None
-    for match in _CAP_RE.finditer(body):
-        cap = int(match.group(1) or match.group(2))
-        start = max(body.rfind(sep, 0, match.start()) for sep in ".!?\n") + 1
-        if _CAP_TEST_WORD_RE.search(body[start:match.start()][-30:]):
-            if tests_cap is None:
-                tests_cap = cap
-        else:
-            return "whole_diff_cap", cap
+    """Prefer whole-diff limits over any separate test budget (#1319)."""
+    tests_cap = None
+    for clause in re.split(r"[!?;,\n]|\.\s+|\b(?:and|but) (?=(?:the )?(?:whole|total|entire|overall|diff)\b)", str(issue_body or "").lower()):
+        if re.search(r"above(?: and |/)below", clause):
+            continue
+        whole = re.search(r"\b(?:whole|total|entire|overall)[ -](?:diff|change|patch)|\bdiff\b", clause)
+        for match in _CAP_RE.finditer(clause):
+            cap = int(match.group(1) or match.group(2))
+            if whole or not re.search(r"\btests?\b", clause):
+                return "whole_diff_cap", cap
+            tests_cap = cap
     return ("tests_only_cap", tests_cap) if tests_cap is not None else ("no_cap", None)
 
 
 def line_cap_stats(
     rows: Iterable[tuple[Any, Any, Any, Any]], threshold: int = 300,
 ) -> dict[str, Any]:
-    """Count sized experiments by their issue's stated line cap, purely (#1319).
-
-    *rows* are ``(issue, ended_at, body, real_lines)`` tuples, where *issue*
-    is any stable issue key (the issue number). The ``per_issue`` view counts
-    each issue once, via its first (earliest-ended) sized experiment; the
-    ``per_experiment`` view counts every row. Per group (:data:`CAP_GROUPS`)
-    each view reports the experiment and issue counts, the median changed
-    lines, the share over *threshold* (None when the group is empty) and, for
-    ``whole_diff_cap``, how often the real diff stayed within the stated cap
-    as a ``(within, of)`` pair. No DB, no CLI, no model.
-    """
+    """Group (issue, ended_at, body, lines) by first sized attempt and by all attempts."""
     ordered = sorted(rows, key=lambda row: row[1])
     first: dict[Any, tuple[Any, Any, Any, Any]] = {}
     for row in ordered:
@@ -620,10 +596,7 @@ def line_cap_stats(
         stats = {}
         for group, entries in groups.items():
             lines = [real for _, real, _ in entries]
-            within = None
-            if group == "whole_diff_cap" and entries:
-                hits = sum(1 for _, real, cap in entries if cap is not None and real <= cap)
-                within = (hits, len(entries))
+            hits = sum(cap is not None and real <= cap for _, real, cap in entries)
             stats[group] = {
                 "experiments": len(entries),
                 "issues": len({issue for issue, _, _ in entries}),
@@ -631,7 +604,7 @@ def line_cap_stats(
                 "over_share": (
                     sum(1 for real in lines if real > threshold) / len(lines) if lines else None
                 ),
-                "within_cap": within,
+                "within_cap": (hits, len(lines)) if lines and group == "whole_diff_cap" else None,
             }
         report[view] = stats
     return report

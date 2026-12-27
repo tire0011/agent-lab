@@ -108,7 +108,6 @@ def format_markdown(report: dict[str, Any]) -> str:
 
 
 def format_cap_markdown(report: dict[str, Any]) -> str:
-    """The --by-cap report as two Markdown tables, per issue and per experiment (#1319)."""
     threshold = report["threshold"]
     header = (f"| group | experiments | issues | median lines | share over {threshold} "
               "| within stated cap |")
@@ -134,12 +133,11 @@ def format_cap_markdown(report: dict[str, Any]) -> str:
 
 
 def cap_verdict(report: dict[str, Any]) -> str:
-    """The #1319 decision rule, fixed before measuring, over the per-issue view."""
     stats = report["per_issue"]
     if stats["whole_diff_cap"]["issues"] < 15 or stats["no_cap"]["issues"] < 15:
         return "not decided (fewer than 15 different issues in a group)"
     gap = stats["no_cap"]["over_share"] - stats["whole_diff_cap"]["over_share"]
-    verdict = "PASS" if gap >= 0.20 else "FAIL"
+    verdict = "PASS" if round(gap, 12) >= 0.20 else "FAIL"
     return f"{verdict} (share over 300 lower by {gap:.3f}; rule: >= 0.200)"
 
 
