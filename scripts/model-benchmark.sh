@@ -19,9 +19,11 @@
 # Results: $OUT_DIR/<timestamp>/<model>.log and summary.txt.
 #
 # Candidates: CANDIDATES (newline separated "name|hf_repo|file") overrides the
-# list below. Downloaded candidates are deleted after their run (the disk has
-# room for one or two, not all); KEEP_MODELS=1 keeps them. Models already in
-# MODEL_DIR, like the one the llama-server unit serves, are never deleted.
+# list below. Per-model extra llama-server flags live in set_extra_args as a
+# bash array, so a JSON value with spaces reaches the server byte for byte.
+# Downloaded candidates are deleted after their run (the disk has room for one
+# or two, not all); KEEP_MODELS=1 keeps them. Models already in MODEL_DIR,
+# like the one the llama-server unit serves, are never deleted.
 
 set -u
 
@@ -57,6 +59,17 @@ ternary-bonsai-8b|prism-ml/Ternary-Bonsai-8B-gguf|Ternary-Bonsai-8B-Q2_0.gguf
 bonsai-27b-q1|prism-ml/Bonsai-27B-gguf|Bonsai-27B-Q1_0.gguf
 ternary-bonsai-2-27b|prism-ml/Ternary-Bonsai-2-27B-gguf|Ternary-Bonsai-2-27B-PTQ1_0.gguf"
 CANDIDATES=${CANDIDATES:-$DEFAULT_CANDIDATES}
+
+# Per-model extra llama-server flags, as a bash array so values with spaces
+# (e.g. --chat-template-kwargs JSON) reach the server byte for byte; never
+# word-split a double-quoted string.
+EXTRA_ARGS=()
+set_extra_args() {
+    EXTRA_ARGS=()
+    case "$1" in
+        qwen3.5-4b) EXTRA_ARGS=(--chat-template-kwargs '{"enable_thinking":false}') ;;
+    esac
+}
 
 usage() { echo "usage: $0 <branch> [name...]   |   $0 --check   |   $0 --help"; }
 
@@ -167,6 +180,7 @@ while IFS='|' read -r name repo file; do
     if [ "$ONLY" != "  " ] && [ "${ONLY#* $name }" = "$ONLY" ]; then continue; fi
     log="$RUN_DIR/$name.log"
     echo "=== $name ($file)" | tee -a "$SUMMARY"
+    set_extra_args "$name"
 
     downloaded=""
     model="$MODEL_DIR/$file"
@@ -193,10 +207,12 @@ while IFS='|' read -r name repo file; do
     if [ "$(id -u)" -eq 0 ]; then
         runuser -u "$SERVICE_USER" -- llama-server --model "$model" \
             --host 127.0.0.1 --port "$PORT" --threads "$THREADS" --ctx-size "$CTX" --parallel 1 \
+            "${EXTRA_ARGS[@]}" \
             >>"$log" 2>&1 &
     else
         llama-server --model "$model" \
             --host 127.0.0.1 --port "$PORT" --threads "$THREADS" --ctx-size "$CTX" --parallel 1 \
+            "${EXTRA_ARGS[@]}" \
             >>"$log" 2>&1 &
     fi
     SERVER_PID=$!
@@ -215,6 +231,14 @@ while IFS='|' read -r name repo file; do
     if [ -z "$ready" ]; then
         echo "  model did not load (see $log)" | tee -a "$SUMMARY"
     else
+        SOURCE_ID="bench-$name-$(date -u +%Y%m%dT%H%M%SZ)"
+        tps=$(curl -sf "http://127.0.0.1:$PORT/v1/chat/completions" \
+            -H "Content-Type: application/json" \
+            -d '{"messages":[{"role":"user","content":"OK"}],"max_tokens":8,"temperature":0}' \
+            | python3 -c 'import json,sys
+try: print(json.load(sys.stdin)["timings"]["predicted_per_second"])
+except Exception: print("")' 2>/dev/null)
+        echo "  source_id=$SOURCE_ID model=$name tokens/s=${tps:-n/a}" | tee -a "$SUMMARY"
         as_service_user timeout --kill-after=30 "$TEST_TIMEOUT" \
             env AGENT_DB_PATH="${AGENT_DB_PATH:-/var/lib/nexus/agent.db}" \
             "$REPO/scripts/nexus-live-check.sh" "$BRANCH" "$TEST" >>"$log" 2>&1

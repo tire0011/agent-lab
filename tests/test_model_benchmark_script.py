@@ -53,6 +53,49 @@ class ModelBenchmarkScriptTests(unittest.TestCase):
         self.assertIn("skipped: 5000 MiB do not fit", result.stdout)
         self.assertEqual(list(models.iterdir()), [])
 
+    def test_flags_byte_for_byte_and_source_id_in_result(self):
+        """Per-model flags reach llama-server as separate argv entries (no word
+        splitting); the result line carries a bench source_id and tokens/s from
+        llama-server's timings.predicted_per_second (#1302)."""
+        args_file = self.root / "llama_args.txt"
+        pid_file = self.root / "server.pid"
+        tools = self.root / "bin"
+        _tool(tools, "llama-server",
+              f'if [ "$1" = "--version" ]; then echo "stub 1.0"; exit 0; fi\n'
+              f'printf "%s\\n" "$@" > "{args_file}"\n'
+              f'echo $$ > "{pid_file}"\n'
+              f'sleep 60')
+        _tool(tools, "runuser", 'shift 3; exec "$@"')
+        _tool(tools, "curl", f'''case "$*" in
+  *huggingface*) echo "content-length: 5242880000" ;;
+  */v1/models*|*chat/completions*)
+    if [ -f "{pid_file}" ] && kill -0 "$(cat "{pid_file}")" 2>/dev/null; then
+      case "$*" in
+        *chat/completions*) echo '{{"timings":{{"predicted_per_second":42.5}}}}' ;;
+        *) echo '{{"data":[{{"id":"model.gguf"}}]}}' ;;
+      esac
+    else exit 7; fi ;;
+  *) exit 7 ;;
+esac''')
+        repo = self.root / "repo"
+        (repo / "scripts").mkdir(parents=True)
+        nlc = repo / "scripts" / "nexus-live-check.sh"
+        nlc.write_text('#!/bin/sh\necho "live results (json)"\n'
+                       'echo \'{"scenario":"s","action":"a","verdict":true,"llm_seconds":1.0}\'\n')
+        nlc.chmod(0o755)
+        live = self.root / "live"
+        live.mkdir(exist_ok=True)
+        (live / "model.gguf").write_bytes(b"x")
+        self.env.update(AGENT_REPO=str(repo), CANDIDATES="qwen3.5-4b|org/repo|model.gguf")
+        result = self._run("main")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        argv = args_file.read_text().splitlines()
+        idx = argv.index("--chat-template-kwargs")
+        self.assertEqual(argv[idx + 1], '{"enable_thinking":false}')
+        summary = next(self.out.glob("*/summary.txt")).read_text()
+        self.assertIn("source_id=bench-qwen3.5-4b-", summary)
+        self.assertIn("tokens/s=42.5", summary)
+
 
 if __name__ == "__main__":
     unittest.main()
