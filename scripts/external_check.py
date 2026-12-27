@@ -17,6 +17,8 @@ import tomllib
 from pathlib import Path
 
 _TEST_EXTRAS = {"test", "tests", "testing", "dev", "develop"}
+# Optional parts a project's tests need; without them they would only be skipped.
+_PROJECT_EXTRAS = {"openeurollm/oellm-eval": {"eval-base"}}
 _TEST_FILE_RE = re.compile(r"(^|/)(test_[^/]*|[^/]*_test)\.py$")
 
 
@@ -46,10 +48,11 @@ def project_dir(root: Path, test_file: str) -> Path:
     sys.exit("RESULT: could not check: no installable Python project")
 
 
-def install_arguments(project: Path) -> list[str]:
+def install_arguments(project: Path, repo: str = "") -> list[str]:
     path = project / "pyproject.toml"
     data = tomllib.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-    extras = sorted(_TEST_EXTRAS & set((data.get("project") or {}).get("optional-dependencies") or {}))
+    wanted = _TEST_EXTRAS | _PROJECT_EXTRAS.get(repo.lower(), set())
+    extras = sorted(wanted & set((data.get("project") or {}).get("optional-dependencies") or {}))
     groups = sorted(_TEST_EXTRAS & set(data.get("dependency-groups") or {}))
     arguments = ["-e", f".[{','.join(extras)}]" if extras else "."]
     for group in groups:
@@ -78,7 +81,7 @@ def main(spec_path: str) -> None:
         venv = Path(tmp) / "venv"
         python = str(venv / "bin" / "python")
         run(["uv", "venv", "-q", "--python", "3.12", str(venv)], project)
-        run(["uv", "pip", "install", "-q", "--python", python, *install_arguments(project)], project)
+        run(["uv", "pip", "install", "-q", "--python", python, *install_arguments(project, spec["repo"])], project)
         command = [python, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider",
                    *(str(root / name) for name in tests)]
         if run(command, project, check=False):
