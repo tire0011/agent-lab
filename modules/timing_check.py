@@ -133,13 +133,13 @@ def control_check(
     tails: dict[str, str] | None = None,
     watchdog: WatchdogConfig | None = None,
     run_id: str = "timing-check",
-) -> tuple[list[str], list[str]] | None:
+) -> tuple[list[str], list[str]] | str | None:
     """Rerun flagged tests without drift: ``(drift_only, fails_without_drift)``.
 
     A test that also fails without drift is not shown to be timing-sensitive -
     it fails on this host anyway (a missing test dependency, host state), for
-    instance when the normal run that passed was GitHub CI. Returns None when
-    the control run gives no verdict. *tails* receives the control run's
+    instance when the normal run that passed was GitHub CI. Returns a coded error string or
+    None for an unrecognized verdict. *tails* receives the control run's
     failure tails, as in ``run_timing_check``.
     """
     tests = list(flagged)
@@ -150,6 +150,8 @@ def control_check(
     control = run_timing_check(repo, tests, 0, on_process=on_process, python=python, **kwargs)
     if control == "ok":
         return tests, []
+    if error_kind(control):
+        return control
     also_failing = set(flagged_tests(control))
     if not also_failing:
         return None

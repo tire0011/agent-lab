@@ -340,3 +340,45 @@ def test_preflight_blocked_log_record_carries_the_reason(tmp_path: Path):
         assert all(d["ids"] == [] for d in details)
     finally:
         service.close()
+
+
+def test_host_fault_uses_main_sha_even_with_clock_skew_or_missing_end():
+    fx = InitiativeFixture()
+    _add_row(fx, "old", "needs_review", HOST_FAULT + "\nmain_sha=old")
+    _add_row(fx, "same", "needs_review", HOST_FAULT + "\nmain_sha=same")
+    with sqlite3.connect(fx.db_path) as db:
+        db.execute("UPDATE experiments SET ended_at=NULL")
+    for sha, expected in [(None, ["old", "same"]), ("same", ["same"]),
+                          ("same", ["same"]), ("new", [])]:
+        with patch("modules.gate_preflight.main_sha", return_value=sha):
+            blocked, records = _attempts(fx, main_commit_date=lambda: "2027-01-01T00:00:00Z")
+        assert (1305 in blocked) == bool(expected)
+        if expected:
+            assert records[1305]["experiment_ids"] == expected
+            assert records[1305]["main_sha"] == sha
+
+
+@pytest.mark.parametrize("failure,kind", [
+    ("error: pytest_exit rc=4 output: invalid option", "pytest_exit"),
+    (OSError("api_key=supersecretvalue123"), "exception"),
+    (KeyboardInterrupt(), None),
+])
+def test_control_failure_reaches_verification_log_and_retry_selection(failure, kind):
+    from unittest.mock import Mock
+    from modules.experiment_service.service_parts import verification as v
+
+    service, log = Mock(), Mock()
+    service._gate_self_repair_switch_off.return_value = None
+    service.get_experiment.return_value.base_commit_sha = None
+    with patch("modules.gate_preflight.main_sha", return_value="same"), \
+            patch.object(v, "timing_check_enabled", return_value=True), \
+            patch("modules.timing_check.affected_tests", return_value=["tests/test_x.py"]), \
+            patch("modules.timing_check.run_timing_check", side_effect=[
+                "timing_sensitive: tests/test_x.py::test_y", failure]):
+        status, error = v.VerificationMixin._run_timing_check(service, "exp", ".", "", log)
+    assert status == "needs_review"
+    assert log.warning.call_args.args[1:] == ("timing_check_failed_closed", error)
+    assert log.warning.call_args.kwargs.get("error_kind") == kind
+    assert "supersecretvalue123" not in error
+    assert _is_host_blocker(status, error) == (kind is not None)
+    assert error.endswith("\nmain_sha=same") == (kind is not None)

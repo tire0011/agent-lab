@@ -721,7 +721,9 @@ class VerificationMixin:
                     worktree_path, flagged, on_process=track,
                     python=self.test_python_executable, tails=control_tails, **options,
                 )
-                if control is None:
+                if isinstance(control, str):
+                    result, control = control, None
+                elif control is None:
                     result = "error: control run without drift gave no verdict"
         except HungTest:
             raise
@@ -802,6 +804,13 @@ class VerificationMixin:
         # gate preflight - the treatment a fails_without_drift verdict gets
         # via its drift-0 run.
         kind = timing_check_module.error_kind(result)
+        if kind and (kind[0] == "exception" or (kind[0] == "pytest_exit" and kind[1] in (2, 4, 5))):
+            from modules.gate_preflight import main_sha
+
+            # The experiment base can be an issue branch. Persist main with the
+            # verdict so retry selection does not depend on a separate log write.
+            sha = main_sha(self.repo_root)
+            error += f"\nmain_sha={sha or 'unknown'}"
         elog.warning(
             "verifying", "timing_check_failed_closed", error, tails=tails,
             **({"error_kind": kind[0]} if kind is not None else {}),

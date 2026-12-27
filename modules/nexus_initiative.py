@@ -1381,7 +1381,7 @@ class NexusInitiativeService:
             stop = "Nexus paused this issue: its timing check hit a host fault, not the issue's code."
             how_on = (
                 "The fault says nothing about this issue. It returns on its own once "
-                "origin/main has a commit newer than the failed run; no human decision is needed."
+                "main changes. No human decision is needed."
             )
         else:
             stop = f"Nexus stopped working on this issue: it used up its {len(detail['experiment_ids'])} attempts."
@@ -1432,6 +1432,7 @@ class NexusInitiativeService:
         crashes: dict[int, dict[str, tuple[str, str]]] = {}
         # issue -> experiment -> (when it ended, the host fault) (#1305)
         host_faults: dict[int, dict[str, tuple[str, str]]] = {}
+        bases: dict[str, str] = {}
         blocked: set[int] = set()
         for table in ("github_experiment_links", "github_work_links"):
             try:
@@ -1472,7 +1473,10 @@ class NexusInitiativeService:
                 # #1305: a fail-closed timing check on a host fault is a host
                 # blocker too, but unlike a git fault it parks this issue
                 # until main moves (below) instead of stopping the whole tick.
-                if _timing_host_fault_kind(row["error"]) is not None:
+                if row["status"] == "needs_review" and _is_host_blocker(row["status"], row["error"]):
+                    marker = re.search(r"\nmain_sha=(\w+)\Z", row["error"])
+                    if marker and marker[1] != "unknown":
+                        bases[str(row["experiment_id"])] = marker[1]
                     host_faults.setdefault(number, {})[str(row["experiment_id"])] = (
                         str(row["ended_at"] or row["created_at"] or ""),
                         str(row["error"] or ""),
@@ -1589,21 +1593,29 @@ class NexusInitiativeService:
                     "pipeline_crash": True,
                 }
             blocked.add(number)
-        # #1305: an issue whose run failed closed on a timing-check host fault
-        # gets no paid retry on the same main SHA - the retry cannot succeed
-        # while the fault persists. Like a pipeline crash (#467) the run is
-        # not an attempt; unlike crashes, a single host fault already parks
-        # the issue, and it re-opens once main has a commit newer than the
-        # failure. An unreadable main date or timestamp keeps the block.
+        # Commit dates can be skewed. Use dates only for legacy runs without a SHA.
+        from modules.gate_preflight import main_sha
+
+        current = main_sha(self._preflight_repo()) if bases else None
         for number, attempts in host_faults.items():
-            ended = [_parse_timestamp(when) for when, _ in attempts.values()]
-            if main_commit is not None and all(ended) and main_commit > max(ended):
+            active = {}
+            for exp_id, (when, reason) in attempts.items():
+                if exp_id in bases:
+                    if current and bases[exp_id] != current:
+                        continue
+                else:
+                    ended = _parse_timestamp(when)
+                    if main_commit and ended and main_commit > ended:
+                        continue
+                active[exp_id] = (when, reason)
+            if not active:
                 continue
             if number not in blocked:
                 exhausted[number] = {
-                    "experiment_ids": sorted(attempts),
-                    "last_reason": _last_reason(attempts),
+                    "experiment_ids": sorted(active),
+                    "last_reason": _last_reason(active),
                     "timing_host_fault": True,
+                    "main_sha": current,
                 }
             blocked.add(number)
         return blocked, exhausted
