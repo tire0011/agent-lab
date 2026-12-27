@@ -9,8 +9,11 @@ per-file rows into the reason. No network, no git.
 
 from __future__ import annotations
 
-import sqlite3
+import json
+import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from modules import review_size_stats as rss
 
@@ -120,61 +123,124 @@ class PreReviewCheckFilesTests(unittest.TestCase):
 
 
 class PaidReviewsBySizeTests(unittest.TestCase):
-    """#1308: paid_reviews_by_size reads the experiment_logs size events."""
+    """#1308/#1311: paid_reviews_by_size reads the JSONL size events elog writes."""
 
     def setUp(self):
-        self.conn = sqlite3.connect(":memory:")
-        self.conn.execute(
-            "CREATE TABLE experiment_logs (experiment_id TEXT, timestamp TEXT, "
-            "event TEXT, diff_lines INTEGER)"
-        )
-        self.conn.executemany(
-            "INSERT INTO experiment_logs VALUES (?, ?, ?, ?)",
-            [
-                ("e1", "2026-01-05T10:00:00+00:00", "pre_review_size_ok", 120),
-                ("e2", "2026-01-05T11:00:00+00:00", "pre_review_size_ok", 340),
-                ("e3", "2026-01-05T12:00:00+00:00", "pre_review_size_stop", 410),
-                ("e4", "2026-01-04T23:59:59+00:00", "pre_review_size_ok", 500),
-                ("e5", "2026-01-06T00:00:00+00:00", "pre_review_size_ok", 500),
-                ("e6", "2026-01-05T13:00:00+00:00", "pre_review_size_ok", None),
-                ("e3", "2026-01-05T13:10:00+00:00", "pre_review_size_stop", None),
-                ("e3", "2026-01-05T13:20:00+00:00", "pre_review_size_stop", "bad"),
-                ("e7", "2026-01-05T14:00:00+00:00", "review_completed", 999),
-            ],
-        )
-        self.conn.commit()
+        self._tmp = tempfile.TemporaryDirectory()
+        self.log_dir = Path(self._tmp.name)
 
     def tearDown(self):
-        self.conn.close()
+        self._tmp.cleanup()
+
+    def _write(self, name, rows):
+        """Write log lines; each row is (timestamp, event, diff_lines, experiment_id).
+
+        ``diff_lines`` of None omits the field, as the real write path does
+        when the size is unknown. Timestamp strings use the writer's format
+        (``_utcnow_iso``: milliseconds + ``Z``).
+        """
+        lines = []
+        for timestamp, event, diff_lines, experiment_id in rows:
+            entry = {
+                "timestamp": timestamp, "level": "INFO", "logger": "nexus.experiment",
+                "message": "m", "experiment_id": experiment_id,
+                "phase": "adoption", "event": event,
+            }
+            if diff_lines is not None:
+                entry["diff_lines"] = diff_lines
+            lines.append(json.dumps(entry))
+        (self.log_dir / name).write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def _populate(self):
+        self._write("e1.jsonl", [
+            ("2026-01-05T10:00:00.000Z", "pre_review_size_ok", 120, "e1"),
+            ("2026-01-05T11:00:00.000Z", "pre_review_size_ok", 340, "e2"),
+            ("2026-01-05T12:00:00.000Z", "pre_review_size_stop", 410, "e3"),
+        ])
+        self._write("e4.jsonl", [
+            ("2026-01-04T23:59:59.000Z", "pre_review_size_ok", 500, "e4"),
+            ("2026-01-06T00:00:00.000Z", "pre_review_size_ok", 500, "e5"),
+            ("2026-01-05T13:00:00.000Z", "pre_review_size_ok", None, "e6"),
+            ("2026-01-05T13:10:00.000Z", "pre_review_size_stop", None, "e3"),
+            ("2026-01-05T13:20:00.000Z", "pre_review_size_stop", "bad", "e3"),
+            ("2026-01-05T14:00:00.000Z", "review_completed", 999, "e7"),
+        ])
 
     def test_counts_and_half_open_window(self):
+        self._populate()
         result = rss.paid_reviews_by_size(
-            self.conn, "2026-01-05T00:00:00+00:00", "2026-01-06T00:00:00+00:00",
+            self.log_dir, "2026-01-05T00:00:00+00:00", "2026-01-06T00:00:00+00:00",
         )
         self.assertEqual(result, {"paid_reviews_over": 1, "paid_reviews_under": 1,
                                   "size_stops": 3, "experiments": 4, "unparsed": 3})
-        # since inclusive, until exclusive: e1 at since counts, e2 at until does not
+        # since inclusive, until exclusive: the 10:00 entry counts, the 11:00 one not
         result = rss.paid_reviews_by_size(
-            self.conn, "2026-01-05T10:00:00+00:00", "2026-01-05T11:00:00+00:00",
+            self.log_dir, "2026-01-05T10:00:00+00:00", "2026-01-05T11:00:00+00:00",
         )
         self.assertEqual(result["paid_reviews_under"], 1)
         self.assertEqual(result["paid_reviews_over"], 0)
         self.assertEqual(result["experiments"], 1)
 
-    def test_retry_after_interrupted_read(self):
-        def interrupt(cursor, row):
-            if row[0] == "e2":
-                raise sqlite3.OperationalError("interrupted")
-            return row
+    def test_bounds_are_normalised_to_utc_not_compared_as_strings(self):
+        self._populate()
+        # Window [11:30, 14:00) UTC holds the 12:00 stop and the three
+        # 13:xx entries; a naive datetime bound reads as UTC.
+        base = rss.paid_reviews_by_size(
+            self.log_dir, datetime(2026, 1, 5, 11, 30), "2026-01-05T14:00:00Z",
+        )
+        self.assertEqual(base, {"paid_reviews_over": 0, "paid_reviews_under": 0,
+                                "size_stops": 3, "experiments": 2, "unparsed": 3})
+        # The same window as offset strings (+02:00) must filter identically -
+        # as strings, "13:30:00+02:00" would sort after every "...Z" entry.
+        offset = rss.paid_reviews_by_size(
+            self.log_dir, "2026-01-05T13:30:00+02:00", "2026-01-05T16:00:00+02:00",
+        )
+        self.assertEqual(offset, base)
+        # Aware datetimes in another offset convert, not compare as strings.
+        plus_two = timezone(timedelta(hours=2))
+        aware = rss.paid_reviews_by_size(
+            self.log_dir, datetime(2026, 1, 5, 13, 30, tzinfo=plus_two),
+            datetime(2026, 1, 5, 16, 0, tzinfo=plus_two),
+        )
+        self.assertEqual(aware, base)
+        # A Z-suffixed bound matches the writer's own timestamp format.
+        zed = rss.paid_reviews_by_size(
+            self.log_dir, "2026-01-05T11:30:00Z", "2026-01-05T12:30:00Z",
+        )
+        self.assertEqual(zed, {"paid_reviews_over": 0, "paid_reviews_under": 0,
+                               "size_stops": 1, "experiments": 1, "unparsed": 0})
 
-        self.conn.row_factory = interrupt
-        with self.assertRaisesRegex(sqlite3.OperationalError, "interrupted"):
-            rss.paid_reviews_by_size(self.conn, None, None)
-        self.conn.row_factory = None
-        for _ in range(2):
-            result = rss.paid_reviews_by_size(self.conn, None, None, threshold=340)
-            self.assertEqual(result, {"paid_reviews_over": 2, "paid_reviews_under": 2,
-                                      "size_stops": 3, "experiments": 6, "unparsed": 3})
+    def test_missing_directory_and_unparseable_bounds(self):
+        result = rss.paid_reviews_by_size(self.log_dir / "nope", None, None)
+        self.assertEqual(result, {"paid_reviews_over": 0, "paid_reviews_under": 0,
+                                  "size_stops": 0, "experiments": 0, "unparsed": 0})
+        self._populate()
+        with self.assertRaises(ValueError):
+            rss.paid_reviews_by_size(self.log_dir, "not-a-timestamp", None)
+
+    def test_malformed_lines_and_unplaceable_timestamps_are_skipped(self):
+        self._populate()
+        with (self.log_dir / "e4.jsonl").open("a", encoding="utf-8") as handle:
+            handle.write("{not json\n")
+            handle.write(json.dumps({
+                "timestamp": "garbage", "level": "INFO", "logger": "nexus.experiment",
+                "message": "m", "experiment_id": "e9", "phase": "adoption",
+                "event": "pre_review_size_ok", "diff_lines": 10,
+            }) + "\n")
+        result = rss.paid_reviews_by_size(
+            self.log_dir, "2026-01-05T00:00:00Z", "2026-01-06T00:00:00Z",
+        )
+        self.assertEqual(result, {"paid_reviews_over": 1, "paid_reviews_under": 1,
+                                  "size_stops": 3, "experiments": 4, "unparsed": 3})
+        # Without bounds the unplaceable entry still cannot be counted as ok/over.
+        unbounded = rss.paid_reviews_by_size(self.log_dir, None, None)
+        self.assertEqual(unbounded["paid_reviews_under"], 2)
+
+    def test_threshold_overrides_the_default(self):
+        self._populate()
+        result = rss.paid_reviews_by_size(self.log_dir, None, None, threshold=340)
+        self.assertEqual(result, {"paid_reviews_over": 2, "paid_reviews_under": 2,
+                                  "size_stops": 3, "experiments": 6, "unparsed": 3})
 
 
 if __name__ == "__main__":
