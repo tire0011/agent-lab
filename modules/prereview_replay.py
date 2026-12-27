@@ -373,10 +373,10 @@ def prereview_decision(summary: dict[str, dict], *, unavailable: dict | None = N
     Returns ``{"models": {model: verdict}, "overall": ...}``, one verdict per
     model of *summary* plus every model of *unavailable*: ``unavailable``
     with the given reason; ``insufficient`` when scored rows < *min_scored*
-    or a metric is None (never treated as 0); ``fail`` with ``missed`` listing
-    each missed limit and its value; ``pass`` when all limits hold. ``overall``
-    is ``use_free_model`` when any model passes, ``no_free_model`` when every
-    model fails, otherwise ``not_decided``.
+    or a metric is None or not finite (never treated as 0); ``fail`` with
+    ``missed`` listing each missed limit and its unrounded value; ``pass`` when
+    all limits hold. ``overall`` is ``use_free_model`` when any model passes,
+    ``no_free_model`` when every model fails, otherwise ``not_decided``.
     """
     unavailable = dict(unavailable or {})
     models = {}
@@ -385,26 +385,25 @@ def prereview_decision(summary: dict[str, dict], *, unavailable: dict | None = N
             models[model] = {"verdict": "unavailable", "reason": str(unavailable[model])}
             continue
         group = summary[model]
-        values = {name: group.get(name) for name in _METRICS}
         scored = group.get("scored")
-        if not isinstance(scored, int) or scored < min_scored:
+        if not _is_number(scored) or scored < min_scored:
             models[model] = {"verdict": "insufficient",
                              "reason": f"scored {scored} < min_scored {min_scored}"}
             continue
-        missing = [name for name, value in values.items() if value is None]
+        missing = [name for name in _METRICS if not _is_number(group.get(name))]
         if missing:
-            models[model] = {"verdict": "insufficient",
-                             "reason": ", ".join(f"{name} is None" for name in missing)}
+            models[model] = {"verdict": "insufficient", "reason": ", ".join(
+                f"{name} is {group.get(name)}" for name in missing)}
             continue
-        recall, share = values["recall"], values["false_alarm_share"]
-        latency = values["median_latency_s"]
+        recall, share, latency = (group[name] for name in _METRICS)
         missed = []
+        # Unrounded: 60.01 must not be reported as 60.0, nor 0.4999 as 0.500.
         if recall < MIN_RECALL:
-            missed.append(f"recall {recall:.3f} < {MIN_RECALL}")
+            missed.append(f"recall {recall} < {MIN_RECALL}")
         if share > MAX_FALSE_ALARM_SHARE:
-            missed.append(f"false_alarm_share {share:.3f} > {MAX_FALSE_ALARM_SHARE}")
+            missed.append(f"false_alarm_share {share} > {MAX_FALSE_ALARM_SHARE}")
         if latency >= MAX_MEDIAN_LATENCY_S:
-            missed.append(f"median_latency_s {latency:.1f} >= {MAX_MEDIAN_LATENCY_S}")
+            missed.append(f"median_latency_s {latency} >= {MAX_MEDIAN_LATENCY_S}")
         models[model] = {"verdict": "fail", "missed": missed} if missed else {"verdict": "pass"}
     verdicts = {verdict["verdict"] for verdict in models.values()}
     overall = ("use_free_model" if "pass" in verdicts
@@ -425,7 +424,7 @@ def decision_markdown(summary: dict[str, dict], decision: dict) -> str:
         verdict = decision["models"][model]
         kind = verdict["verdict"]
         detail = ("; ".join(verdict["missed"]) if kind == "fail"
-                  else verdict.get("reason", ""))
+                  else " ".join(verdict.get("reason", "").split()))
         lines.append(f"- {model}: {kind}" + (f" ({detail})" if detail else ""))
     lines.append(f"Overall: {decision['overall']}")
     return "\n".join(lines)
