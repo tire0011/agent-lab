@@ -18,7 +18,10 @@ the pure, model-free half of that measurement:
   ``median_latency_s``), counting rows that lack their score fields as
   unscored instead of guessing them (#1188 part B, #1199);
 - :func:`summary_markdown` renders that per-model summary as a markdown
-  table, one row per model (#1188 part C, #1200).
+  table, one row per model (#1188 part C, #1200);
+- :func:`prereview_decision` applies the #1170 pass/fail rule to a summary
+  with an overall verdict, and :func:`decision_markdown` renders the table
+  plus one verdict line per model (#1314 part 1, #1316).
 
 Nothing here calls a model or touches the network; the script
 ``scripts/local_prereview_replay.py`` does the IO.
@@ -347,4 +350,82 @@ def summary_markdown(summary: dict[str, dict]) -> str:
         group = summary[model]
         cells = [_markdown_cell(group.get(column)) for column in SUMMARY_COLUMNS]
         lines.append(f"| {model} | " + " | ".join(cells) + " |")
+    return "\n".join(lines)
+
+
+#: Pass limits of the #1170 rule applied by :func:`prereview_decision`: a model
+#: passes when recall >= MIN_RECALL, false_alarm_share <= MAX_FALSE_ALARM_SHARE
+#: and median_latency_s < MAX_MEDIAN_LATENCY_S (exactly 60 s fails).
+MIN_RECALL = 0.50
+MAX_FALSE_ALARM_SHARE = 0.20
+MAX_MEDIAN_LATENCY_S = 60.0
+
+#: Default ``min_scored``: fewer scored rows make a model ``insufficient``.
+MIN_SCORED = 20
+
+_METRICS = ("recall", "false_alarm_share", "median_latency_s")
+
+
+def prereview_decision(summary: dict[str, dict], *, unavailable: dict | None = None,
+                       min_scored: int = MIN_SCORED) -> dict:
+    """Apply the #1170 rule to a :func:`summarize` result (pure; #1314 part 1).
+
+    Returns ``{"models": {model: verdict}, "overall": ...}``, one verdict per
+    model of *summary* plus every model of *unavailable*: ``unavailable``
+    with the given reason; ``insufficient`` when scored rows < *min_scored*
+    or a metric is None (never treated as 0); ``fail`` with ``missed`` listing
+    each missed limit and its value; ``pass`` when all limits hold. ``overall``
+    is ``use_free_model`` when any model passes, ``no_free_model`` when every
+    model fails, otherwise ``not_decided``.
+    """
+    unavailable = dict(unavailable or {})
+    models = {}
+    for model in sorted(set(summary) | set(unavailable)):
+        if model in unavailable:
+            models[model] = {"verdict": "unavailable", "reason": str(unavailable[model])}
+            continue
+        group = summary[model]
+        values = {name: group.get(name) for name in _METRICS}
+        scored = group.get("scored")
+        if not isinstance(scored, int) or scored < min_scored:
+            models[model] = {"verdict": "insufficient",
+                             "reason": f"scored {scored} < min_scored {min_scored}"}
+            continue
+        missing = [name for name, value in values.items() if value is None]
+        if missing:
+            models[model] = {"verdict": "insufficient",
+                             "reason": ", ".join(f"{name} is None" for name in missing)}
+            continue
+        recall, share = values["recall"], values["false_alarm_share"]
+        latency = values["median_latency_s"]
+        missed = []
+        if recall < MIN_RECALL:
+            missed.append(f"recall {recall:.3f} < {MIN_RECALL}")
+        if share > MAX_FALSE_ALARM_SHARE:
+            missed.append(f"false_alarm_share {share:.3f} > {MAX_FALSE_ALARM_SHARE}")
+        if latency >= MAX_MEDIAN_LATENCY_S:
+            missed.append(f"median_latency_s {latency:.1f} >= {MAX_MEDIAN_LATENCY_S}")
+        models[model] = {"verdict": "fail", "missed": missed} if missed else {"verdict": "pass"}
+    verdicts = {verdict["verdict"] for verdict in models.values()}
+    overall = ("use_free_model" if "pass" in verdicts
+               else "no_free_model" if verdicts == {"fail"}
+               else "not_decided")
+    return {"models": models, "overall": overall}
+
+
+def decision_markdown(summary: dict[str, dict], decision: dict) -> str:
+    """The :func:`summary_markdown` table plus one verdict line per model.
+
+    Each model of ``decision["models"]`` gets exactly one ``- <model>:
+    <verdict>`` line (``fail`` lists the missed limits, ``insufficient`` /
+    ``unavailable`` the reason), then an ``Overall: <overall>`` line. Pure.
+    """
+    lines = [summary_markdown(summary), ""]
+    for model in sorted(decision["models"]):
+        verdict = decision["models"][model]
+        kind = verdict["verdict"]
+        detail = ("; ".join(verdict["missed"]) if kind == "fail"
+                  else verdict.get("reason", ""))
+        lines.append(f"- {model}: {kind}" + (f" ({detail})" if detail else ""))
+    lines.append(f"Overall: {decision['overall']}")
     return "\n".join(lines)
