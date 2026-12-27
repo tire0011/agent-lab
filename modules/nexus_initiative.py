@@ -268,15 +268,48 @@ def _is_pipeline_crash(status: Any, error: Any) -> bool:
     return status == "failed" and str(error or "").startswith(PIPELINE_CRASH_ERROR_PREFIX)
 
 
+# #1305: the error prefix of a fail-closed timing check (verification.py).
+_TIMING_FAILED_CLOSED_PREFIX = "timing check failed closed: "
+
+
+def _timing_host_fault_kind(error: Any) -> tuple[str, int | None] | None:
+    """The reason code when a fail-closed timing check hit a host fault (#1305).
+
+    ``pytest_exit`` with rc 2/4/5 (collection or usage error, nothing
+    collected) and ``exception`` are host faults: a paid retry on the same
+    main SHA cannot succeed while the fault persists. Every other no-verdict
+    kind (no_failed_ids, canary_missing, observer, a signal kill) and any
+    unrecognized string stay ordinary rows, so callers fail open on what
+    they do not recognize.
+    """
+    from modules import timing_check
+
+    text = str(error or "")
+    if not text.startswith(_TIMING_FAILED_CLOSED_PREFIX):
+        return None
+    kind = timing_check.error_kind(text[len(_TIMING_FAILED_CLOSED_PREFIX):])
+    if kind is None:
+        return None
+    code, rc = kind
+    if code == "exception" or (code == "pytest_exit" and rc in (2, 4, 5)):
+        return kind
+    return None
+
+
 def _is_host_blocker(status: Any, error: Any) -> bool:
-    """A run blocked by a host-level git fault, not the issue's code (#1115).
+    """A run blocked by a host-level fault, not the issue's code (#1115, #1305).
 
     A fetch that still fails after the worktree-admin heal is a host blocker:
     the issue's attempt is not counted and the tick stops starting new work.
+    #1305: so is a fail-closed timing check on a host fault (pytest_exit rc
+    2/4/5, exception) - that run is parked for review, but it is not an
+    attempt and the issue gets no paid retry on the same main SHA.
     """
     from modules.git_worktree_health import HOST_BLOCKER_ERROR_PREFIX
 
-    return status == "failed" and str(error or "").startswith(HOST_BLOCKER_ERROR_PREFIX)
+    if status == "failed" and str(error or "").startswith(HOST_BLOCKER_ERROR_PREFIX):
+        return True
+    return status == "needs_review" and _timing_host_fault_kind(error) is not None
 
 
 def _is_goal_policy_rejection(status: Any, error: Any) -> bool:
@@ -1343,6 +1376,13 @@ class NexusInitiativeService:
                 "The crash says nothing about this issue. It returns on its own once "
                 "origin/main has a commit newer than the last crash; no human decision is needed."
             )
+        elif attempts.get("timing_host_fault"):
+            # #1305: a host fault says nothing about the issue's code either.
+            stop = "Nexus paused this issue: its timing check hit a host fault, not the issue's code."
+            how_on = (
+                "The fault says nothing about this issue. It returns on its own once "
+                "origin/main has a commit newer than the failed run; no human decision is needed."
+            )
         else:
             stop = f"Nexus stopped working on this issue: it used up its {len(detail['experiment_ids'])} attempts."
             how_on = "Nexus does not start it again on its own; a human has to decide how it goes on."
@@ -1373,7 +1413,8 @@ class NexusInitiativeService:
         blocked. Pipeline crashes are not attempts (#467): after
         ``_MAX_ISSUE_ATTEMPTS`` crashes the issue waits for a newer commit on
         main. The newest integration-conflict stop is not an attempt (#485),
-        older ones are.
+        older ones are. A fail-closed timing check on a host fault is not an
+        attempt either (#1305): one such run parks the issue until main moves.
         """
         # issue -> experiment -> (when, why it failed)
         failed: dict[int, dict[str, tuple[str, str]]] = {}
@@ -1389,6 +1430,8 @@ class NexusInitiativeService:
         conflicted: set[int] = set()
         # issue -> experiment -> (when it ended, the crash)
         crashes: dict[int, dict[str, tuple[str, str]]] = {}
+        # issue -> experiment -> (when it ended, the host fault) (#1305)
+        host_faults: dict[int, dict[str, tuple[str, str]]] = {}
         blocked: set[int] = set()
         for table in ("github_experiment_links", "github_work_links"):
             try:
@@ -1424,6 +1467,15 @@ class NexusInitiativeService:
                     crashes.setdefault(number, {})[str(row["experiment_id"])] = (
                         str(row["ended_at"] or ""),
                         str(row["error"]),
+                    )
+                    continue
+                # #1305: a fail-closed timing check on a host fault is a host
+                # blocker too, but unlike a git fault it parks this issue
+                # until main moves (below) instead of stopping the whole tick.
+                if _timing_host_fault_kind(row["error"]) is not None:
+                    host_faults.setdefault(number, {})[str(row["experiment_id"])] = (
+                        str(row["ended_at"] or row["created_at"] or ""),
+                        str(row["error"] or ""),
                     )
                     continue
                 # A host blocker (#1115) is not an attempt either: the host's
@@ -1525,7 +1577,7 @@ class NexusInitiativeService:
         blocked.update(n for n, count in counted.items() if count >= limit[n])
         blocked.update(exhausted)
         crash_limited = {n: a for n, a in crashes.items() if len(a) >= _MAX_ISSUE_ATTEMPTS}
-        main_commit = self._main_commit_time() if crash_limited else None
+        main_commit = self._main_commit_time() if crash_limited or host_faults else None
         for number, attempts in crash_limited.items():
             ended = [_parse_timestamp(when) for when, _ in attempts.values()]
             if main_commit is not None and all(ended) and main_commit > max(ended):
@@ -1535,6 +1587,23 @@ class NexusInitiativeService:
                     "experiment_ids": sorted(attempts),
                     "last_reason": _last_reason(attempts),
                     "pipeline_crash": True,
+                }
+            blocked.add(number)
+        # #1305: an issue whose run failed closed on a timing-check host fault
+        # gets no paid retry on the same main SHA - the retry cannot succeed
+        # while the fault persists. Like a pipeline crash (#467) the run is
+        # not an attempt; unlike crashes, a single host fault already parks
+        # the issue, and it re-opens once main has a commit newer than the
+        # failure. An unreadable main date or timestamp keeps the block.
+        for number, attempts in host_faults.items():
+            ended = [_parse_timestamp(when) for when, _ in attempts.values()]
+            if main_commit is not None and all(ended) and main_commit > max(ended):
+                continue
+            if number not in blocked:
+                exhausted[number] = {
+                    "experiment_ids": sorted(attempts),
+                    "last_reason": _last_reason(attempts),
+                    "timing_host_fault": True,
                 }
             blocked.add(number)
         return blocked, exhausted
@@ -3171,7 +3240,13 @@ class NexusInitiativeService:
                 result = preflight(issue_text, self._preflight_repo())
                 if result.status == "blocked":
                     failing_ids = sorted(result.failing_ids)
-                    signature = _sha256("\n".join(failing_ids).encode())
+                    # #1305: a host-fault block carries its reason, and the
+                    # signature covers it too - distinct faults (rc=2 vs rc=5
+                    # vs an exception) never share one signature, and the
+                    # retries the block saved stay countable from this log.
+                    reason = str(result.error or "")
+                    signed = failing_ids + ([reason] if reason else [])
+                    signature = _sha256("\n".join(signed).encode())
                     short_tails = {
                         test_id: "\n".join(str(tail).splitlines()[-40:])[-4000:]
                         for test_id, tail in (result.tails or {}).items()
@@ -3187,6 +3262,7 @@ class NexusInitiativeService:
                                     "ids": failing_ids,
                                     "tails": short_tails,
                                     "signature": signature,
+                                    "error": reason[:600],
                                     "main_sha": result.main_sha,
                                     "issue_hash": _sha256(issue_text.encode()),
                                 },

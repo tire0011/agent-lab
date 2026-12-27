@@ -728,7 +728,11 @@ class VerificationMixin:
         except (KeyboardInterrupt, SystemExit) as exc:
             result, control = f"error: interrupted ({type(exc).__name__})", None
         except Exception as exc:  # noqa: BLE001 - a crashed check is no verdict
-            result, control = f"error: {type(exc).__name__}: {str(exc)[:500]}", None
+            # #1305: the same reason code as a check-internal exception, so the
+            # host-blocker marking recognizes a crash outside the check too.
+            result, control = (
+                f"error: exception {type(exc).__name__}: {redact_outbound(str(exc))[:120]}", None,
+            )
 
         if result == "ok":
             elog.info("verifying", "timing_check_passed", "Slow-machine check passed")
@@ -793,9 +797,10 @@ class VerificationMixin:
             )
         # #1305: the reason code as its own field, so a fail-closed run is
         # diagnosable from the event alone. Host-fault kinds (pytest_exit with
-        # rc 2/4/5, exception) are marked as host blockers by the gate
-        # preflight, which fails the paid start closed on the same main SHA -
-        # the treatment a fails_without_drift verdict gets via its drift-0 run.
+        # rc 2/4/5, exception) are marked as host blockers in the initiative's
+        # retry selection, which parks the issue until main moves, and in the
+        # gate preflight - the treatment a fails_without_drift verdict gets
+        # via its drift-0 run.
         kind = timing_check_module.error_kind(result)
         elog.warning(
             "verifying", "timing_check_failed_closed", error, tails=tails,

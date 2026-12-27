@@ -26,6 +26,9 @@ class PreflightResult:
     # The main commit the verdict is for; a blocked issue is retried only
     # once main has moved past it (or the issue text changed).
     main_sha: str = ""
+    # #1305: the fail-closed reason of a host-fault block (``error: ...``), so
+    # the block record says which fault refused the paid start.
+    error: str = ""
 
     def __post_init__(self) -> None:
         if self.status not in {"passed", "blocked", "skipped"}:
@@ -116,6 +119,7 @@ def preflight(issue_text: str, repo: str | Path, budget_s: float = 300) -> Prefl
             return PreflightResult("skipped", seconds=elapsed, main_sha=sha)
         return PreflightResult(
             verdict.status, verdict.failing_ids, verdict.tails, elapsed, main_sha=sha,
+            error=verdict.error,
         )
     except BaseException:
         # This is deliberately broader than Exception: a gate that cannot give
@@ -165,7 +169,9 @@ def _run(issue_text: str, worktree: Path, started: float, budget: float) -> Pref
         # Any other no-verdict result keeps failing open, as before.
         code, rc = kind
         if code == "exception" or (code == "pytest_exit" and rc in (2, 4, 5)):
-            return PreflightResult("blocked")
+            # The reason travels with the block (#1305): the record must say
+            # which host fault refused the paid start, not just "blocked".
+            return PreflightResult("blocked", error=result)
         return PreflightResult("skipped")
     failing = sorted(set(timing_check.flagged_tests(result)))
     if failing:
