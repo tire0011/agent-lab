@@ -721,14 +721,17 @@ class VerificationMixin:
                     worktree_path, flagged, on_process=track,
                     python=self.test_python_executable, tails=control_tails, **options,
                 )
-                if control is None:
+                if isinstance(control, str):
+                    result, control = control, None
+                elif control is None:
                     result = "error: control run without drift gave no verdict"
         except HungTest:
             raise
         except (KeyboardInterrupt, SystemExit) as exc:
             result, control = f"error: interrupted ({type(exc).__name__})", None
         except Exception as exc:  # noqa: BLE001 - a crashed check is no verdict
-            result, control = f"error: {type(exc).__name__}: {str(exc)[:500]}", None
+            control = None
+            result = f"error: exception {type(exc).__name__}: {redact_outbound(str(exc))[:120]}"
 
         if result == "ok":
             elog.info("verifying", "timing_check_passed", "Slow-machine check passed")
@@ -791,7 +794,13 @@ class VerificationMixin:
             error = self._triage_timing_failures(
                 experiment_id, worktree_path, tails, sorted(paths), error, elog,
             )
-        elog.warning("verifying", "timing_check_failed_closed", error, tails=tails)
+        if timing_check_module.host_fault(result):
+            # Retry selection holds the issue while main is at this commit (#1305).
+            from modules.gate_preflight import main_sha
+
+            error += f"\nmain_sha={main_sha(self.repo_root) or 'unknown'}"
+        elog.warning("verifying", "timing_check_failed_closed", error, tails=tails,
+                     error_kind=timing_check_module.error_kind(result))
         return STATUS_NEEDS_REVIEW, error
 
     def _triage_timing_failures(

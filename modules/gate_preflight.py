@@ -26,6 +26,8 @@ class PreflightResult:
     # The main commit the verdict is for; a blocked issue is retried only
     # once main has moved past it (or the issue text changed).
     main_sha: str = ""
+    # The host fault (``error: ...``) behind a block without failing ids (#1305).
+    error: str = ""
 
     def __post_init__(self) -> None:
         if self.status not in {"passed", "blocked", "skipped"}:
@@ -116,6 +118,7 @@ def preflight(issue_text: str, repo: str | Path, budget_s: float = 300) -> Prefl
             return PreflightResult("skipped", seconds=elapsed, main_sha=sha)
         return PreflightResult(
             verdict.status, verdict.failing_ids, verdict.tails, elapsed, main_sha=sha,
+            error=verdict.error,
         )
     except BaseException:
         # This is deliberately broader than Exception: a gate that cannot give
@@ -154,8 +157,11 @@ def _run(issue_text: str, worktree: Path, started: float, budget: float) -> Pref
     result = timing_check.run_timing_check(
         worktree, tests, drift_ms=0, on_process=observe, tails=tails
     )
-    if timed_out.is_set() or result == "error":
+    if timed_out.is_set():
         return PreflightResult("skipped")
+    if timing_check.host_fault(result):
+        # Blocks like tests failing without drift, until main moves (#1305).
+        return PreflightResult("blocked", error=result)
     failing = sorted(set(timing_check.flagged_tests(result)))
     if failing:
         return PreflightResult("blocked", failing, tails)
