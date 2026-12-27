@@ -707,7 +707,7 @@ def forecast_diff_lines(issue_body: Any, history: Iterable[tuple[Any, Any]]) -> 
 def backtest(rows: Iterable[tuple[Any, Any, Any, Any]], threshold: int = 300) -> dict[str, Any]:
     """Backtest :func:`forecast_diff_lines` over finished experiments, purely (#1225).
 
-    *rows* are ``(experiment_id, ended_at, body, real_lines)`` tuples; they are
+    *rows* are ``(issue_number, ended_at, body, real_lines)`` tuples; they are
     sorted by *ended_at* here, so the caller's order does not matter. Each row
     is forecast from only the earlier rows - a row never sees its own or a
     later row's history. An earlier row enters the history as
