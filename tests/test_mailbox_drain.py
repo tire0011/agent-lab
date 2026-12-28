@@ -179,6 +179,20 @@ class InboxDrainTests(unittest.TestCase):
 
             self.assertEqual(len(calls), 2)
 
+    def test_empty_inbox_needs_no_second_sync(self) -> None:
+        """#1322: the poll has just synced; an idle inbox must not sync again."""
+        calls: list[int] = []
+
+        def resync() -> bool:
+            calls.append(1)
+            return True
+
+        with _InboxTempDir() as inbox:
+            outcome = _drain(_DrainProcessor(inbox), resync=resync)
+
+            self.assertEqual(calls, [])
+            self.assertEqual(outcome.status, "processed")
+
     def test_failed_resync_ends_the_drain_without_losing_earlier_work(self) -> None:
         def arrive(pass_number: int) -> None:
             _write(inbox, f"later-{pass_number}.md")
