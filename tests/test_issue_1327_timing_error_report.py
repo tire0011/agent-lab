@@ -86,3 +86,42 @@ def test_pure_function_and_db_default(db, monkeypatch):
     assert r["preflight_blocks"] == []
     monkeypatch.setenv("NEXUS_PROD_DB_SNAPSHOT", str(db))
     assert run_cli("--since", SINCE, "--until", UNTIL, "--json").returncode == 0
+
+def test_utc_normalization_forms():
+    # #1334: UTC forms fromisoformat accepts (3.11+ directly; _utc normalizes
+    # them on older Pythons) that SQLite julianday() cannot parse raw.
+    from scripts.timing_error_report import _utc
+    for raw in ("2026-08-01T00:00:00+00:00", "2026-08-01T00:00:00+0000",
+                "20260801T000000Z", "2026-08-01T00:00:00Z",
+                "2026-08-01T00:00:00+00:00:00", "20260801T000000+0000"):
+        dt = _utc(raw)
+        assert dt is not None and dt.isoformat() == "2026-08-01T00:00:00+00:00", raw
+    for bad in ("2026-08-01T00:00:00", "2026-08-01T00:00:00+02:00",
+                "2026-08-01T00:00:00+0200", "not-a-date"):
+        assert _utc(bad) is None, bad
+
+def test_nonstandard_bounds_normalized_in_queries(db):
+    # Raw strings above make julianday() return NULL (silent zeros); the
+    # normalized isoformat bounds must give the same report as the plain forms.
+    base = report(db)
+    assert base["host_faults"]["count"] > 0
+    for since, until in [("2026-08-01T00:00:00+0000", "2026-08-15T00:00:00+0000"),
+                         ("20260801T000000Z", "20260815T000000Z"),
+                         ("2026-08-01T00:00:00+00:00:00", "2026-08-15T00:00:00+00:00:00")]:
+        assert report(db, since, until) == base
+
+def test_repeated_on_same_main_lower_bound(db):
+    from scripts.timing_error_report import count_timing_errors
+    assert "lower bound" in (count_timing_errors.__doc__ or "")
+    out = run_cli("--db", str(db), "--since", SINCE, "--until", UNTIL).stdout
+    assert "lower bound" in out
+    # A later paid retry that succeeded or failed without a main_sha marker is
+    # not counted, so repeated_on_same_main stays a lower bound.
+    rows = [
+        {"id": "a", "issue": 1, "status": "needs_review", "created_at": _ts(2), "error": FAULT + "\nmain_sha=s1"},
+        {"id": "b", "issue": 1, "status": "succeeded", "created_at": _ts(3), "error": ""},
+        {"id": "c", "issue": 1, "status": "needs_review", "created_at": _ts(4), "error": "unrelated review error"},
+    ]
+    r = count_timing_errors(rows, [])
+    assert r["host_faults"] == {"count": 1, "issues": [1]}
+    assert r["repeated_on_same_main"] == {"count": 0, "issues": []}
