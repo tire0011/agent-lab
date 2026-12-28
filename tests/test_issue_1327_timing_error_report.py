@@ -125,3 +125,26 @@ def test_repeated_on_same_main_lower_bound(db):
     r = count_timing_errors(rows, [])
     assert r["host_faults"] == {"count": 1, "issues": [1]}
     assert r["repeated_on_same_main"] == {"count": 0, "issues": []}
+
+
+@pytest.mark.parametrize("failure", ["KeyboardInterrupt", "RuntimeError", "sqlite3.OperationalError"])
+def test_restart_after_second_query_failure(db, failure):
+    args = ("--db", str(db), "--since", SINCE, "--until", UNTIL)
+    before = db.read_bytes()
+    code = f"""
+import runpy, sqlite3, sys
+connect = sqlite3.connect
+class Broken(sqlite3.Connection):
+    def execute(self, sql, *args):
+        if 'nexus_initiative_log' in sql:
+            raise {failure}('second query failed')
+        return super().execute(sql, *args)
+sqlite3.connect = lambda *a, **kw: connect(*a, factory=Broken, **kw)
+sys.argv.pop(0)
+runpy.run_path(sys.argv[0], run_name='__main__')
+"""
+    result = subprocess.run([sys.executable, "-c", code, SCRIPT, *args], capture_output=True, text=True)
+    assert result.returncode and "second query failed" in result.stderr and not result.stdout
+    first, second = run_cli(*args), run_cli(*args)
+    assert first.returncode == second.returncode == 0 and first.stdout == second.stdout
+    assert db.read_bytes() == before
