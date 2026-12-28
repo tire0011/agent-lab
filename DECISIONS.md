@@ -688,6 +688,21 @@ Decision log for architecture and operating choices.
   command line without `--mlock`, and `nexus-llama-model.sh tune show` reports
   `MLOCK=0`.
 
+### D-030: Neither the forecast gate nor the split line-limit rule is used (#1215)
+
+- Status: Accepted
+- Decision: no paid start is gated on `forecast_diff_lines`; `_split_issue`
+  adds no whole-diff line limit to parts that state none.
+- Why: the forecast gate failed on #1184 (precision 0.577, 82/142, below the
+  0.70 required) and is not built; part 1 (#1319) never merged (3 attempts,
+  all review-blocked), so `docs/measurements/1215_line_cap.md` is not on main
+  and the line-limit rule is not decided.
+- Part 1 numbers (unmerged probe branch, per issue, 30 days to 2026-12-27):
+  whole_diff_cap 25 issues, median 179 lines, 4.0 % over 300; no_cap 161
+  issues, median 283 lines, 44.7 % over 300; gap 40.7 pp.
+- Revisit if: a merged part 1 file on main passes the fixed rule (both groups
+  >= 15 issues, gap >= 20 pp), or precision reaches >= 0.70 with recall >= 0.4.
+
 ## Under evaluation
 
 ### D-007: Replace unnecessary custom orchestration with OpenAI Agents SDK patterns
