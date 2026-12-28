@@ -269,7 +269,7 @@ def _drain_inbox(
     queue and the lock owner is the only one who can notice a message that arrived
     while it was busy, hence the rescan. Only unseen files are processed again, so
     deferred/retrying messages wait for a later invocation. ``resync`` refreshes the
-    checkout between passes (new messages arrive as commits); a failed resync ends
+    checkout after a pass that did work (new messages arrive as commits); a failed resync ends
     the drain as ``sync_failed`` - completed work stands, but it is a fault, not a
     clean poll. ``limits`` bounds the loop between passes, never inside one."""
     started = time.monotonic()
@@ -288,7 +288,8 @@ def _drain_inbox(
     passes = 1
     status = "processed"
     while True:
-        if resync is not None and not resync():
+        # An empty first pass took no time, so the checkout is still fresh (#1322).
+        if resync is not None and results and not resync():
             logger.warning("Mailbox drain stopped run=%s reason=sync_failed pass=%d", run_name, passes)
             status = "sync_failed"
             break

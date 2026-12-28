@@ -61,7 +61,7 @@ _INTERRUPTED_BY_RESTART_ERROR = "interrupted by service restart"
 # so terminal runs older than this many hours lose the directory (row, log and branch
 # are kept). ``0`` or anything unparsable disables cleanup - a typo must not start deleting.
 WORKTREE_RETENTION_ENV_VAR = "NEXUS_EXPERIMENT_WORKTREE_RETENTION_HOURS"
-DEFAULT_WORKTREE_RETENTION_HOURS = 7 * 24
+DEFAULT_WORKTREE_RETENTION_HOURS = 3 * 24  # #1322: a week filled the disk
 
 # Adoption statuses that still need the experiment's worktree, whatever its age.
 _ADOPTION_TERMINAL_STATUSES = ("adopted", "needs_review", "failed", "interrupted")

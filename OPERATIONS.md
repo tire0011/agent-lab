@@ -72,7 +72,7 @@ Optional, for experiment worktree retention (issue #376). Every experiment
 keeps its worktree under `~/agent-worktrees/<experiment-id>` after it ends; the
 API at startup and every `nexus_tick` run remove those that are no longer needed.
 
-- `NEXUS_EXPERIMENT_WORKTREE_RETENTION_HOURS` (default 168, i.e. 7 days) - how
+- `NEXUS_EXPERIMENT_WORKTREE_RETENTION_HOURS` (default 72, i.e. 3 days) - how
   long after its `ended_at` a terminal experiment (`succeeded`, `failed`,
   `interrupted`, `timed_out`, `needs_review`, `cancelled`, `rejected`,
   `retired`) keeps its
