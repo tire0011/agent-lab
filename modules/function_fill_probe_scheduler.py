@@ -1,4 +1,8 @@
-"""#1344: one pinned function-fill case per idle tick under the draft lock."""
+"""#1344 (#1332 part 4): function-fill probe scheduler; one case per idle tick in a daemon thread
+holding the draft lock, only where neither a draft nor the speed probe started. Completion tracks
+distinct (module, function, commit) identities so duplicate rows cannot finish an incomplete run;
+the last case stores summary_markdown under service_settings function_fill_probe_last. Never raises;
+NEXUS_FUNCTION_FILL_PROBE=0 turns it off; a held lock, lease or finished run starts nothing."""
 
 import logging
 import os
@@ -6,8 +10,6 @@ import sqlite3
 import statistics
 import threading
 from collections import Counter
-from contextlib import closing
-from operator import itemgetter
 from datetime import datetime, timezone
 
 from modules.local_function_probe import default_run_tests, run_next_case
@@ -53,46 +55,43 @@ def summary_markdown(rows):
     valid = [r for r in rows if r.get("outcome") != "invalid_case"]
     passes = [r for r in valid if r.get("outcome") == "pass"]
     repaired = sum(1 for r in passes if r.get("repair_round"))
-    rate = f"{len(passes)}/{len(valid)} ({len(passes)/len(valid):.1%})" if valid else "n/a"
-    if len(valid) < 8:
-        decision = "No verdict. Replace invalid cases by the same rule."
-    elif len(passes) >= 4:
-        decision = "Open an issue for paid runs to delegate single function bodies locally."
-    elif passes:
-        decision = "Inspect rejected and failing answers and change one thing."
-    else:
-        decision = "This model is unsuitable for code in this form. Use only for short judgements."
     lines = ["## Function-fill probe summary", "", f"- cases: {len(rows)} (valid: {len(valid)})",
-             f"- pass rate: {rate}", "- outcomes: " + (", ".join(f"{k}={v}" for k, v in sorted(outcomes.items())) or "none"),
+             "- outcomes: " + (", ".join(f"{k}={v}" for k, v in sorted(outcomes.items())) or "none"),
              f"- passes without repair round: {len(passes) - repaired}", f"- passes with repair round: {repaired}"]
     for label, key in (("seconds", "seconds"), ("prompt tokens", "prompt_tokens"), ("answer tokens", "answer_tokens")):
         values = [float(r[key]) for r in valid if r.get(key) is not None]
         lines.append(f"- median {label}: {format(statistics.median(values), 'g') if values else 'n/a'}")
-    lines.extend(["", decision, "", "#1332 reference only: 0/122 full passes on whole changes, not directly comparable."])
     return "\n".join(lines) + "\n"
 
+def _case_rows(db_path, cases):
+    """One row per distinct case identity (the latest); empty when the table is missing or unreadable."""
+    keys = {(c["module"], c["function"], c["commit"]) for c in cases}
+    try:
+        with sqlite3.connect(db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = [dict(r) for r in conn.execute(
+                'SELECT module, function, "commit", outcome, prompt_tokens, answer_tokens, seconds, repair_round'
+                ' FROM local_function_fills ORDER BY id')
+                if (r["module"], r["function"], r["commit"]) in keys]
+            return list({(r["module"], r["function"], r["commit"]): r for r in rows}.values())
+    except sqlite3.Error:
+        return []
 
-def _finished(db_path, cases):
-    """Recover a missing summary after a crash following the final insert."""
-    key = itemgetter("module", "function", "commit")
-    wanted = set(map(key, cases))
-    with closing(sqlite3.connect(db_path)) as conn, conn:
-        conn.row_factory = sqlite3.Row
-        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='local_function_fills'").fetchone():
-            return False
-        rows = {key(r): dict(r) for r in conn.execute("SELECT * FROM local_function_fills ORDER BY id")
-                if key(r) in wanted}
-        if rows.keys() != wanted:
-            return False
-        markdown = summary_markdown(rows.values())
-        conn.execute("CREATE TABLE IF NOT EXISTS service_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)")
-        current = conn.execute("SELECT value FROM service_settings WHERE key=?", (SETTING_KEY,)).fetchone()
-        if not current or current[0] != markdown:
+def _all_done(rows, cases):
+    """Every case identity has a row; duplicate rows for one case never finish the run."""
+    done = {(r["module"], r["function"], r["commit"]) for r in rows}
+    return all((c["module"], c["function"], c["commit"]) in done for c in cases)
+
+def _store_summary(db_path, markdown):
+    try:  # upsert guarded by WHERE, so storing the same summary twice writes nothing
+        with sqlite3.connect(db_path) as conn:
+            conn.execute("CREATE TABLE IF NOT EXISTS service_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)")
             conn.execute("INSERT INTO service_settings (key, value, updated_at) VALUES (?, ?, ?)"
-                         " ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                         " ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at"
+                         " WHERE service_settings.value != excluded.value",
                          (SETTING_KEY, markdown, datetime.now(timezone.utc).isoformat()))
-        return True
-
+    except Exception as exc:  # noqa: BLE001 - a lost record must not fail anything
+        logger.warning("function-fill probe: could not store %s: %s", SETTING_KEY, exc)
 
 def _run_case_guarded(*, db_path, repo, cases, lock):
     try:
@@ -101,12 +100,12 @@ def _run_case_guarded(*, db_path, repo, cases, lock):
             run_next_case(db_path, repo, cases, LlamaCppClient(), default_run_tests)
         except Exception as exc:  # noqa: BLE001 - a failed case stays retryable
             logger.warning("function-fill probe: case runner failed: %s", exc)
-        _finished(db_path, cases)
-    except Exception:
-        logger.exception("function-fill probe: summary failed")
+        if _all_done(rows := _case_rows(db_path, cases), cases):
+            _store_summary(db_path, summary_markdown(rows))
     finally:
-        lock.release()
-
+        try:
+            lock.release()
+        except Exception: logger.warning("function-fill probe: lock release failed", exc_info=True)  # noqa: BLE001
 
 def maybe_start_case(db_path, repo, *, cases=None, lock=None):
     """Start one case in a daemon thread on an idle tick; never raises; the lock is held for the whole case."""
@@ -115,11 +114,14 @@ def maybe_start_case(db_path, repo, *, cases=None, lock=None):
         if (os.environ.get(ENV_ENABLED) or "").strip().lower() in {"0", "false", "off", "no"}:
             return False
         cases = list(cases) if cases is not None else CASES
+        if _all_done(rows := _case_rows(db_path, cases), cases):
+            _store_summary(db_path, summary_markdown(rows))  # heals a crash that lost the summary
+            return False  # every case has a row: the run is finished
         lock = lock or _default_draft_lock()
         if lock is None or not lock.acquire(blocking=False):
             return False  # no lock to hold, or a draft/probe holds the CPU/RAM
         try:
-            if _replay_lease_held(db_path, datetime.now(timezone.utc)) or _finished(db_path, cases):
+            if _replay_lease_held(db_path, datetime.now(timezone.utc)):
                 lock.release()
                 return False
             _case_thread = threading.Thread(target=_run_case_guarded, daemon=True, name="nexus-function-fill-probe",
