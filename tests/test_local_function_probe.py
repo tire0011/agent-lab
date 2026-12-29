@@ -315,3 +315,35 @@ def test_unrelated_io_error_propagates_and_stays_retryable(repo, monkeypatch):
         probe.run_next_case(db, str(root), [case], FakeClient(ADD))
     monkeypatch.undo()
     assert _rows(db) == [] and probe.run_next_case(db, str(root), [case], FakeClient(ADD)) == "pass"
+
+
+def test_repeated_non_timeout_failures_are_bounded_and_move_on(repo):
+    # #1359: a case that fails every time (git worktree add, server down) stored nothing and was
+    # retried on every tick, blocking later cases; now the attempt bound finishes it as "error".
+    root, commit, db = repo
+    cases = [_case(commit, "add"), _case(commit, "sub")]
+    for _ in range(probe.MAX_CASE_ATTEMPTS - 1):
+        with pytest.raises(RuntimeError):
+            probe.run_next_case(db, str(root), cases, FakeClient(RuntimeError("boom")))
+        assert _rows(db) == []  # below the bound nothing is stored: the case stays retryable
+    # the attempt that reaches the bound stores an "error" row and returns it instead of raising
+    assert probe.run_next_case(db, str(root), cases, FakeClient(RuntimeError("boom"))) == "error"
+    (row,) = _rows(db)
+    assert row[0] == "add" and row[1] == "error" and row[2] == 0 and row[3] == 0 and row[4] == 0
+    with sqlite3.connect(db) as conn:  # the attempt count is retired with the case
+        assert conn.execute("SELECT * FROM local_function_attempts").fetchall() == []
+    assert probe.run_next_case(db, str(root), cases, FakeClient(SUB)) == "pass"  # next case, not add again
+    assert probe.run_next_case(db, str(root), cases, FakeClient(ADD)) is None  # every case has a row
+
+
+def test_failures_below_the_bound_do_not_poison_a_later_success(repo):
+    root, commit, db = repo
+    case = _case(commit, "add")
+    for _ in range(probe.MAX_CASE_ATTEMPTS - 1):
+        with pytest.raises(RuntimeError):
+            probe.run_next_case(db, str(root), [case], FakeClient(RuntimeError("boom")))
+    assert probe.run_next_case(db, str(root), [case], FakeClient(ADD)) == "pass"  # transient errors heal
+    (row,) = _rows(db)
+    assert row[1] == "pass"
+    with sqlite3.connect(db) as conn:  # the success retired the attempt count
+        assert conn.execute("SELECT * FROM local_function_attempts").fetchall() == []

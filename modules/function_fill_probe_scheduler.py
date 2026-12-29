@@ -1,8 +1,10 @@
 """#1344 (#1332 part 4): function-fill probe scheduler; one case per idle tick in a daemon thread
 holding the draft lock, only where neither a draft nor the speed probe started. Completion tracks
-distinct (module, function, commit) identities so duplicate rows cannot finish an incomplete run;
-the last case stores summary_markdown under service_settings function_fill_probe_last. Never raises;
-NEXUS_FUNCTION_FILL_PROBE=0 turns it off; a held lock, lease or finished run starts nothing."""
+distinct (module, function, commit) identities so duplicate rows cannot finish an incomplete run,
+and a case whose runner keeps failing is finished as ``error`` after a bounded attempt count
+(#1359) instead of blocking later cases; the last case stores summary_markdown under
+service_settings function_fill_probe_last. Never raises; NEXUS_FUNCTION_FILL_PROBE=0 turns it off;
+a held lock, lease or finished run starts nothing."""
 
 import logging
 import os
@@ -52,7 +54,7 @@ _case_thread = None  # the running case thread (test helper, like modules.local_
 
 def summary_markdown(rows):
     outcomes = Counter(str(r.get("outcome")) for r in rows)
-    valid = [r for r in rows if r.get("outcome") != "invalid_case"]
+    valid = [r for r in rows if r.get("outcome") not in ("invalid_case", "error")]  # no measurement stored
     passes = [r for r in valid if r.get("outcome") == "pass"]
     repaired = sum(1 for r in passes if r.get("repair_round"))
     lines = ["## Function-fill probe summary", "", f"- cases: {len(rows)} (valid: {len(valid)})",
@@ -98,7 +100,7 @@ def _run_case_guarded(*, db_path, repo, cases, lock):
         try:
             from modules.llama_cpp_client import LlamaCppClient
             run_next_case(db_path, repo, cases, LlamaCppClient(), default_run_tests)
-        except Exception as exc:  # noqa: BLE001 - a failed case stays retryable
+        except Exception as exc:  # noqa: BLE001 - a failed case is retried up to the runner's attempt bound
             logger.warning("function-fill probe: case runner failed: %s", exc)
         if _all_done(rows := _case_rows(db_path, cases), cases):
             _store_summary(db_path, summary_markdown(rows))
