@@ -1,4 +1,4 @@
-"""Tests for modules/local_function_probe.py (#1343): fake client, temporary repo and db."""
+"""Tests for modules/local_function_probe.py (#1343, #1355 follow-up): fake clients, temp repo and db."""
 import sqlite3
 import subprocess
 import tempfile
@@ -49,6 +49,20 @@ class FakeClient:
         return answer
 
 
+class AsyncFakeClient:
+    """``complete`` is a coroutine function, like LlamaCppClient.complete."""
+
+    def __init__(self, *answers):
+        self.answers, self.calls = list(answers), []
+
+    async def complete(self, prompt, **kwargs):
+        self.calls.append({"prompt": prompt, **kwargs})
+        answer = self.answers.pop(0)
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+
 class TimeoutException(Exception):
     """Timeout-specific class name, like httpx.TimeoutException."""
 
@@ -61,7 +75,7 @@ class ReasonedError(Exception):
 
 def _rows(db):
     with sqlite3.connect(db) as conn:
-        return conn.execute('SELECT function, outcome, prompt_tokens, answer_tokens, repair_round'
+        return conn.execute('SELECT function, outcome, prompt_tokens, answer_tokens, repair_round, seconds'
                             ' FROM local_function_fills').fetchall()
 
 
@@ -84,6 +98,8 @@ def test_correct_answer_then_repair_round_then_next_case_then_none(repo):
     assert "def sub(a, b):" in second.calls[0]["prompt"] and "def add(a, b):" not in second.calls[0]["prompt"]
     rows = _rows(db)
     assert rows[1][0] == "sub" and rows[1][1] == "pass" and rows[1][4] == 1
+    # the repair round prompt tokens are counted on top of the first prompt
+    assert rows[1][2] == sum(len(c["prompt"].encode()) // 4 for c in second.calls)
     assert probe.run_next_case(db, str(root), cases, FakeClient(ADD)) is None
     assert sorted(r[0] for r in rows) == ["add", "sub"]
 
@@ -108,6 +124,26 @@ def test_client_timeout_is_too_slow_and_the_worktree_is_gone(repo, signal):
     (row,) = _rows(db)
     assert len(client.calls) == 1 and row[1] == "too_slow" and row[4] == 0
     assert _worktrees() == before and len(_git(root, "worktree", "list").splitlines()) == 1
+
+
+def test_too_slow_row_counts_the_timed_out_call_seconds(repo):
+    root, commit, db = repo
+    client = FakeClient(TimeoutError("slow"), delay=0.5)
+    assert probe.run_next_case(db, str(root), [_case(commit, "add")], client) == "too_slow"
+    (row,) = _rows(db)
+    assert row[5] > 0.2  # seconds: the timed-out call's elapsed time is stored, not 0.0
+
+
+def test_timeout_matching_ignores_exception_messages(repo):
+    root, commit, db = repo
+    assert not probe._is_timeout(RuntimeError("invalid timeout parameter"))
+    assert not probe._is_timeout(RuntimeError("504 Gateway Timeout"))
+    assert not probe._is_timeout({"error": "Gateway Timeout"})
+    case = _case(commit, "add")
+    with pytest.raises(RuntimeError, match="invalid timeout parameter"):
+        probe.run_next_case(db, str(root), [case], FakeClient(RuntimeError("invalid timeout parameter")))
+    assert _rows(db) == []  # re-raised, not stored as too_slow; the case stays retryable
+    assert probe.run_next_case(db, str(root), [case], FakeClient(ADD)) == "pass"
 
 
 @pytest.mark.parametrize("answers", [[RuntimeError("boom")], [WRONG_SUB, RuntimeError("boom")],
@@ -139,3 +175,58 @@ def test_concurrent_runners_record_each_case_exactly_once(repo):
     assert sorted(map(str, outcomes)) == ["None", "pass"]
     assert sum(len(c.calls) for c in clients) == 1
     assert len(_rows(db)) == 1
+
+
+def test_write_lock_is_not_held_during_the_case(repo):
+    root, commit, db = repo
+    outcomes = []
+    thread = threading.Thread(target=lambda: outcomes.append(
+        probe.run_next_case(db, str(root), [_case(commit, "add")], FakeClient(ADD, delay=1.5))))
+    thread.start()
+    time.sleep(0.5)  # the runner is inside the case (pytest/model call), holding no lock
+    with sqlite3.connect(db, timeout=0.5) as conn:  # raises "database is locked" if a lock were held
+        conn.execute("CREATE TABLE IF NOT EXISTS other_writer (x)")
+    thread.join()
+    assert outcomes == ["pass"]
+
+
+def test_live_claim_is_skipped_and_an_expired_claim_is_taken_over(repo):
+    root, commit, db = repo
+    case = _case(commit, "add")
+    key = ("calc.py", "add", commit)
+    expiry = time.time() + 600
+    with sqlite3.connect(db) as conn:
+        conn.execute(probe.CLAIM_SCHEMA)
+        conn.execute(probe.CLAIM, (*key, expiry))
+    assert probe.run_next_case(db, str(root), [case], FakeClient(ADD)) is None  # live claim: skipped
+    with sqlite3.connect(db) as conn:
+        conn.execute(probe.UNCLAIM, (*key, expiry))
+        conn.execute(probe.CLAIM, (*key, time.time() - 1))  # expired: another runner may take over
+    assert probe.run_next_case(db, str(root), [case], FakeClient(ADD)) == "pass"
+    assert [r[1] for r in _rows(db)] == ["pass"]
+
+
+def test_async_client_is_awaited_not_stringified(repo):
+    root, commit, db = repo
+    client = AsyncFakeClient(ADD)
+    assert probe.run_next_case(db, str(root), [_case(commit, "add")], client) == "pass"
+    assert len(client.calls) == 1
+    (row,) = _rows(db)
+    assert row[1] == "pass" and row[3] > 0  # a stringified coroutine would record "rejected: ..."
+
+
+def test_pytest_node_id_is_stripped_to_its_file_for_reading(repo):
+    root, commit, db = repo
+    case = _case(commit, "add")
+    case["tests"] = ["test_calc.py::test_add"]
+    assert probe.run_next_case(db, str(root), [case], FakeClient(ADD)) == "pass"
+
+
+def test_missing_module_or_test_file_records_invalid_case(repo):
+    root, commit, db = repo
+    bad_module = {"module": "missing.py", "function": "add", "commit": commit, "tests": ["test_calc.py"]}
+    bad_tests = {"module": "calc.py", "function": "sub", "commit": commit, "tests": ["missing_test.py"]}
+    for case in (bad_module, bad_tests):
+        assert probe.run_next_case(db, str(root), [case], FakeClient(ADD)) == "invalid_case"
+    assert probe.run_next_case(db, str(root), [_case(commit, "add")], FakeClient(ADD)) == "pass"
+    assert [r[1] for r in _rows(db)] == ["invalid_case", "invalid_case", "pass"]
