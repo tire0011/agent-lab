@@ -149,9 +149,16 @@ def test_errored_case_does_not_block_the_run_or_the_summary(db):
 def test_pinned_commit_sha_resolves_in_this_repository():
     # #1359: the review could not read the shared git directory; confirm the full 40-char SHA here
     root = Path(__file__).resolve().parent.parent
-    assert len(sched.COMMIT) == 40
+    # always checkable: the full SHA must start with the short hash visible in the git log
+    assert len(sched.COMMIT) == 40 and sched.COMMIT[:7] == "336321e"
+    shallow = subprocess.run(["git", "rev-parse", "--is-shallow-repository"],
+                             cwd=root, capture_output=True, text=True).stdout.strip()
+    if shallow == "true":
+        # CI checks out with fetch-depth 1, so the pinned ancestor commit is absent there;
+        # same pattern as tests/test_benchmark.py. Full clones (VM, dev) run the object check.
+        pytest.skip("shallow checkout has no history")
     done = subprocess.run(["git", "cat-file", "-t", sched.COMMIT], cwd=root, capture_output=True, text=True)
     assert done.returncode == 0 and done.stdout.strip() == "commit"
     short = subprocess.run(["git", "rev-parse", "--short", sched.COMMIT],
                            cwd=root, capture_output=True, text=True).stdout.strip()
-    assert short == "336321e"  # the short hash visible in the git log
+    assert short == "336321e"
