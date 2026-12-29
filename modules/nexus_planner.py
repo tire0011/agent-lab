@@ -55,7 +55,9 @@ EU_RULE = (
     "and comments quoted below, not by the title or by the report's label. "
     "Skip an issue when somebody, also its author, already offered to work on "
     "it or has a fix, when an open pull request mentions it, when a maintainer "
-    "asked to wait or for more evidence, when the "
+    "asked to wait or for more evidence, when the text asks for something "
+    "Nexus cannot deliver before a fix goes in, such as GPU benchmarks or "
+    "accuracy runs, when the "
     "maintainers have not settled what they want, or when its text is not "
     "quoted. If none fits, choose kind 2. Vary the projects. The "
     "result is a patch that is reviewed first; this step posts nothing there.\n"
@@ -66,7 +68,7 @@ EU_RULE = (
     "it. Nothing is posted anywhere else.\n\n"
 )
 EU_RESEARCH_REPO = "tire0011/ai-research-graph"
-_EU_CANDIDATE_CHARS = 20000
+_EU_CANDIDATE_CHARS = 60000  # twelve issues of up to 4000 characters plus comments
 
 _BODY_CHARS = 600
 _REASON_CHARS = 300
