@@ -22,6 +22,8 @@ from modules.external_issue_runner import (
     _CLAIM_RE,
     parse_target,
     proposal_body,
+    review_prompt,
+    task_prompt,
     without_backlinks,
 )
 from modules.nexus_initiative import EXTERNAL_ISSUE_MARK, PLANNER_PROPOSAL_MARK, WAITING_MARKER
@@ -55,6 +57,12 @@ class TextTests(unittest.TestCase):
         body = proposal_body("Target: acme/widget#7\nSee https://github.com/acme/widget/issues/7")
         self.assertEqual(parse_target(body), ("acme/widget", 7))
         self.assertNotIn("issues/7", body)
+
+
+class PromptTests(unittest.TestCase):
+    def test_worker_and_reviewer_stop_at_a_condition_nexus_cannot_meet(self):
+        self.assertIn("GPU benchmarks", task_prompt("acme/widget", 7, "x", "y"))
+        self.assertIn("asks for something before a fix goes in", review_prompt("x", "y"))
 
 
 class RunnerTests(unittest.TestCase):
@@ -323,6 +331,22 @@ class WideReportTests(unittest.TestCase):
         self.assertFalse([p for p in self.paths if p.endswith(("issues/3", "issues/5"))])
         prompt = planning_prompt([], idle=True, eu_candidates=text)
         self.assertIn("already offered to work on it", prompt)
+
+    def test_a_condition_late_in_a_long_issue_reaches_the_planner(self):
+        # 2026-12-28, #1339: "needs a benchmark per task before rollout" stood
+        # behind the first 800 characters, so a patch was built for nothing.
+        late = "word " * 500 + "It needs a benchmark (mAP, speed, memory) per task before rollout."
+        self.reviewed = [{"repository": "acme/widget", "issue_number": n, "solvability": {"status": "solvable"}}
+                         for n in range(1, 13)]
+        self.pages = {f"repos/acme/widget/issues/{n}": {"title": "Slow", "state": "open", "body": late, "comments": 0}
+                      for n in range(1, 12)}
+        self.pages["repos/acme/widget/issues/12"] = {"title": "Long", "state": "open", "body": "x" * 5000, "comments": 0}
+        with self._api([self._artifact(1, 22)]):
+            text = nexus_tick._read_eu_wide_report(".")
+        prompt = planning_prompt([], idle=True, eu_candidates=text)
+        self.assertEqual(prompt.count("per task before rollout."), 11)
+        self.assertIn("[cut, 1000 more characters]", prompt)
+        self.assertIn("GPU benchmarks", prompt.split("EU RESEARCH CANDIDATES (from")[0])
 
     def _api(self, artifacts):
         data = io.BytesIO()
