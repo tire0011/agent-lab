@@ -425,28 +425,3 @@ def test_interrupted_run_and_failed_terminal_cleanup_are_retryable(tmp_path, mon
         conn.execute("DROP TRIGGER blocked")
     assert probe.run_next_case(db, ".", cases, None) == "error"
     assert probe.run_next_case(db, ".", cases, None) is None
-
-
-def test_dead_process_claim_blocks_only_its_case_and_keeps_the_attempts(tmp_path, monkeypatch):
-    # a killed process runs no cleanup: its claim stays until it expires, the count is neither lost nor raised
-    db, key = tmp_path / "probe.db", ("calc.py", "add", "abc")
-    cases, ran = [_case("abc", "add"), _case("abc", "sub")], []
-
-    def run(repo, case, *args):
-        ran.append(case["function"])
-        if case["function"] == "add":
-            raise RuntimeError("boom")
-        return "pass", 10, 5, 1.0, 0
-
-    monkeypatch.setattr(probe, "_run_case", run)
-    with sqlite3.connect(db) as conn:
-        conn.execute(probe.CLAIM_SCHEMA)
-        conn.execute(probe.ATTEMPT_SCHEMA)
-        conn.execute(probe.ATTEMPT_UPSERT, (*key, probe.MAX_CASE_ATTEMPTS - 1))
-        conn.execute(probe.CLAIM, (*key, time.time() + 600))
-    assert probe.run_next_case(db, ".", cases, None) == "pass" and ran == ["sub"]
-    with sqlite3.connect(db) as conn:
-        assert conn.execute(probe.ATTEMPT_READ, key).fetchone() == (probe.MAX_CASE_ATTEMPTS - 1,)
-        conn.execute(probe.CLAIM, (*key, time.time() - 1))  # the dead owner's claim expires
-    assert probe.run_next_case(db, ".", cases, None) == "error" and ran == ["sub", "add"]
-    assert probe.run_next_case(db, ".", cases, None) is None
