@@ -1,8 +1,9 @@
-"""Pure blanking and filling of one top-level function (#1341); stdlib only."""
+"""Pure blanking and filling of one top-level function (#1341, #1342); stdlib only."""
 
 from __future__ import annotations
 
 import ast
+import re
 
 
 def _functions(tree: ast.Module, name: str | None = None) -> list:
@@ -154,3 +155,142 @@ def insert_function(source: str, name: str, answer: str) -> tuple[str | None, st
     except (SyntaxError, ValueError):
         return None, "syntax_error"
     return new_source, ""
+
+
+_PATH_RE = re.compile(r"(?<![\w.)\]}])(?:[A-Za-z]:[/\\]|/)(?:[\w.@+-]+[/\\])*[\w.@+-]+"
+                      r"|\b[\w.@+-]+(?:[/\\][\w.@+-]+)+\.py\b")
+_MARKER_RE = re.compile(r"(?m)^[^\n]*(?:<{7}|={7}|>{7})[^\n]*$")
+
+
+def _sanitize(text: str) -> str:
+    """Drop file paths and SEARCH/REPLACE marker lines from prompt text."""
+    return _PATH_RE.sub("", _MARKER_RE.sub("", text))
+
+
+def _segment(data: bytes, starts: list[int], node: ast.AST) -> str:
+    """Exact source text of *node*; AST column offsets are UTF-8 byte offsets."""
+    return data[starts[node.lineno - 1] + node.col_offset:
+                starts[node.end_lineno - 1] + node.end_col_offset].decode("utf-8")
+
+
+def _header(data: bytes, starts: list[int], node: ast.AST) -> str:
+    """The `def ...` lines of *node*, without the body."""
+    first = node.body[0]
+    return data[starts[node.lineno - 1] + node.col_offset:
+                starts[first.lineno - 1] + first.col_offset].decode("utf-8").strip()
+
+
+def _bindings(stmt: ast.stmt) -> list[str]:
+    """Names that a module-level import or assignment binds."""
+    if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+        return [a.asname or a.name.split(".")[0] for a in stmt.names]
+    if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+        targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+        return [t.id for t in targets if isinstance(t, ast.Name)]
+    return []
+
+
+def _test_text(test_source: str) -> str:
+    """The first top-level function of *test_source*, or the whole text."""
+    try:
+        node = _functions(ast.parse(test_source))[0]
+    except (SyntaxError, ValueError, IndexError):
+        return test_source
+    lines = test_source.splitlines(keepends=True)
+    start = min([node.lineno, *[d.lineno for d in node.decorator_list]]) - 1
+    return "".join(lines[start:node.end_lineno]).strip("\n")
+
+
+def fill_prompt(source: str, name: str, test_source: str, max_chars: int = 3000) -> str:
+    """Prompt for writing one top-level function, never containing its body.
+
+    Over *max_chars* helpers are dropped first, then the test is shortened
+    from its end; ValueError if the core alone exceeds *max_chars*."""
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError) as exc:
+        raise ValueError(f"source does not parse: {exc}") from exc
+    matches = _functions(tree, name)
+    if len(matches) != 1:
+        raise ValueError(f"expected one top-level function {name!r}, found {len(matches)}")
+    node = matches[0]
+    data = source.encode("utf-8")
+    starts = _line_starts(data)
+    used = {n.id for n in ast.walk(node)
+            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+    target = _header(data, starts, node)
+    first = node.body[0]
+    if (isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant)
+            and isinstance(first.value.value, str)):
+        target += "\n    " + _segment(data, starts, first)
+    instruction = (f"Write the function {name}. "
+                   "Answer with this one complete function and nothing else.")
+    if len(instruction) + 2 + len(target) > max_chars:
+        raise ValueError(f"instruction, signature and docstring exceed {max_chars} chars")
+    constants, helpers = [], []
+    for stmt in tree.body:
+        if stmt is node:
+            continue
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if stmt.name in used:
+                doc = ast.get_docstring(stmt)
+                helpers.append(_header(data, starts, stmt)
+                               + ('\n    """' + doc.splitlines()[0] + '"""' if doc else ""))
+        elif any(b in used for b in _bindings(stmt)):
+            constants.append(_segment(data, starts, stmt))
+    test = _test_text(test_source)
+
+    def render() -> str:
+        parts = [instruction, *constants, *helpers, test, target]
+        return "\n\n".join(p for p in parts if p)
+
+    while True:
+        prompt = render()
+        if len(prompt) <= max_chars:
+            return _sanitize(prompt)
+        if helpers:
+            helpers.pop()
+        elif test:
+            head = "\n\n".join([instruction, *constants])
+            test = test[:max(0, max_chars - len(head) - len(target) - 4)]
+        elif constants:
+            constants.pop()
+
+
+def _first_failure(failure: str) -> str:
+    """The first failing assertion line of *failure* (pytest output or text)."""
+    lines = [line.strip() for line in failure.splitlines() if line.strip()]
+    return next((line for line in lines if "assert" in line), lines[0] if lines else "")
+
+
+def repair_prompt(prompt: str, answer: str, failure: str, max_chars: int = 3000) -> str:
+    """One repair round: *prompt* plus the last answer and first failure.
+
+    Over *max_chars* the answer is shortened first, then the failure line,
+    then the prompt's middle."""
+    line = _first_failure(failure)
+    closing = "Answer with the corrected complete function and nothing else."
+
+    def render(a: str, f: str, p: str) -> str:
+        parts = [p, f"Previous answer:\n{a}" if a else "",
+                 f"First failing assertion:\n{f}" if f else "", closing]
+        return "\n\n".join(x for x in parts if x)
+
+    while True:
+        text = render(answer, line, prompt)
+        if len(text) <= max_chars:
+            return _sanitize(text)
+        if answer:
+            fixed = render("", line, prompt)
+            answer = answer[:max(0, max_chars - len(fixed) - len("Previous answer:\n") - 2)]
+        elif line:
+            fixed = render("", "", prompt)
+            line = line[:max(0, max_chars - len(fixed) - len("First failing assertion:\n") - 2)]
+        else:
+            nl = prompt.find("\n")
+            cuts = [m.start() for m in re.finditer(r"\n\n(?:async )?def ", prompt)]
+            middle = prompt[nl + 1:cuts[-1]] if nl >= 0 and cuts else ""
+            overflow = len(text) - max_chars
+            if len(middle) <= overflow:
+                raise ValueError(f"repair prompt exceeds {max_chars} chars")
+            prompt = prompt[:nl + 1] + middle[:len(middle) - overflow] + prompt[cuts[-1]:]

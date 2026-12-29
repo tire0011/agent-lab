@@ -4,7 +4,8 @@ import ast
 
 import pytest
 
-from modules.local_function_fill import blank_function, insert_function
+from modules.local_function_fill import (blank_function, fill_prompt, insert_function,
+                                         repair_prompt)
 
 SOURCE = '''# café — non-ASCII text before the function
 @cache
@@ -141,3 +142,77 @@ def test_insert_never_raises_on_garbage(answer):
     else:
         assert reason == ""
         ast.parse(new_source)
+
+
+FILL_SOURCE = '''import os
+import sys
+LIMIT = 10
+
+def helper(x: int) -> int:
+    """Double the input."""
+    return x * 2
+
+def target(alpha: int) -> int:
+    """Compute the thing."""
+    marker = "BODY-MARKER-zqx"
+    return helper(alpha) + LIMIT + len(os.name) + len(marker)
+'''
+
+FILL_TEST = '''def test_target():
+    assert target(2) == 4 + LIMIT + len(os.name)
+'''
+
+
+def test_fill_prompt_shows_used_names_but_never_the_body():
+    prompt = fill_prompt(FILL_SOURCE, "target", FILL_TEST)
+    assert "BODY-MARKER-zqx" not in prompt and "len(marker)" not in prompt
+    assert "import os" in prompt and "import sys" not in prompt and "LIMIT = 10" in prompt
+    assert "def helper(x: int) -> int:" in prompt and "Double the input." in prompt
+    assert "return x * 2" not in prompt
+    assert "def target(alpha: int) -> int:" in prompt and "Compute the thing." in prompt
+    assert "def test_target():" in prompt and "nothing else" in prompt
+
+
+def test_fill_prompt_limit_holds_for_many_helpers_and_a_long_test():
+    helpers = "\n\n".join(f'def h{i}(x):\n    """Help {i}."""\n    return x + {i}'
+                          for i in range(40))
+    calls = " + ".join(f"h{i}(a)" for i in range(40))
+    source = f'{helpers}\n\n\ndef target(a):\n    """Doc."""\n    return {calls}\n'
+    test = "def test_target():\n" + "".join(f"    assert target({i}) == {i}\n" for i in range(400))
+    prompt = fill_prompt(source, "target", test, max_chars=1200)
+    assert len(prompt) <= 1200 and "def target(a):" in prompt and "Doc." in prompt
+    prompt = fill_prompt(FILL_SOURCE, "target", test, max_chars=800)
+    assert len(prompt) <= 800 and "def test_target():" in prompt and "nothing else" in prompt
+
+
+def test_fill_prompt_value_error_when_core_alone_is_too_long():
+    with pytest.raises(ValueError):
+        fill_prompt(FILL_SOURCE, "target", FILL_TEST, max_chars=50)
+    source = 'def target(a):\n    """' + "x" * 200 + '"""\n    return a\n'
+    with pytest.raises(ValueError):
+        fill_prompt(source, "target", FILL_TEST, max_chars=150)
+
+
+def test_prompts_contain_no_file_paths_or_search_replace_markers():
+    source = ('import os\n\n\ndef target(a):\n    """Doc. See /home/agent/repo/x.py."""\n'
+              '    return a + len(os.name)\n')
+    test = ('def test_target():\n    """<<<<<<< SEARCH\n    =======\n    >>>>>>> REPLACE"""\n'
+            '    assert target(1) == 1 + len(os.name)\n')
+    prompt = fill_prompt(source, "target", test)
+    answer = ('<<<<<<< SEARCH\nold\n=======\ndef target(a):\n    return a  # /tmp/out.py\n'
+              '>>>>>>> REPLACE\n')
+    repair = repair_prompt(prompt, answer, "tests/test_x.py:9: assert 1 == 2\n")
+    for text in (prompt, repair):
+        for bad in ("/home/agent", "/tmp/out.py", "tests/test_x.py", "x.py", "SEARCH",
+                    "REPLACE", "<<<<<<<", "=======", ">>>>>>>"):
+            assert bad not in text, bad
+    assert "assert 1 == 2" in repair and "def target(a):" in repair
+
+
+def test_repair_prompt_adds_answer_and_failure_within_the_limit():
+    prompt = fill_prompt(FILL_SOURCE, "target", FILL_TEST)
+    answer = "def target(alpha: int) -> int:\n    return " + "1 + " * 500 + "1\n"
+    repair = repair_prompt(prompt, answer, "E       assert 1 == 2\n", max_chars=1500)
+    assert len(repair) <= 1500 and "assert 1 == 2" in repair
+    assert "Previous answer:" in repair and "First failing assertion:" in repair
+    assert "def target(alpha: int) -> int:" in repair and "nothing else" in repair
