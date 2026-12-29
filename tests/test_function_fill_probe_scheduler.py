@@ -1,5 +1,4 @@
-"""#1344: the function-fill probe scheduler, one case per idle tick. Fake runner and
-temporary database only; the suite-wide kill-switch (conftest.py) is opted out per test."""
+"""#1344: function-fill probe scheduler tests; fake runner, temporary database only."""
 
 import sqlite3
 import threading
@@ -9,100 +8,115 @@ import pytest
 from modules import function_fill_probe_scheduler as sched
 from modules import local_function_probe as probe
 
-CASES = [
-    {"module": "modules/a.py", "function": "fa", "commit": "c1", "tests": ["tests/test_a.py::test_fa"]},
-    {"module": "modules/b.py", "function": "fb", "commit": "c1", "tests": ["tests/test_b.py::test_fb"]}]
-
+CASES = [{"module": "modules/a.py", "function": "fa", "commit": "c1", "tests": ["t::test_fa"]},
+         {"module": "modules/b.py", "function": "fb", "commit": "c1", "tests": ["t::test_fb"]}]
 
 def _wait():
     if sched._case_thread:
         sched._case_thread.join(30)
 
-
 def _rows(db):
     try:
         with sqlite3.connect(db) as conn:
-            return conn.execute("SELECT function FROM local_function_fills").fetchall()
+            return [r[0] for r in conn.execute("SELECT function FROM local_function_fills")]
     except sqlite3.Error:
         return []
 
+def _summary(db):
+    try:
+        with sqlite3.connect(db) as conn:
+            row = conn.execute("SELECT value FROM service_settings WHERE key=?", (sched.SETTING_KEY,)).fetchone()
+        return row[0] if row else None
+    except sqlite3.Error:
+        return None
 
-def _fake_run_case(db_path, repo, cases, complete, run_tests):
-    done = {r[0] for r in _rows(db_path)}
-    for case in cases:
-        if case["function"] not in done:
-            with sqlite3.connect(db_path) as conn:
-                conn.execute(probe.SCHEMA)
-                conn.execute(probe.INSERT, (case["module"], case["function"], case["commit"], "pass", 100, 20, 1.5, 0, "2026-01-01T00:00:00+00:00"))
-            return "pass"
+def _insert(db, case):
+    with sqlite3.connect(db) as conn:
+        conn.execute(probe.SCHEMA)
+        conn.execute(probe.INSERT, (case["module"], case["function"], case["commit"], "pass", 100, 20, 1.5, 0, "now"))
+
+def _fake(db_path, repo, cases, complete, run_tests):
+    done = set(_rows(db_path))
+    case = next((c for c in cases if c["function"] not in done), None)
+    if case:
+        _insert(db_path, case)
+        return "pass"
     return None
-
 
 @pytest.fixture
 def db(tmp_path, monkeypatch):
     monkeypatch.setenv(sched.ENV_ENABLED, "1")
-    monkeypatch.setattr(sched, "run_next_case", _fake_run_case)
-    yield str(tmp_path / "agent.db")
-    _wait()
+    monkeypatch.setattr(sched, "run_next_case", _fake)
+    return str(tmp_path / "agent.db")
 
-
-def _start(db, **kwargs):
-    kwargs.setdefault("cases", CASES)
-    kwargs.setdefault("lock", threading.Lock())
-    return sched.maybe_start_case(db, "repo", **kwargs)
-
+def _start(db, wait=False, **kw):
+    kw.setdefault("cases", CASES)
+    kw.setdefault("lock", threading.Lock())
+    started = sched.maybe_start_case(db, "repo", **kw)
+    if wait:
+        _wait()
+    return started
 
 def test_one_case_per_tick_then_nothing_when_all_done(db, monkeypatch):
     lock, release = threading.Lock(), threading.Event()
-
-    def blocking(db_path, repo, cases, complete, run_tests):
-        release.wait(30)
-        return _fake_run_case(db_path, repo, cases, complete, run_tests)
-
-    monkeypatch.setattr(sched, "run_next_case", blocking)
+    monkeypatch.setattr(sched, "run_next_case", lambda *a: (release.wait(30), _fake(*a))[1])
     assert _start(db, lock=lock)
-    assert not _start(db, lock=lock)  # the running case holds the lock
-    release.set()  # stays set: blocking now runs through like the fake
+    assert not _start(db, lock=lock)  # the running case holds the lock: one start per tick
+    release.set()
     _wait()
-    assert len(_rows(db)) == 1  # one case per tick, not all
-    assert _start(db, lock=lock)  # the next tick starts the next case
-    _wait()
-    assert len(_rows(db)) == 2
-    with sqlite3.connect(db) as conn:  # the last case stored the summary
-        row = conn.execute("SELECT value FROM service_settings WHERE key = ?", (sched.SETTING_KEY,)).fetchone()
-    assert row and '- cases: 2 (valid: 2)' in row[0]  # the stored JSON embeds the markdown
-    assert not _start(db, lock=lock)  # every case has a row: nothing starts
+    assert _rows(db) == ["fa"]  # one case per tick, not all
+    assert _start(db, lock=lock, wait=True)  # the next tick starts the next case
+    assert sorted(_rows(db)) == ["fa", "fb"]
+    summary = _summary(db)
+    assert summary and "- cases: 2 (valid: 2)" in summary  # the last case stored the summary
+    assert not _start(db, lock=lock) and _summary(db) == summary  # finished: nothing starts or changes
 
-
-def test_no_start_while_the_lock_or_the_lease_is_held(db, monkeypatch):
+def test_no_start_while_the_lock_or_the_lease_is_held_or_switched_off(db, monkeypatch):
     lock = threading.Lock()
     lock.acquire()
-    assert not _start(db, lock=lock)
+    assert not _start(db, lock=lock)  # the draft lock is held
     lock.release()
     with sqlite3.connect(db) as conn:
-        conn.executescript("CREATE TABLE local_replay_lease (singleton INTEGER PRIMARY KEY, lease_expires_at TEXT); INSERT INTO local_replay_lease VALUES (1, '2999-01-01T00:00:00+00:00');")
-    assert not _start(db)
-    assert _rows(db) == []
+        conn.executescript("CREATE TABLE local_replay_lease (singleton INTEGER PRIMARY KEY, lease_expires_at TEXT);"
+                           " INSERT INTO local_replay_lease VALUES (1, '2999-01-01T00:00:00+00:00');")
+    assert not _start(db)  # the replay lease is held
     monkeypatch.setenv(sched.ENV_ENABLED, "0")  # the off switch
     assert not _start(db)
     assert _rows(db) == []
 
-
-def test_runner_error_does_not_reach_the_tick(db, monkeypatch):
+def test_runner_crashes_do_not_reach_the_tick_and_cases_stay_retryable(db, monkeypatch):
     lock = threading.Lock()
-    def failing(*args):
-        raise RuntimeError("boom")
-    monkeypatch.setattr(sched, "run_next_case", failing)
+    monkeypatch.setattr(sched, "run_next_case", lambda *a: 1 / 0)
     assert _start(db, lock=lock)  # the tick call itself never raises
     _wait()
-    assert _rows(db) == []  # nothing stored; the case stays retryable
-    assert lock.acquire(blocking=False)  # the lock was released
+    assert _rows(db) == [] and lock.acquire(blocking=False)  # nothing stored, lock released
     lock.release()
-    monkeypatch.setattr(sched, "run_next_case", _fake_run_case)
-    assert _start(db, lock=lock)  # a later tick retries the case
-    _wait()
-    assert len(_rows(db)) == 1
 
+    def half(*args):
+        _fake(*args)
+        raise RuntimeError("crash after the insert")
+
+    monkeypatch.setattr(sched, "run_next_case", half)
+    assert _start(db, lock=lock, wait=True)  # the failed case is retried
+    assert _rows(db) == ["fa"] and _summary(db) is None  # the row survives the crash; not finished
+    monkeypatch.setattr(sched, "run_next_case", _fake)
+    assert _start(db, lock=lock, wait=True)  # the next tick runs the remaining case, not fa again
+    assert sorted(_rows(db)) == ["fa", "fb"] and _summary(db)
+
+def test_duplicate_rows_do_not_finish_the_run_and_a_lost_summary_is_healed(db):
+    with sqlite3.connect(db) as conn:  # a legacy table without the UNIQUE constraint
+        conn.execute(probe.SCHEMA.replace(', UNIQUE (module, function, "commit")', ""))
+    _insert(db, CASES[0])
+    _insert(db, CASES[0])  # two rows for one case identity, none for fb
+    rows = sched._case_rows(db, CASES)
+    assert len(rows) == 1 and not sched._all_done(rows, CASES)  # distinct identities only
+    assert _summary(db) is None
+    assert _start(db, wait=True)  # fb still has no row: the next case starts
+    assert sorted(_rows(db)) == ["fa", "fa", "fb"] and _summary(db)  # now genuinely finished
+    with sqlite3.connect(db) as conn:  # a crash lost the summary after the last row
+        conn.execute("DELETE FROM service_settings WHERE key=?", (sched.SETTING_KEY,))
+    assert not _start(db)  # nothing starts; the tick stores the lost summary
+    assert "- cases: 2 (valid: 2)" in _summary(db)  # distinct identities, not 3 rows
 
 def test_summary_markdown_for_a_fixed_set_of_rows():
     rows = [
@@ -111,13 +125,7 @@ def test_summary_markdown_for_a_fixed_set_of_rows():
         {"outcome": "tests_fail", "seconds": 30.0, "prompt_tokens": 300, "answer_tokens": 60, "repair_round": 1},
         {"outcome": "invalid_case", "seconds": 0.0, "prompt_tokens": 0, "answer_tokens": 0, "repair_round": 0}]
     assert sched.summary_markdown(rows) == (
-        "## Function-fill probe summary\n"
-        "\n"
-        "- cases: 4 (valid: 3)\n"
+        "## Function-fill probe summary\n\n- cases: 4 (valid: 3)\n"
         "- outcomes: invalid_case=1, pass=2, tests_fail=1\n"
-        "- passes without repair round: 1\n"
-        "- passes with repair round: 1\n"
-        "- median seconds: 20\n"
-        "- median prompt tokens: 200\n"
-        "- median answer tokens: 40\n"
-    )
+        "- passes without repair round: 1\n- passes with repair round: 1\n"
+        "- median seconds: 20\n- median prompt tokens: 200\n- median answer tokens: 40\n")

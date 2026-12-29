@@ -2174,7 +2174,7 @@ class NexusInitiativeService:
             logger.warning("initiative: local draft start failed: %s", exc)
             return False
 
-    def _maybe_start_speed_probe(self) -> bool:
+    def _maybe_start_speed_probe(self) -> None:
         """#1168: on an idle budget-exhausted tick measure the downloaded models.
 
         Runs the #1160 speed-admission probe in a daemon thread (at most once
@@ -2188,16 +2188,11 @@ class NexusInitiativeService:
 
             if maybe_start_probe(self.db_path):
                 logger.info("initiative: started the speed-admission probe")
-                return True
+                return
         except Exception as exc:  # noqa: BLE001 - never fails the tick
             logger.warning("initiative: speed probe start failed: %s", exc)
-        return False
-
-    def _maybe_start_function_fill_probe(self) -> None:
-        """#1344: with no draft and no speed probe, run one function-fill case (never raises)."""
-        try:
+        try:  # #1344: neither a draft nor the speed probe started: run one function-fill case
             from modules.function_fill_probe_scheduler import maybe_start_case
-
             maybe_start_case(self.db_path, str(self._preflight_repo()))
         except Exception as exc:  # noqa: BLE001 - never fails the tick
             logger.warning("initiative: function-fill probe start failed: %s", exc)
@@ -3120,8 +3115,7 @@ class NexusInitiativeService:
             earliest = min(cooling.values())
             logger.warning("initiative: all coding providers cooling down; earliest reset %s", earliest)
             if not self._maybe_start_local_draft():  # #815: the free local model drafts first
-                if not self._maybe_start_speed_probe():  # #1168: otherwise measure the downloaded models
-                    self._maybe_start_function_fill_probe()  # #1344: otherwise one function-fill case
+                self._maybe_start_speed_probe()  # #1168: otherwise measure the downloaded models
             return self._record(InitiativeDecision(
                 DECISION_PROVIDERS_COOLING_DOWN,
                 detail=json.dumps({"earliest_reset": earliest, "providers": cooling}, sort_keys=True),
@@ -3166,8 +3160,7 @@ class NexusInitiativeService:
                         extra_provider = None
             if not found:
                 if not self._maybe_start_local_draft():  # #815: free local draft while the budget is spent
-                    if not self._maybe_start_speed_probe():  # #1168: otherwise measure the downloaded models
-                        self._maybe_start_function_fill_probe()  # #1344: otherwise one function-fill case
+                    self._maybe_start_speed_probe()  # #1168: otherwise measure the downloaded models
                 return self._record(
                     InitiativeDecision(
                         "budget_exhausted",
