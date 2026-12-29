@@ -6,10 +6,7 @@ import pytest
 
 from modules.local_function_fill import blank_function, insert_function
 
-SOURCE = '''# café au lait — non-ASCII text before the function
-import math
-
-
+SOURCE = '''# café — non-ASCII text before the function
 @cache
 @log(level=2)
 def target(alpha: int,
@@ -17,25 +14,10 @@ def target(alpha: int,
     """Docstring with ünicode text."""
     value = alpha + len(beta)
     return str(value)
-
-
 RESULT = target(1)
 '''
-
-BLANKED = '''# café au lait — non-ASCII text before the function
-import math
-
-
-@cache
-@log(level=2)
-def target(alpha: int,
-           beta: str = "x") -> str:
-    """Docstring with ünicode text."""
-    raise NotImplementedError
-
-
-RESULT = target(1)
-'''
+BODY = "    value = alpha + len(beta)\n    return str(value)\n"
+BLANKED = SOURCE.replace(BODY, "    raise NotImplementedError\n")
 
 SIMPLE = "def target(a, b):\n    return a + b\n"
 SIMPLE_BLANKED = "def target(a, b):\n    raise NotImplementedError\n"
@@ -45,28 +27,61 @@ def test_blank_keeps_every_byte_outside_the_body():
     # Decorators, multi-line signature, docstring, non-ASCII text before.
     assert blank_function(SOURCE, "target") == BLANKED
     assert blank_function(SIMPLE, "target") == SIMPLE_BLANKED
-    body = ast.parse(BLANKED).body[1].body
+    body = ast.parse(BLANKED).body[0].body
     assert [type(stmt) for stmt in body] == [ast.Expr, ast.Raise]
 
 
 def test_blank_docstring_only_body():
     source = 'def target(a):\n    """Only a docstring."""\n'
-    expected = ('def target(a):\n    """Only a docstring."""\n'
-                '    raise NotImplementedError\n')
-    assert blank_function(source, "target") == expected
+    assert blank_function(source, "target") == source + "    raise NotImplementedError\n"
 
 
-def test_blank_raises_value_error_for_missing_or_duplicate():
+def test_blank_inline_suite_docstring():
+    # Inline suites take "; raise" on the same logical line, not an indented line.
+    assert blank_function('def f(): "doc"', "f") == 'def f(): "doc"; raise NotImplementedError'
+    assert blank_function('def f(a,\n      b): "doc"\n', "f") == \
+        'def f(a,\n      b): "doc"; raise NotImplementedError\n'
+    assert blank_function('def f(): \\\n    "doc"\n', "f") == \
+        'def f(): \\\n    "doc"; raise NotImplementedError\n'
+
+
+def test_blank_decorator_introducer_line():
+    # The decorator expression starts below its `@(` line: no orphan `@(` may remain.
+    source = "def target():\n    @(\n    dec\n    )\n    def g(): pass\n"
+    assert blank_function(source, "target") == "def target():\n    raise NotImplementedError\n"
+
+
+@pytest.mark.parametrize("source, name", [
+    (SOURCE, "missing"),
+    (SOURCE + "\n\ndef target(alpha):\n    return alpha\n", "target"),
+    ("def target(a, b)\n    pass\n", "target"),
+    ("\x00", "target"),
+])
+def test_blank_raises_value_error(source, name):
     with pytest.raises(ValueError):
-        blank_function(SOURCE, "missing")
-    with pytest.raises(ValueError):
-        blank_function(SOURCE + "\n\ndef target(alpha):\n    return alpha\n", "target")
+        blank_function(source, name)
 
 
 def test_blank_then_insert_original_gives_same_ast():
     new_source, reason = insert_function(blank_function(SOURCE, "target"), "target", SOURCE)
     assert reason == "" and new_source is not None
     assert ast.dump(ast.parse(new_source)) == ast.dump(ast.parse(SOURCE))
+
+
+def test_cr_and_crlf_sources():
+    # Standalone CR and CRLF are line boundaries for the tokenizer too.
+    assert blank_function("def f():\r    pass\r", "f") == "def f():\r    raise NotImplementedError\r"
+    assert blank_function("def f():\r\n    pass\r\n", "f") == \
+        "def f():\r\n    raise NotImplementedError\r\n"
+    assert blank_function('def f():\r    "doc"\r', "f") == \
+        'def f():\r    "doc"\r    raise NotImplementedError\r'
+
+
+@pytest.mark.parametrize("nl", ["\r", "\r\n"])
+def test_insert_universal_newlines(nl):
+    source = f"def target(a, b):{nl}    raise NotImplementedError{nl}"
+    expected = f"def target(a, b):{nl}    return a + b{nl}"
+    assert insert_function(source, "target", SIMPLE) == (expected, "")
 
 
 @pytest.mark.parametrize("answer, reason", [
@@ -87,8 +102,42 @@ def test_text_around_single_fenced_block_is_ignored():
     assert insert_function(SIMPLE_BLANKED, "target", answer) == (SIMPLE, "")
 
 
+def test_insert_plain_answer_with_fenced_docstring():
+    # Backticks inside a valid Python docstring are not Markdown fences.
+    answer = ('def target(a, b):\n    """Example::\n\n        ```python\n        target(1, 2)\n'
+              '        ```\n    """\n    return a + b\n')
+    assert insert_function(SIMPLE_BLANKED, "target", answer) == (answer, "")
+
+
+def test_insert_fenced_block_with_inner_backticks():
+    # Indented ``` inside the block's docstring is content, not a closing fence.
+    answer = '```python\ndef target(a, b):\n    """\n    ```\n    """\n    return a + b\n```\n'
+    expected = 'def target(a, b):\n    """\n    ```\n    """\n    return a + b\n'
+    assert insert_function(SIMPLE_BLANKED, "target", answer) == (expected, "")
+
+
 def test_insert_keeps_original_decorators():
     source = "@cache\ndef target(a, b):\n    raise NotImplementedError\n"
     answer = "@other\ndef target(a, b):\n    return a + b\n"
     expected = "@cache\ndef target(a, b):\n    return a + b\n"
     assert insert_function(source, "target", answer) == (expected, "")
+
+
+def test_blank_and_insert_are_idempotent():
+    # Re-running a step (retry after a crash or timeout) changes nothing.
+    once = blank_function(SOURCE, "target")
+    assert blank_function(once, "target") == once
+    first, reason = insert_function(once, "target", SOURCE)
+    assert reason == "" and insert_function(first, "target", SOURCE) == (first, "")
+
+
+@pytest.mark.parametrize("answer", ["", "def target(", "\x00\x01",
+                                   "def target(a, b):\n\tpass\n"])
+def test_insert_never_raises_on_garbage(answer):
+    # A crashed or truncated model answer yields a reason code, never an exception.
+    new_source, reason = insert_function(SIMPLE_BLANKED, "target", answer)
+    if new_source is None:
+        assert reason
+    else:
+        assert reason == ""
+        ast.parse(new_source)
