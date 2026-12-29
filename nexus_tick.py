@@ -181,6 +181,13 @@ _EU_ARTIFACT = "european-open-ai-opportunities"
 
 
 _EU_ISSUES_READ = 12
+# 800 characters hid that a project wanted benchmarks first (2026-12-28, #1339).
+_EU_ISSUE_CHARS = 4000
+
+
+def _eu_flat(text: object, limit: int) -> str:
+    flat = " ".join(str(text or "").split())
+    return flat if len(flat) <= limit else f"{flat[:limit]} [cut, {len(flat) - limit} more characters]"
 
 
 def _eu_issue_text(api, repo: str, number: int) -> str:
@@ -195,10 +202,10 @@ def _eu_issue_text(api, repo: str, number: int) -> str:
         f"opened {str(issue.get('created_at'))[:10]}, last change {str(issue.get('updated_at'))[:10]}, "
         f"assigned: {', '.join(a['login'] for a in issue.get('assignees') or []) or 'nobody'}, "
         f"{len(comments)} comment(s)",
-        " ".join(str(issue.get("body") or "").split())[:800],
+        _eu_flat(issue.get("body"), _EU_ISSUE_CHARS),
     ]
     lines += [f"- {c['user']['login']} ({c.get('author_association')}, {str(c.get('created_at'))[:10]}): "
-              + " ".join(str(c.get("body") or "").split())[:250] for c in comments[-3:]]
+              + _eu_flat(c.get("body"), 500) for c in comments[-3:]]
     return "\n".join(lines)
 
 

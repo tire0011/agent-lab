@@ -97,7 +97,9 @@ def task_prompt(repo: str, number: int, issue: str, step: str) -> str:
         "cover the change if they run here; you have no network access, so do not "
         "install anything. Leave the change uncommitted. Do not push, and do not "
         "contact anyone. If the issue is unclear, already fixed, or needs hardware "
-        "or data you do not have, change nothing and say so.\n"
+        "or data you do not have, change nothing and say so. The same holds when "
+        "the issue or its comments ask for something before a fix goes in that you "
+        "cannot deliver, such as GPU benchmarks, accuracy runs or an agreement.\n"
         f"Keep the change under {MAX_CHANGED_LINES} lines. End with: what you "
         "changed, which tests ran with which result, and what is still unverified. "
         "The last line is `PR title: ` and a short title in the style of the "
@@ -114,8 +116,9 @@ def review_prompt(issue: str, patch: str) -> str:
     return (
         "You review a patch for another open source project before it is submitted "
         "as a pull request. Block it for a real problem: it does not solve the "
-        "issue, has a bug, changes unrelated behaviour, or its test does not cover "
-        "the fix. Style is no reason to block.\n"
+        "issue, has a bug, changes unrelated behaviour, its test does not cover "
+        "the fix, or the issue asks for something before a fix goes in, such as "
+        "benchmarks, that the patch does not come with. Style is no reason to block.\n"
         "Answer with exactly one JSON object and nothing else:\n"
         '{"verdict": "approve" or "block", "summary": "<two or three sentences: '
         'what the patch changes and why that solves the issue>", '
