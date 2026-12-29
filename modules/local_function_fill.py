@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import ast
+import io
+import re
+import tokenize
 
 
 def _functions(tree: ast.Module, name: str | None = None) -> list:
@@ -154,3 +157,126 @@ def insert_function(source: str, name: str, answer: str) -> tuple[str | None, st
     except (SyntaxError, ValueError):
         return None, "syntax_error"
     return new_source, ""
+
+
+_PATH_RE = re.compile(r"(?<![\w.)\]}])(?:[A-Za-z]:[/\\]|/)(?:[\w.@+-]+[/\\])*[\w.@+-]+"
+                      r"|\b[\w.@+-]+(?:[/\\][\w.@+-]+)*\.py\b")
+_MARKER_RE = re.compile(r"<{7,}(?:[ \t]*SEARCH)?|={7,}|>{7,}(?:[ \t]*REPLACE)?")
+
+
+def _sanitize(text: str) -> str:
+    """Drop file paths and SEARCH/REPLACE marker lines from prompt text."""
+    return _PATH_RE.sub("", _MARKER_RE.sub("", text))
+
+
+def _segment(data: bytes, starts: list[int], node: ast.AST) -> str:
+    """Exact source text of *node*; AST column offsets are UTF-8 byte offsets."""
+    return data[starts[node.lineno - 1] + node.col_offset:
+                starts[node.end_lineno - 1] + node.end_col_offset].decode("utf-8")
+
+
+def _header(data: bytes, starts: list[int], node: ast.AST) -> str:
+    """The `def ...:` signature of *node*, ending at its closing colon."""
+    text, depth = _segment(data, starts, node), 0
+    for tok in tokenize.generate_tokens(io.StringIO(text).readline):
+        if tok.type != tokenize.OP:
+            continue
+        depth += (tok.string in "([{") - (tok.string in ")]}")
+        if tok.string == ":" and depth == 0:
+            lines = text.splitlines(keepends=True)
+            return text[:sum(map(len, lines[:tok.end[0] - 1])) + tok.end[1]].strip()
+    raise ValueError("missing signature colon")
+
+
+def _test_text(test_source: str) -> str:
+    """The first top-level test function of *test_source*, or the whole text."""
+    try:
+        functions = _functions(ast.parse(test_source))
+        node = next((f for f in functions if f.name.startswith("test")),
+                    functions[0] if functions else None)
+    except (SyntaxError, ValueError):
+        return test_source
+    if node is None:
+        return test_source
+    lines = test_source.splitlines(keepends=True)
+    start = min([node.lineno, *[d.lineno for d in node.decorator_list]]) - 1
+    return "".join(lines[start:node.end_lineno]).strip("\n")
+
+
+def fill_prompt(source: str, name: str, test_source: str, max_chars: int = 3000) -> str:
+    """Prompt for writing one top-level function, never containing its body;
+    over *max_chars* helpers drop first, then the test shortens from its end."""
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError) as exc:
+        raise ValueError(f"source does not parse: {exc}") from exc
+    matches = _functions(tree, name)
+    if len(matches) != 1:
+        raise ValueError(f"expected one top-level function {name!r}, found {len(matches)}")
+    node = matches[0]
+    data = source.encode("utf-8")
+    starts = _line_starts(data)
+    used = {n.id for n in ast.walk(node)
+            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+    called = {n.func.id for n in ast.walk(node)
+              if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+    target = _header(data, starts, node)
+    if _sanitize(target) != target:
+        raise ValueError("signature contains a path or marker")
+    if ast.get_docstring(node) is not None:
+        target += "\n    " + _sanitize(_segment(data, starts, node.body[0]))
+    instruction = "Answer with this one complete function and nothing else."
+    room = max_chars - len(instruction) - len(target) - 2
+    if room < 0:
+        raise ValueError("instruction, signature and docstring exceed limit")
+    constants, helpers = [], []
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            stmt.names = [a for a in stmt.names if (a.asname or a.name.split(".")[0]) in used]
+            if stmt.names:
+                constants.append(ast.unparse(stmt))
+        elif isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+            targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+            if any(isinstance(t, ast.Name) and t.id in used for t in targets):
+                constants.append(_sanitize(_segment(data, starts, stmt)))
+        elif (isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+              and stmt is not node and stmt.name in called):
+            doc = ast.get_docstring(stmt)
+            helpers.append(_sanitize(_header(data, starts, stmt) +
+                                     ('\n    """' + doc.splitlines()[0] + '"""' if doc else "")))
+    context = ""
+    for item in constants:
+        if len(context) + len(item) + 2 <= room:
+            context += item + "\n\n"
+    test = _sanitize(_test_text(test_source))[:max(0, room - len(context) - 2)]
+    for helper in helpers:
+        if len(context) + len(helper) + len(test) + (4 if test else 2) > room:
+            break
+        context += helper + "\n\n"
+    return instruction + "\n\n" + context + (test + "\n\n" if test else "") + target
+
+
+def _first_failure(failure: str) -> str:
+    lines = [line.strip() for line in failure.splitlines() if line.strip()]
+    assertions = [line for line in lines if re.search(r"\bassert\b", line)]
+    marked = [line for line in assertions if line.startswith((">", "E "))]
+    return (marked or assertions or lines or [""])[0]
+
+
+def repair_prompt(prompt: str, answer: str, failure: str, max_chars: int = 3000) -> str:
+    """Reserve space for feedback before retaining optional context."""
+    head, sep, rest = _sanitize(prompt).partition("\n\n")
+    cut = max(rest.rfind("\n\ndef "), rest.rfind("\n\nasync def "))
+    middle, target = (rest[:cut + 2], rest[cut + 2:]) if cut >= 0 else ("", rest)
+    prefix = "\n\nPrevious answer:\n"
+    label = "\n\nFirst failing assertion:\n"
+    room = max_chars - len(head + sep + target + prefix + label)
+    if room < 0:
+        raise ValueError("repair prompt exceeds limit")
+    answer = _sanitize(answer)
+    line = _sanitize(_first_failure(failure))[:room - min(len(answer), room // 2)]
+    answer = answer[:room - len(line)]
+    available = room - len(answer) - len(line)
+    if len(middle) > available:
+        middle = middle[:available - 2] + "\n\n" if available > 2 else ""
+    return head + sep + middle + target + prefix + answer + label + line

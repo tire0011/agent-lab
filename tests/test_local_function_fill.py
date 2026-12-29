@@ -4,7 +4,8 @@ import ast
 
 import pytest
 
-from modules.local_function_fill import blank_function, insert_function
+from modules.local_function_fill import (blank_function, fill_prompt, insert_function,
+                                         repair_prompt)
 
 SOURCE = '''# café — non-ASCII text before the function
 @cache
@@ -141,3 +142,92 @@ def test_insert_never_raises_on_garbage(answer):
     else:
         assert reason == ""
         ast.parse(new_source)
+
+
+FILL_SOURCE = '''import os, sys
+LIMIT = 10
+def helper(x: int) -> int:
+    """Double the input.
+    Hidden details."""
+    return x * 2
+def unused(): pass
+def target(alpha: int) -> int:
+    """Compute the thing."""
+    marker = "BODY-MARKER"
+    return helper(alpha) + LIMIT + len(os.name) + len(marker), unused
+'''
+FILL_TEST = "def make(): return 1\ndef test_target(): assert target(make())"
+
+
+def test_fill_prompt_selects_context_in_order():
+    prompt = fill_prompt(FILL_SOURCE, "target", FILL_TEST)
+    parts = ["nothing else", "import os", "LIMIT = 10", "def helper(x: int) -> int:",
+             "Double the input.", "def test_target()", "def target(alpha: int) -> int:", "Compute the thing."]
+    assert list(map(prompt.index, parts)) == sorted(map(prompt.index, parts))
+    for hidden in ("sys", "def unused", "Hidden details", "return x", "BODY-MARKER", "len(marker)", "def make"):
+        assert hidden not in prompt
+
+
+def test_fill_prompt_header_ends_at_the_signature_colon():
+    source = ('def helper(a):\n    # HELPER-BODY-MARKER\n    return a\n'
+              'def target(a):\n    # TARGET-BODY-MARKER\n    @wraps(helper)\n'
+              '    def inner(): pass\n    return helper(a)\n')
+    prompt = fill_prompt(source, "target", FILL_TEST)
+    assert "def target(a):" in prompt and "def helper(a):" in prompt
+    assert all(word not in prompt for word in ("MARKER", "wraps", "inner"))
+
+
+def test_fill_prompt_rejects_unrepresentable_target():
+    for default in ('"/tmp/x.py"', '"======="'):
+        with pytest.raises(ValueError):
+            fill_prompt(f'def target(p={default}): return p', "target", FILL_TEST)
+    with pytest.raises(ValueError):
+        fill_prompt('def target():\n    """' + "x" * 200 + '"""', "target", FILL_TEST, 150)
+
+
+def test_prompts_contain_no_file_paths_or_search_replace_markers():
+    source = ('import os\n\n\ndef target(a):\n    """Doc. See /home/agent/repo/x.py."""\n'
+              '    return a + len(os.name)\n')
+    test = ('def test_target():\n    """<<<<<<< SEARCH\n    =======\n    >>>>>>> REPLACE"""\n'
+            '    assert target(1) == 1 + len(os.name)\n')
+    prompt = fill_prompt(source, "target", test)
+    answer = ('<<<<<<< SEARCH\nold\n=======\ndef target(a):\n    return a  # /tmp/out.py\n'
+              '>>>>>>> REPLACE\n')
+    repair = repair_prompt(prompt, answer, "tests/test_x.py:9: assert 1 == 2\n")
+    for text in (prompt, repair):
+        for bad in ("/home/agent", "/tmp/out.py", "tests/test_x.py", "x.py", "SEARCH",
+                    "REPLACE", "<<<<<<<", "=======", ">>>>>>>"):
+            assert bad not in text, bad
+    assert "assert 1 == 2" in repair and "def target(a):" in repair
+
+
+def test_fill_and_repair_prioritize_required_context():
+    helpers = "".join(f"def h{i}(x): return x\n" for i in range(80))
+    calls = " + ".join(f"h{i}(a)" for i in range(80))
+    source = f'{helpers}def target(a):\n    """Doc."""\n    return {calls}'
+    short = fill_prompt(source, "target", FILL_TEST, 500)
+    assert len(short) <= 500 and "def h0" in short and "def h79" not in short
+    prompt = fill_prompt(source, "target", FILL_TEST + "  # " + "x" * 4000)
+    assert len(prompt) == 3000 and "def h0" not in prompt and "def test_target" in prompt
+    failure = "def test_assert_x():\n    assert target(1) == 1\n> assert target(2) == 4\nE assert 3 == 4"
+    answer = "def target(a): return a * 2"
+    repair = repair_prompt(prompt, answer, failure)
+    assert len(repair) <= 3000 and answer in repair and 'def target(a):\n    """Doc."""' in repair
+    assert repair.endswith("> assert target(2) == 4")
+    repair = repair_prompt(prompt, answer, "E assert " + "x" * 4000, 500)
+    assert len(repair) <= 500 and answer in repair and "E assert " in repair
+    repair = repair_prompt(prompt, answer * 500, "E assert 1 == 2", 500)
+    assert len(repair) <= 500 and answer in repair and "E assert 1 == 2" in repair
+
+
+def test_prompts_are_pure_and_survive_crashed_steps():
+    prompt = fill_prompt(FILL_SOURCE, "target", FILL_TEST)
+    with pytest.raises(ValueError):
+        repair_prompt(prompt, "answer", "failure", 40)
+    assert fill_prompt(FILL_SOURCE, "target", FILL_TEST) == prompt
+    for answer, failure in (("", ""), ("def target(", "\x00"), (SIMPLE, "output\nassert False\nmore")):
+        text = repair_prompt(prompt, answer, failure)
+        assert text == repair_prompt(prompt, answer, failure)
+        assert "def target(alpha: int) -> int:" in text and "nothing else" in text
+        assert answer in text
+    assert text.endswith("assert False")
