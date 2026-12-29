@@ -1,21 +1,11 @@
 """#1343 (#1332 part 3): resumable runner for the function-fill probe.
 
-:func:`run_next_case` runs the first case without a row in ``local_function_fills`` in a
-throwaway detached worktree at the case's commit and stores one row. A case is valid only
-when its named tests pass with the original function and at least one fails with the blanked
-one; otherwise the row says ``invalid_case`` and no model call is made. Temperature 0, fixed
-seed, at most 400 answer tokens; a rejected answer or failing tests get one repair round.
-The worktree is always removed, also after an error; no scheduler, no real model call
-(part 4). A case maps ``module``, ``function``, ``commit`` and ``tests`` (repo-relative
-paths); *complete* is the client or its ``complete`` method and may return an awaitable;
-``run_tests(worktree, tests) -> (all_passed, output)`` defaults to pytest with
-:func:`build_verification_test_env` and a time limit.
+Selection and execution run in one ``BEGIN IMMEDIATE`` transaction, so concurrent :func:`run_next_case`
+calls serialize and each case is recorded exactly once; a crash rolls back, leaving the case retryable.
+Client timeout signals, raised or returned, become ``too_slow``; unrelated errors re-raise after
+cleanup; the worktree is always removed. No scheduler, no real model call (part 4).
 """
 
-from __future__ import annotations
-
-import asyncio
-import inspect
 import shutil
 import sqlite3
 import subprocess
@@ -34,10 +24,12 @@ SEED = 1332
 TEST_TIMEOUT_SECONDS = 120.0
 WORKTREE_PREFIX = "nexus-function-fill-"
 
-SCHEMA = """CREATE TABLE IF NOT EXISTS local_function_fills (id INTEGER PRIMARY KEY AUTOINCREMENT,
-    module TEXT NOT NULL, function TEXT NOT NULL, "commit" TEXT NOT NULL, outcome TEXT NOT NULL,
-    prompt_tokens INTEGER NOT NULL, answer_tokens INTEGER NOT NULL, seconds REAL NOT NULL,
-    repair_round INTEGER NOT NULL, created_at TEXT NOT NULL, UNIQUE (module, function, "commit"))"""
+SCHEMA = """CREATE TABLE IF NOT EXISTS local_function_fills (id INTEGER PRIMARY KEY AUTOINCREMENT, module TEXT NOT NULL,
+    function TEXT NOT NULL, "commit" TEXT NOT NULL, outcome TEXT NOT NULL, prompt_tokens INTEGER NOT NULL, answer_tokens INTEGER NOT NULL,
+    seconds REAL NOT NULL, repair_round INTEGER NOT NULL, created_at TEXT NOT NULL, UNIQUE (module, function, "commit"))"""
+
+INSERT = ('INSERT INTO local_function_fills (module, function, "commit", outcome, prompt_tokens,'
+          ' answer_tokens, seconds, repair_round, created_at) VALUES (?,?,?,?,?,?,?,?,?)')
 
 
 def _git(repo: str, args: list[str], check: bool = True) -> None:
@@ -47,7 +39,6 @@ def _git(repo: str, args: list[str], check: bool = True) -> None:
 
 
 def _remove_worktree(repo: str, path: str) -> None:
-    """Remove the throwaway worktree and its registration; never raises."""
     shutil.rmtree(path, ignore_errors=True)
     try:
         _git(repo, ["worktree", "prune"], check=False)
@@ -55,23 +46,21 @@ def _remove_worktree(repo: str, path: str) -> None:
         pass
 
 
-async def _awaited(value: Any) -> Any:
-    return await value
+def _is_timeout(value: Any) -> bool:
+    """Duck-typed timeout signal, raised or returned: timeout-specific class names or
+    ``reason`` attributes (httpx.TimeoutException, LlamaCppClientError, LocalTooSlowError)
+    or result mappings naming one; plain answer strings never match."""
+    text = (" ".join(str(value.get(k) or "") for k in ("reason", "error", "status"))
+            if isinstance(value, Mapping) else
+            f"{type(value).__name__} {getattr(value, 'reason', '') or ''}"
+            + (f" {value}" if isinstance(value, BaseException) else ""))
+    flat = text.lower().replace("_", "").replace("-", "").replace(" ", "")
+    return "timeout" in flat or "tooslow" in flat or "timedout" in flat
 
 
-def _call(call: Callable, prompt: str) -> str:
-    """One model call at temperature 0, fixed seed, bounded answer."""
-    answer = call(prompt=prompt, temperature=0.0, max_tokens=MAX_ANSWER_TOKENS, seed=SEED)
-    return str(asyncio.run(_awaited(answer))) if inspect.isawaitable(answer) else str(answer)
-
-
-def default_run_tests(worktree: str, tests: Sequence[str],
-                      timeout: float = TEST_TIMEOUT_SECONDS) -> tuple[bool, str]:
-    """Run *tests* with pytest in *worktree*; return ``(all_passed, output)``."""
+def default_run_tests(worktree: str, tests: Sequence[str], timeout: float = TEST_TIMEOUT_SECONDS) -> tuple[bool, str]:
     env = build_verification_test_env()
-    # No .pyc: the module is rewritten between runs and a same-size rewrite inside one
-    # second would otherwise be served stale (the pyc stores the mtime in seconds).
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"  # no stale .pyc: the module is rewritten between runs
     try:
         done = subprocess.run(
             [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", *tests],
@@ -82,9 +71,7 @@ def default_run_tests(worktree: str, tests: Sequence[str],
         return False, f"pytest timed out after {timeout:g}s"
 
 
-def _run_case(repo: str, case: Mapping[str, Any], complete: Any,
-              run_tests: Callable) -> tuple[str, int, int, float, int]:
-    """Work one case in a temporary worktree; return outcome, tokens, seconds, repair flag."""
+def _run_case(repo: str, case: Mapping[str, Any], complete: Any, run_tests: Callable) -> tuple[str, int, int, float, int]:
     module, name, commit = case["module"], case["function"], case["commit"]
     tests = [str(t) for t in case["tests"]]
     worktree = tempfile.mkdtemp(prefix=WORKTREE_PREFIX)
@@ -104,15 +91,19 @@ def _run_case(repo: str, case: Mapping[str, Any], complete: Any,
         if run_tests(worktree, tests)[0]:
             return "invalid_case", 0, 0, 0.0, 0
         call = complete if callable(complete) else complete.complete
-        # Token counts are the len/4 estimate modules.nexus_planner uses.
-        prompt_tokens = len(prompt.encode()) // 4
+        prompt_tokens = len(prompt.encode()) // 4  # the len/4 estimate nexus_planner uses
         answer_tokens, seconds, repair = 0, 0.0, 0
         outcome, current, failure = "tests_fail", prompt, ""
         for round_no in (0, 1):
             started = time.monotonic()
             try:
-                answer = _call(call, current)
-            except (TimeoutError, asyncio.TimeoutError):
+                answer = call(prompt=current, temperature=0.0, max_tokens=MAX_ANSWER_TOKENS, seed=SEED)
+                if _is_timeout(answer):
+                    raise TimeoutError("completion client signalled a timeout")
+                answer = str(answer)
+            except Exception as exc:
+                if not _is_timeout(exc):
+                    raise  # unrelated client error: clean up, store nothing, retry later
                 outcome = "too_slow"
                 break
             seconds += time.monotonic() - started
@@ -141,21 +132,26 @@ def _run_case(repo: str, case: Mapping[str, Any], complete: Any,
 def run_next_case(db_path: str, repo: str, cases: Sequence[Mapping[str, Any]], complete: Any,
                   run_tests: Callable = default_run_tests) -> str | None:
     """Run the first case without a row and store its outcome; None when all are done."""
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=600.0, isolation_level=None)
     try:
         conn.execute(SCHEMA)
+        conn.execute("BEGIN IMMEDIATE")  # serialize selection+execution across runners
         done = set(conn.execute('SELECT module, function, "commit" FROM local_function_fills'))
         case = next((c for c in cases if (c["module"], c["function"], c["commit"]) not in done), None)
         if case is None:
+            conn.rollback()
             return None
-        outcome, prompt_tokens, answer_tokens, seconds, repair = _run_case(
-            repo, case, complete, run_tests)
-        conn.execute(
-            'INSERT INTO local_function_fills (module, function, "commit", outcome, prompt_tokens,'
-            ' answer_tokens, seconds, repair_round, created_at) VALUES (?,?,?,?,?,?,?,?,?)',
-            (case["module"], case["function"], case["commit"], outcome, prompt_tokens,
-             answer_tokens, seconds, repair, datetime.now(timezone.utc).isoformat()))
-        conn.commit()
+        key = (case["module"], case["function"], case["commit"])
+        outcome, prompt_tokens, answer_tokens, seconds, repair = _run_case(repo, case, complete, run_tests)
+        try:
+            conn.execute(INSERT, (*key, outcome, prompt_tokens, answer_tokens, seconds, repair,
+                                  datetime.now(timezone.utc).isoformat()))
+            conn.commit()
+        except sqlite3.IntegrityError:  # a concurrent runner recorded this case first
+            conn.rollback()
+            row = conn.execute('SELECT outcome FROM local_function_fills WHERE module=?'
+                               ' AND function=? AND "commit"=?', key).fetchone()
+            return row[0] if row else outcome
         return outcome
     finally:
-        conn.close()
+        conn.close()  # an open transaction rolls back, leaving the case retryable
