@@ -5,6 +5,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from urllib.error import URLError
 
 import pytest
 
@@ -139,6 +140,14 @@ def test_timeout_matching_ignores_exception_messages(repo):
     assert not probe._is_timeout(RuntimeError("invalid timeout parameter"))
     assert not probe._is_timeout(RuntimeError("504 Gateway Timeout"))
     assert not probe._is_timeout({"error": "Gateway Timeout"})
+    for reason in ("Gateway Timeout", "invalid timeout parameter"):
+        error = ReasonedError()
+        error.reason = reason
+        assert not probe._is_timeout(error)
+    assert not probe._is_timeout(type("GatewayTimeout", (Exception,), {})())
+    assert probe._is_timeout(URLError(TimeoutError("slow")))
+    error.reason, error.__cause__ = None, TimeoutException()  # non-streaming LlamaCppClient
+    assert probe._is_timeout(error)
     case = _case(commit, "add")
     with pytest.raises(RuntimeError, match="invalid timeout parameter"):
         probe.run_next_case(db, str(root), [case], FakeClient(RuntimeError("invalid timeout parameter")))
@@ -230,3 +239,79 @@ def test_missing_module_or_test_file_records_invalid_case(repo):
         assert probe.run_next_case(db, str(root), [case], FakeClient(ADD)) == "invalid_case"
     assert probe.run_next_case(db, str(root), [_case(commit, "add")], FakeClient(ADD)) == "pass"
     assert [r[1] for r in _rows(db)] == ["invalid_case", "invalid_case", "pass"]
+
+
+@pytest.mark.parametrize("stored", [None, "tests_fail"], ids=["still-running", "already-stored"])
+def test_stale_runner_discards_its_result(repo, stored):
+    root, commit, db = repo
+    key = ("calc.py", "add", commit)
+    new_claim = (*key, time.time() + 5000)
+
+    def take_over(**_):
+        with sqlite3.connect(db) as conn:
+            conn.execute(probe.CLAIM, new_claim)
+            if stored:
+                conn.execute(probe.INSERT, (*key, stored, 0, 0, 0.0, 0, "now"))
+        return ADD
+
+    assert probe.run_next_case(db, str(root), [_case(commit, "add")], take_over) == stored
+    assert [r[1] for r in _rows(db)] == ([stored] if stored else [])
+    with sqlite3.connect(db) as conn:  # the new owner's claim is untouched
+        assert conn.execute("SELECT * FROM local_function_claims").fetchall() == [new_claim]
+
+
+@pytest.mark.parametrize("abort, error", [("ABORT", sqlite3.IntegrityError), ("begin", sqlite3.OperationalError),
+                                          ("commit", sqlite3.OperationalError)])
+def test_failed_outcome_transaction_releases_the_claim(repo, monkeypatch, abort, error):
+    root, commit, db = repo
+    case, real = _case(commit, "add"), sqlite3.connect
+    state = {"ran": False, "failed": False}
+
+    class Conn(sqlite3.Connection):
+        def _fail(self, step):
+            if step == abort and state["ran"] and not state["failed"]:
+                state["failed"] = True
+                raise sqlite3.OperationalError("database is locked")
+
+        def execute(self, sql, *args):
+            if sql.startswith("BEGIN"):
+                self._fail("begin")
+            return super().execute(sql, *args)
+
+        def commit(self):
+            self._fail("commit")
+            super().commit()
+
+    def answer(**_):
+        state["ran"] = True
+        if abort == "ABORT":
+            with real(db) as conn:
+                conn.execute("CREATE TRIGGER t BEFORE INSERT ON local_function_fills"
+                             " BEGIN SELECT RAISE(ABORT, 'no'); END")
+        return ADD
+
+    monkeypatch.setattr(probe.sqlite3, "connect", lambda *a, **k: real(*a, factory=Conn, **k))
+    with pytest.raises(error):
+        probe.run_next_case(db, str(root), [case], answer)
+    monkeypatch.undo()
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT * FROM local_function_claims").fetchall() == []
+        conn.execute("DROP TRIGGER IF EXISTS t")
+    assert _rows(db) == []
+    assert probe.run_next_case(db, str(root), [case], FakeClient(ADD)) == "pass"  # retry works at once
+
+
+def test_unrelated_io_error_propagates_and_stays_retryable(repo, monkeypatch):
+    root, commit, db = repo
+    case, real = _case(commit, "add"), Path.read_text
+
+    def denied(self, *args, **kwargs):
+        if self.name == "calc.py":
+            raise PermissionError("denied")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", denied)
+    with pytest.raises(PermissionError):
+        probe.run_next_case(db, str(root), [case], FakeClient(ADD))
+    monkeypatch.undo()
+    assert _rows(db) == [] and probe.run_next_case(db, str(root), [case], FakeClient(ADD)) == "pass"

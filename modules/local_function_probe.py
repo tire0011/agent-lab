@@ -1,13 +1,10 @@
 """#1343 (#1332 part 3): resumable runner for the function-fill probe; #1355 review follow-up.
 
 Selection+claim and the outcome insert each run in one short ``BEGIN IMMEDIATE`` transaction, so
-the SQLite write lock is never held during model calls or pytest runs; a claim row with expiry lets
-a second runner take over a crashed runner's case. Client timeout signals, raised or returned,
-become ``too_slow`` (timeout-specific class name, ``reason`` attribute or mapping signal value
-only — exception messages never match); awaitable client results are awaited; pytest node ids are
-stripped to file paths for reading and missing module/test files record ``invalid_case``; unrelated
-errors re-raise after cleanup; the worktree is always removed. No scheduler, no real model call
-(part 4).
+the write lock is never held during model calls or pytest runs. An expired claim may be taken over;
+a runner stores its outcome only while it still owns its claim. Explicit client timeout signals
+become ``too_slow``, missing files ``invalid_case``; other errors re-raise and leave the case
+retryable; the worktree is always removed. No scheduler, no real model call (part 4).
 """
 
 import asyncio
@@ -29,6 +26,8 @@ MAX_ANSWER_TOKENS = 400
 SEED = 1332
 TEST_TIMEOUT_SECONDS = 120.0
 CLAIM_SECONDS = 900.0
+TIMEOUT_REASONS = {"timeout", "timed_out", "too_slow", "prompt_too_slow", "generation_too_slow", "local_too_slow"}
+TIMEOUT_CLASSES = {"TimeoutError", "TimeoutException", "TimeoutExpired", "Timeout", "APITimeoutError", "LocalTooSlowError"}
 WORKTREE_PREFIX = "nexus-function-fill-"
 
 SCHEMA = """CREATE TABLE IF NOT EXISTS local_function_fills (id INTEGER PRIMARY KEY AUTOINCREMENT, module TEXT NOT NULL,
@@ -59,16 +58,14 @@ def _remove_worktree(repo: str, path: str) -> None:
 
 
 def _is_timeout(value: Any) -> bool:
-    """Duck-typed timeout signal, raised or returned: a timeout-specific class name or ``reason``
-    attribute (httpx.TimeoutException, LlamaCppClientError, LocalTooSlowError), or a result mapping
-    whose reason/error/status value is exactly a signal name. Exception messages never match, so
-    unrelated errors ('invalid timeout parameter', a 504 'Gateway Timeout' body) are re-raised."""
+    """Explicit timeout signal, raised or returned: a known timeout class, an exact ``reason`` code, or
+    an exception whose ``reason``/direct cause is such a class. Free text never matches."""
     if isinstance(value, Mapping):
-        return any(str(value.get(k) or "").lower().replace("_", "").replace("-", "").replace(" ", "")
-                   in ("timeout", "timedout", "tooslow") for k in ("reason", "error", "status"))
-    flat = f"{type(value).__name__} {getattr(value, 'reason', '') or ''}".lower()
-    flat = flat.replace("_", "").replace("-", "").replace(" ", "")
-    return "timeout" in flat or "tooslow" in flat or "timedout" in flat
+        return any(isinstance(v, str) and v in TIMEOUT_REASONS for v in map(value.get, ("reason", "error", "status")))
+    reason = getattr(value, "reason", None)
+    return isinstance(reason, str) and reason in TIMEOUT_REASONS or any(
+        cls.__name__ in TIMEOUT_CLASSES
+        for item in (value, reason, getattr(value, "__cause__", None)) for cls in type(item).__mro__)
 
 
 def default_run_tests(worktree: str, tests: Sequence[str], timeout: float = TEST_TIMEOUT_SECONDS) -> tuple[bool, str]:
@@ -95,7 +92,8 @@ def _run_case(repo: str, case: Mapping[str, Any], complete: Any, run_tests: Call
         try:
             source = path.read_text(encoding="utf-8")
             test_source = "\n\n".join((Path(worktree) / f).read_text(encoding="utf-8") for f in files)
-        except OSError:  # missing module or test file: record invalid_case, never block later cases
+        except (FileNotFoundError, IsADirectoryError, NotADirectoryError, ValueError):
+            # missing/invalid path or undecodable file; other I/O errors propagate and stay retryable
             return "invalid_case", 0, 0, 0.0, 0
         if not run_tests(worktree, tests)[0]:
             return "invalid_case", 0, 0, 0.0, 0
@@ -150,48 +148,54 @@ def _run_case(repo: str, case: Mapping[str, Any], complete: Any, run_tests: Call
         _remove_worktree(repo, worktree)
 
 
+def _release(conn: sqlite3.Connection, claim: tuple) -> None:
+    """Best effort: undo an open transaction and drop our own claim; otherwise the claim expires."""
+    try:
+        conn.rollback()
+        conn.execute("PRAGMA busy_timeout = 30000")
+        conn.execute(UNCLAIM, claim)
+    except sqlite3.Error:
+        pass
+
+
+def _stored(conn: sqlite3.Connection, key: tuple) -> str | None:
+    row = conn.execute('SELECT outcome FROM local_function_fills WHERE module=? AND function=? AND "commit"=?',
+                       key).fetchone()
+    return row[0] if row else None
+
+
 def run_next_case(db_path: str, repo: str, cases: Sequence[Mapping[str, Any]], complete: Any,
                   run_tests: Callable = default_run_tests) -> str | None:
     """Claim the first case with no row and no live claim, run it holding no lock, store the outcome.
 
-    The write lock covers only the short selection+claim and record transactions, never the model
-    calls or pytest runs, so other writers are not blocked. A claim expires after CLAIM_SECONDS,
-    letting another runner take over a crashed runner's case; None when all cases are done or
-    claimed."""
+    Returns the stored outcome; None when all cases are done or claimed, or when another runner
+    took over our expired claim and has not stored a result yet (ours is discarded)."""
     conn = sqlite3.connect(db_path, timeout=600.0, isolation_level=None)
     try:
         conn.execute(SCHEMA)
         conn.execute(CLAIM_SCHEMA)
         conn.execute("BEGIN IMMEDIATE")  # short lock: selection + claim only
         now = time.time()
-        conn.execute("DELETE FROM local_function_claims WHERE expires <= ?", (now,))
         done = set(conn.execute('SELECT module, function, "commit" FROM local_function_fills'))
-        busy = set(conn.execute('SELECT module, function, "commit" FROM local_function_claims'))
+        busy = set(conn.execute('SELECT module, function, "commit" FROM local_function_claims WHERE expires > ?', (now,)))
         case = next((c for c in cases if (c["module"], c["function"], c["commit"]) not in done | busy), None)
         if case is None:
             conn.rollback()
             return None
         key = (case["module"], case["function"], case["commit"])
-        expires = now + CLAIM_SECONDS
-        conn.execute(CLAIM, (*key, expires))
-        conn.commit()  # the case runs below with no transaction open
+        claim = (*key, now + CLAIM_SECONDS)
         try:
-            outcome, prompt_tokens, answer_tokens, seconds, repair = _run_case(repo, case, complete, run_tests)
-        except BaseException:
-            conn.execute(UNCLAIM, (*key, expires))  # failed run: release so the case is retryable now
-            raise
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            conn.execute(INSERT, (*key, outcome, prompt_tokens, answer_tokens, seconds, repair,
-                                  datetime.now(timezone.utc).isoformat()))
-            conn.execute(UNCLAIM, (*key, expires))
+            conn.execute(CLAIM, claim)
+            conn.commit()  # the case runs below with no transaction open
+            result = _run_case(repo, case, complete, run_tests)
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute(UNCLAIM, claim).rowcount:  # still our claim: a stale result is discarded
+                conn.execute(INSERT, (*key, *result, datetime.now(timezone.utc).isoformat()))
             conn.commit()
-        except sqlite3.IntegrityError:  # a concurrent runner recorded this case first
-            conn.rollback()
-            conn.execute(UNCLAIM, (*key, expires))
-            row = conn.execute('SELECT outcome FROM local_function_fills WHERE module=?'
-                               ' AND function=? AND "commit"=?', key).fetchone()
-            return row[0] if row else outcome
-        return outcome
+        except BaseException as exc:
+            _release(conn, claim)
+            if not isinstance(exc, sqlite3.IntegrityError) or _stored(conn, key) is None:
+                raise  # only a competing stored result excuses a failed insert
+        return _stored(conn, key)
     finally:
         conn.close()  # an open transaction rolls back, leaving the case retryable
