@@ -144,58 +144,45 @@ def test_insert_never_raises_on_garbage(answer):
         ast.parse(new_source)
 
 
-FILL_SOURCE = '''import os
-import sys
+FILL_SOURCE = '''import os, sys
 LIMIT = 10
-
 def helper(x: int) -> int:
-    """Double the input."""
+    """Double the input.
+    Hidden details."""
     return x * 2
-
+def unused(): pass
 def target(alpha: int) -> int:
     """Compute the thing."""
-    marker = "BODY-MARKER-zqx"
-    return helper(alpha) + LIMIT + len(os.name) + len(marker)
+    marker = "BODY-MARKER"
+    return helper(alpha) + LIMIT + len(os.name) + len(marker), unused
 '''
-
-FILL_TEST = '''def test_target():
-    assert target(2) == 4 + LIMIT + len(os.name)
-'''
+FILL_TEST = "def make(): return 1\ndef test_target(): assert target(make())"
 
 
-def test_fill_prompt_shows_used_names_but_never_the_body():
+def test_fill_prompt_selects_context_in_order():
     prompt = fill_prompt(FILL_SOURCE, "target", FILL_TEST)
-    assert "BODY-MARKER-zqx" not in prompt and "len(marker)" not in prompt
-    assert "import os" in prompt and "import sys" not in prompt and "LIMIT = 10" in prompt
-    assert "def helper(x: int) -> int:" in prompt and "Double the input." in prompt
-    assert "return x * 2" not in prompt
-    assert "def target(alpha: int) -> int:" in prompt and "Compute the thing." in prompt
-    assert "def test_target():" in prompt and "nothing else" in prompt
+    parts = ["nothing else", "import os", "LIMIT = 10", "def helper(x: int) -> int:",
+             "Double the input.", "def test_target()", "def target(alpha: int) -> int:", "Compute the thing."]
+    assert list(map(prompt.index, parts)) == sorted(map(prompt.index, parts))
+    for hidden in ("sys", "def unused", "Hidden details", "return x", "BODY-MARKER", "len(marker)", "def make"):
+        assert hidden not in prompt
 
 
-def test_fill_prompt_limit_holds_for_many_helpers_and_a_long_test():
-    helpers = "\n\n".join(f'def h{i}(x):\n    """Help {i}."""\n    return x + {i}'
-                          for i in range(40))
-    calls = " + ".join(f"h{i}(a)" for i in range(40))
-    source = f'{helpers}\n\n\ndef target(a):\n    """Doc."""\n    return {calls}\n'
-    test = "def test_target():\n" + "".join(f"    assert target({i}) == {i}\n" for i in range(400))
-    prompt = fill_prompt(source, "target", test, max_chars=1200)
-    assert len(prompt) <= 1200 and "def target(a):" in prompt and "Doc." in prompt
-    prompt = fill_prompt(FILL_SOURCE, "target", test, max_chars=800)
-    assert len(prompt) <= 800 and "def test_target():" in prompt and "nothing else" in prompt
+def test_fill_prompt_header_ends_at_the_signature_colon():
+    source = ('def helper(a):\n    # HELPER-BODY-MARKER\n    return a\n'
+              'def target(a):\n    # TARGET-BODY-MARKER\n    @wraps(helper)\n'
+              '    def inner(): pass\n    return helper(a)\n')
+    prompt = fill_prompt(source, "target", FILL_TEST)
+    assert "def target(a):" in prompt and "def helper(a):" in prompt
+    assert all(word not in prompt for word in ("MARKER", "wraps", "inner"))
 
 
-def test_fill_prompt_value_error_when_core_alone_is_too_long():
-    with pytest.raises(ValueError):
-        fill_prompt(FILL_SOURCE, "target", FILL_TEST, max_chars=50)
-    source = 'def target(a):\n    """' + "x" * 200 + '"""\n    return a\n'
-    with pytest.raises(ValueError):
-        fill_prompt(source, "target", FILL_TEST, max_chars=150)
-    # insert_function compares argument defaults, so a signature that
-    # sanitizing would alter is refused instead of shown changed.
+def test_fill_prompt_rejects_unrepresentable_target():
     for default in ('"/tmp/x.py"', '"======="'):
         with pytest.raises(ValueError):
-            fill_prompt(f'def target(p={default}):\n    return p\n', "target", FILL_TEST)
+            fill_prompt(f'def target(p={default}): return p', "target", FILL_TEST)
+    with pytest.raises(ValueError):
+        fill_prompt('def target():\n    """' + "x" * 200 + '"""', "target", FILL_TEST, 150)
 
 
 def test_prompts_contain_no_file_paths_or_search_replace_markers():
@@ -214,70 +201,33 @@ def test_prompts_contain_no_file_paths_or_search_replace_markers():
     assert "assert 1 == 2" in repair and "def target(a):" in repair
 
 
-def test_repair_prompt_adds_answer_and_failure_within_the_limit():
-    prompt = fill_prompt(FILL_SOURCE, "target", FILL_TEST)
-    answer = "def target(alpha: int) -> int:\n    return " + "1 + " * 500 + "1\n"
-    repair = repair_prompt(prompt, answer, "E       assert 1 == 2\n", max_chars=1500)
-    assert len(repair) <= 1500 and "assert 1 == 2" in repair
-    assert "Previous answer:" in repair and "First failing assertion:" in repair
-    assert "def target(alpha: int) -> int:" in repair and "nothing else" in repair
-
-
-def test_fill_prompt_header_ends_at_the_signature_colon():
-    # Comments and decorated nested defs before the first statement are body
-    # text; neither they nor a helper's may leak into the prompt.
-    source = ('def helper(a):\n    # HELPER-BODY-MARKER\n    return a\n\n\n'
-              'def target(a):\n    # TARGET-BODY-MARKER\n    @wraps(helper)\n'
-              '    def inner():\n        pass\n    return helper(a)\n')
-    prompt = fill_prompt(source, "target", FILL_TEST)
-    assert "def target(a):" in prompt and "def helper(a):" in prompt
-    for leaked in ("TARGET-BODY-MARKER", "HELPER-BODY-MARKER", "wraps", "inner"):
-        assert leaked not in prompt
-
-
-def test_fill_prompt_shows_the_test_function_not_a_leading_helper():
-    test_source = ('def make_thing():\n    return 1\n\n\n'
-                   'def test_target():\n    assert target(make_thing()) == 1\n')
-    prompt = fill_prompt(FILL_SOURCE, "target", test_source)
-    assert "def test_target():" in prompt and "def make_thing" not in prompt
-
-
-def test_repair_prompt_reports_the_marked_failing_assertion():
-    # A passing assertion and a test name containing "assert" come first in
-    # pytest output; the marked failing line must be reported instead.
-    failure = ('def test_assert_x():\n    assert target(1) == 1\n'
-               '>       assert target(2) == 4\nE       assert 3 == 4\n')
-    prompt = fill_prompt(FILL_SOURCE, "target", FILL_TEST)
-    repair = repair_prompt(prompt, "def target(alpha: int) -> int:\n    return 0\n", failure)
-    shown = repair.split("First failing assertion:\n")[1].splitlines()[0]
-    assert shown.endswith("assert target(2) == 4") and "test_assert_x" not in shown
-    plain = repair_prompt(prompt, "answer", "output\nassert 1 == 2\ntrailing")
-    assert "First failing assertion:\nassert 1 == 2" in plain
-
-
-def test_repair_prompt_keeps_answer_and_failure_when_the_prompt_is_full():
-    # The prompt nearly fills the limit (its long test was shortened); the
-    # repair round must still show the answer and the failing assertion.
-    test = "def test_target():\n" + "".join(f"    assert target({i}) == {i}\n"
-                                            for i in range(400))
-    prompt = fill_prompt(FILL_SOURCE, "target", test, max_chars=1200)
-    answer = "def target(alpha: int) -> int:\n    return " + "1 + " * 100 + "1\n"
-    repair = repair_prompt(prompt, answer, "E       assert 1 == 2\n", max_chars=1200)
-    assert len(repair) <= 1200
-    assert "Previous answer:\ndef target(alpha" in repair
-    assert "First failing assertion:\nE       assert 1 == 2" in repair
-    assert "def target(alpha: int) -> int:" in repair and "nothing else" in repair
+def test_fill_and_repair_prioritize_required_context():
+    helpers = "".join(f"def h{i}(x): return x\n" for i in range(80))
+    calls = " + ".join(f"h{i}(a)" for i in range(80))
+    source = f'{helpers}def target(a):\n    """Doc."""\n    return {calls}'
+    short = fill_prompt(source, "target", FILL_TEST, 500)
+    assert len(short) <= 500 and "def h0" in short and "def h79" not in short
+    prompt = fill_prompt(source, "target", FILL_TEST + "  # " + "x" * 4000)
+    assert len(prompt) == 3000 and "def h0" not in prompt and "def test_target" in prompt
+    failure = "def test_assert_x():\n    assert target(1) == 1\n> assert target(2) == 4\nE assert 3 == 4"
+    answer = "def target(a): return a * 2"
+    repair = repair_prompt(prompt, answer, failure)
+    assert len(repair) <= 3000 and answer in repair and 'def target(a):\n    """Doc."""' in repair
+    assert repair.endswith("> assert target(2) == 4")
+    repair = repair_prompt(prompt, answer, "E assert " + "x" * 4000, 500)
+    assert len(repair) <= 500 and answer in repair and "E assert " in repair
+    repair = repair_prompt(prompt, answer * 500, "E assert 1 == 2", 500)
+    assert len(repair) <= 500 and answer in repair and "E assert 1 == 2" in repair
 
 
 def test_prompts_are_pure_and_survive_crashed_steps():
-    # Retries recompute the same prompt; empty or garbage steps still yield one.
     prompt = fill_prompt(FILL_SOURCE, "target", FILL_TEST)
-    answer = "def target(alpha: int) -> int:\n    return 1\n"
-    assert fill_prompt(FILL_SOURCE, "target", FILL_TEST) == prompt
-    assert repair_prompt(prompt, answer, "E       assert 1 == 2\n") == \
-        repair_prompt(prompt, answer, "E       assert 1 == 2\n")
     with pytest.raises(ValueError):
-        repair_prompt(prompt, answer, "E       assert 1 == 2\n", max_chars=40)
-    for a, f in (("", ""), ("def target(", "\x00\x01")):
-        text = repair_prompt(prompt, a, f)
+        repair_prompt(prompt, "answer", "failure", 40)
+    assert fill_prompt(FILL_SOURCE, "target", FILL_TEST) == prompt
+    for answer, failure in (("", ""), ("def target(", "\x00"), (SIMPLE, "output\nassert False\nmore")):
+        text = repair_prompt(prompt, answer, failure)
+        assert text == repair_prompt(prompt, answer, failure)
         assert "def target(alpha: int) -> int:" in text and "nothing else" in text
+        assert answer in text
+    assert text.endswith("assert False")
