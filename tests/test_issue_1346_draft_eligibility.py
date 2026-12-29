@@ -83,6 +83,34 @@ class DraftSkipReasonTests(unittest.TestCase):
             draft_skip_reason(TITLE_1332, BODY_1332, TODAY, OPEN_1332, issue_number=1332),
             "split_parent")
 
+    def test_split_parent_by_unique_title_only(self):
+        self.assertEqual(draft_skip_reason(TITLE_1332, BODY_1332, TODAY, OPEN_1332),
+                         "split_parent")
+        ambiguous = OPEN_1332 + [{"number": 99, "title": TITLE_1332}]
+        self.assertIsNone(draft_skip_reason(TITLE_1332, BODY_1332, TODAY, ambiguous))
+
+    def test_part_resolution_requires_exact_number_and_parent(self):
+        body = "Only after part 1 is merged."
+        title = "#1332 part 3: runner"
+        self.assertEqual(draft_skip_reason(title, body, TODAY, OPEN_1332), "waits_for")
+        others = [{"number": 41, "title": "#1332 part 10: unrelated"},
+                  {"number": 42, "title": "#123 part 1: unrelated"}]
+        self.assertIsNone(draft_skip_reason(title, body, TODAY, others))
+        self.assertIsNone(draft_skip_reason(title, "Only after #1313 closes.", TODAY, others))
+
+    def test_measurement_only_and_mixed_outputs(self):
+        body = "Make no model call. Write docs/measurements/report.md"
+        self.assertEqual(draft_skip_reason("", body, TODAY, []), "measurement_only")
+        self.assertIsNone(draft_skip_reason("", body + " and modules/report.py", TODAY, []))
+        self.assertEqual(draft_skip_reason(TITLE_1338, BODY_1338, date(2027, 1, 11), []),
+                         "measurement_only")
+
+    def test_date_window_and_multiple_dates(self):
+        future = "not before 2027-01-11"
+        self.assertIsNone(draft_skip_reason("", " " * 600 + future, TODAY, []))
+        self.assertEqual(draft_skip_reason("not before 2026-02-31", future, TODAY, []),
+                         "not_before")
+
     def test_1341_returns_none(self):
         self.assertIsNone(
             draft_skip_reason(TITLE_1341, BODY_1341, TODAY, OPEN_1332, issue_number=1341))
@@ -111,7 +139,7 @@ class MaybeStartLocalDraftTests(unittest.TestCase):
     def _run(self, candidates, issues, env=None):
         svc = NexusInitiativeService(db_path=self.db_path,
                                      experiment_service=SimpleNamespace(),
-                                     issue_lister=lambda: issues)
+                                     issue_lister=None if issues is None else lambda: issues)
         self.addCleanup(svc.close)
         with patch.object(svc, "_issue_candidates", return_value=candidates), \
                 patch.object(local_draft, "enabled", return_value=True), \
@@ -159,3 +187,43 @@ class MaybeStartLocalDraftTests(unittest.TestCase):
             started, draft_next = self._run(*self._pair())
         self.assertTrue(started)
         draft_next.assert_called_once()
+
+    def test_no_lister_still_filters_all_text_rules_on_repeated_ticks(self):
+        candidates, _ = self._pair()
+        candidates.insert(0, Candidate(KIND_ISSUE, "1152", TITLE_1152, "r"))
+        candidates.insert(1, Candidate(KIND_ISSUE, "77", "Report", "r", payload={
+            "body": "No code change. Deliverable: docs/measurements/report.md"}))
+        for _ in range(2):
+            with self.assertLogs("modules.nexus_initiative", level="INFO") as logs:
+                started, draft = self._run(candidates, None)
+            self.assertTrue(started)
+            draft.assert_called_once()
+            self.assertEqual(draft.call_args.args[0].ref, "1341")
+            skips = [line.split("issue #")[-1] for line in logs.output if "skipped:" in line]
+            self.assertEqual(skips, ["1152 skipped: other_repo", "77 skipped: measurement_only",
+                                     "1338 skipped: not_before"])
+        started, draft = self._run(candidates[:-1], None)
+        self.assertFalse(started)
+        draft.assert_not_called()
+
+    def test_interrupted_listing_discards_partial_dependencies_then_recovers(self):
+        def interrupted():
+            yield OPEN_1317[0]
+            raise InterruptedError("listing interrupted")
+
+        candidates, _ = self._pair()
+        candidates.insert(1, Candidate(KIND_ISSUE, "1317", TITLE_1317, "r",
+                                       payload={"body": BODY_1317}))
+        for issues, expected in [(interrupted(), "1317"), (OPEN_1317, "1341")]:
+            started, draft = self._run(candidates, issues)
+            self.assertTrue(started)
+            draft.assert_called_once()
+            self.assertEqual(draft.call_args.args[0].ref, expected)
+
+    def test_filter_failure_after_skip_only_affects_current_candidate(self):
+        with patch("modules.draft_eligibility.draft_skip_reason",
+                   side_effect=["not_before", RuntimeError("boom")]):
+            started, draft = self._run(self._pair()[0], None)
+        self.assertTrue(started)
+        draft.assert_called_once()
+        self.assertEqual(draft.call_args.args[0].ref, "1341")

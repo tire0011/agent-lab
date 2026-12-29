@@ -25,7 +25,7 @@ def enabled() -> bool:
     return (os.environ.get(ENV_ENABLED) or "").strip().lower() not in {"0", "false", "off", "no"}
 
 
-def draft_skip_reason(title, body, today, open_issues, *, issue_number=None):
+def draft_skip_reason(title, body, today, open_issues, *, issue_number=None) -> str | None:
     """Why the free model cannot draft this issue, or ``None`` (first match wins:
     other_repo, not_before, waits_for, measurement_only, split_parent).
     ``open_issues``: every open issue as ``{"number", "title"}``; ``today``: a
@@ -39,18 +39,21 @@ def draft_skip_reason(title, body, today, open_issues, *, issue_number=None):
 
     if is_eu_step(title, body) or EXTERNAL_ISSUE_MARK in body:
         return "other_repo"
-    match = _NOT_BEFORE_RE.search(title + "\n" + body[:600])
-    if match:
+    for match in _NOT_BEFORE_RE.finditer(title + "\n" + body[:600]):
         try:
             when = date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
         except ValueError:
-            when = None
-        if when is not None and when > today:
+            continue
+        if when > today:
             return "not_before"
     if _waits_for(title, body[:600], issues):
         return "waits_for"
     if _measurement_only(body):
         return "measurement_only"
+    if issue_number is None and title:
+        matches = {i["number"] for i in issues if i["title"] == title}
+        if len(matches) == 1:
+            issue_number = matches.pop()
     if issue_number is not None and _is_split_parent(issue_number, issues):
         return "split_parent"
     return None
@@ -67,8 +70,8 @@ def _open_issues(open_issues):
 
 
 def _find_part(titles, parent, part):
-    prefix = f"#{parent} part {part}".lower()
-    return any(t.lower().startswith(prefix) for t in titles)
+    prefix = re.compile(rf"#{parent}\s+part\s+{part}\b", re.I)
+    return any(prefix.match(t) for t in titles)
 
 
 def _waits_for(title, head, issues):
@@ -103,14 +106,12 @@ def _measurement_only(body):
     if "no code change" not in low and "make no model call" not in low:
         return False
     match = re.search(r"deliverable", body, re.I)
-    if not match:
-        return False
-    segment = body[match.start():match.start() + 400].split("\n\n")[0]
+    segment = body[match.end():].strip().split("\n\n")[0] if match else body
     paths = _PATH_RE.findall(segment)
     return bool(paths) and all(p.startswith("docs/measurements/") for p in paths)
 
 
 def _is_split_parent(issue_number, issues):
-    prefix = f"#{issue_number} part".lower()
-    return any(i["number"] != issue_number and i["title"].lower().startswith(prefix)
+    prefix = re.compile(rf"#{issue_number} part\b", re.I)
+    return any(i["number"] != issue_number and prefix.match(i["title"])
                for i in issues)

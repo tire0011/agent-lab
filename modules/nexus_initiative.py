@@ -2155,21 +2155,21 @@ class NexusInitiativeService:
             sha = main_sha(self._preflight_repo())
             if not sha:
                 return False
-            open_issues = None
-            if draft_eligibility.enabled() and self._issue_lister is not None:
+            filter_enabled = draft_eligibility.enabled()
+            open_issues = []
+            if filter_enabled and self._issue_lister is not None:
                 # #1346: every open issue, also the ones _issue_candidates drops.
                 try:
                     open_issues = [{"number": i.get("number"), "title": str(i.get("title") or "")}
                                    for i in (self._issue_lister() or []) if isinstance(i, dict)]
                 except Exception as exc:  # noqa: BLE001 - never fails the tick
                     logger.warning("initiative: open issue lookup for drafts failed: %s", exc)
-                    open_issues = []
             for candidate in self._issue_candidates(record_skips=False):
                 if candidate.kind != KIND_ISSUE:
                     continue
                 if local_draft.has_draft(int(candidate.ref), sha, self.db_path):
                     continue
-                if open_issues is not None:
+                if filter_enabled:
                     try:
                         reason = draft_eligibility.draft_skip_reason(
                             candidate.title, str(candidate.payload.get("body") or ""),
