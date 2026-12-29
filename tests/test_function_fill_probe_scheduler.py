@@ -162,3 +162,32 @@ def test_pinned_commit_sha_resolves_in_this_repository():
     short = subprocess.run(["git", "rev-parse", "--short", sched.COMMIT],
                            cwd=root, capture_output=True, text=True).stdout.strip()
     assert short == "336321e"
+
+
+def test_real_runner_advances_after_bounded_failures(db, monkeypatch):
+    from modules import llama_cpp_client
+
+    def unavailable():
+        raise RuntimeError("client setup failed")
+
+    monkeypatch.setattr(llama_cpp_client, "LlamaCppClient", unavailable)
+    calls = []
+
+    def run(repo, case, complete, tests):
+        calls.append(case["function"])
+        if case == CASES[0]:
+            complete(prompt="test")
+        return "too_slow", 100, 0, 12.0, 0
+
+    monkeypatch.setattr(sched, "run_next_case", probe.run_next_case)
+    monkeypatch.setattr(probe, "_run_case", run)
+    lock = threading.Lock()
+    for _ in range(probe.MAX_CASE_ATTEMPTS):
+        assert _start(db, wait=True, lock=lock)
+        assert _summary(db) is None
+    assert _rows(db) == ["fa"]
+    assert _start(db, wait=True, lock=lock)
+    assert not _start(db, lock=lock)
+    assert calls == ["fa"] * probe.MAX_CASE_ATTEMPTS + ["fb"]
+    summary = _summary(db)
+    assert "error=1, too_slow=1" in summary and "median seconds: 12" in summary

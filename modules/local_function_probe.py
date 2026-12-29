@@ -174,29 +174,25 @@ def _stored(conn: sqlite3.Connection, key: tuple) -> str | None:
     return row[0] if row else None
 
 
-def _record_failure(conn: sqlite3.Connection, key: tuple) -> bool:
-    """Count one failed attempt of a case; at MAX_CASE_ATTEMPTS store an ``error`` row and return True,
-    so a case that fails every time (git worktree add, server down) finishes instead of being retried
-    on every tick and blocking later cases (#1359). Below the bound, or on any database error, return
-    False and let the original exception re-raise. A stored outcome retires the attempt count."""
-    try:
-        conn.execute("BEGIN IMMEDIATE")
+def _finish(conn: sqlite3.Connection, claim: tuple, result: tuple | None) -> bool:
+    """Atomically release our claim and persist the result. False means retry a failed run."""
+    conn.execute("BEGIN IMMEDIATE")
+    if not conn.execute(UNCLAIM, claim).rowcount:
+        conn.rollback()  # another runner took over, discard even a failed run
+        return True
+    key = claim[:3]
+    if result is None:
         row = conn.execute(ATTEMPT_READ, key).fetchone()
         attempts = (row[0] if row else 0) + 1
         if attempts < MAX_CASE_ATTEMPTS:
             conn.execute(ATTEMPT_UPSERT, (*key, attempts))
             conn.commit()
             return False
-        conn.execute(INSERT, (*key, "error", 0, 0, 0.0, 0, datetime.now(timezone.utc).isoformat()))
-        conn.execute(ATTEMPT_DELETE, key)
-        conn.commit()
-        return True
-    except sqlite3.Error:
-        try:
-            conn.rollback()
-        except sqlite3.Error:
-            pass
-        return False
+        result = ("error", 0, 0, 0.0, 0)
+    conn.execute(INSERT, (*key, *result, datetime.now(timezone.utc).isoformat()))
+    conn.execute(ATTEMPT_DELETE, key)
+    conn.commit()
+    return True
 
 
 def run_next_case(db_path: str, repo: str, cases: Sequence[Mapping[str, Any]], complete: Any,
@@ -222,20 +218,23 @@ def run_next_case(db_path: str, repo: str, cases: Sequence[Mapping[str, Any]], c
             return None
         key = (case["module"], case["function"], case["commit"])
         claim = (*key, now + CLAIM_SECONDS)
+        released = False
         try:
             conn.execute(CLAIM, claim)
             conn.commit()  # the case runs below with no transaction open
-            result = _run_case(repo, case, complete, run_tests)
-            conn.execute("BEGIN IMMEDIATE")
-            if conn.execute(UNCLAIM, claim).rowcount:  # still our claim: a stale result is discarded
-                conn.execute(INSERT, (*key, *result, datetime.now(timezone.utc).isoformat()))
-                conn.execute(ATTEMPT_DELETE, key)  # a stored outcome retires the attempt count
-            conn.commit()
+            try:
+                result = _run_case(repo, case, complete, run_tests)
+            except Exception:
+                finished = _finish(conn, claim, None)
+                released = True
+                if not finished:
+                    raise
+            else:
+                _finish(conn, claim, result)
         except BaseException as exc:
-            _release(conn, claim)
+            if not released:
+                _release(conn, claim)
             if not isinstance(exc, sqlite3.IntegrityError) or _stored(conn, key) is None:
-                if isinstance(exc, Exception) and _record_failure(conn, key):
-                    return _stored(conn, key)  # bound reached: finished as "error", not retried
                 raise  # only a competing stored result excuses a failed insert; otherwise retry later
         return _stored(conn, key)
     finally:

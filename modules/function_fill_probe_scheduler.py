@@ -98,8 +98,17 @@ def _store_summary(db_path, markdown):
 def _run_case_guarded(*, db_path, repo, cases, lock):
     try:
         try:
-            from modules.llama_cpp_client import LlamaCppClient
-            run_next_case(db_path, repo, cases, LlamaCppClient(), default_run_tests)
+            # Initialize inside the claimed run so setup failures also consume an attempt.
+            client = None
+
+            def complete(**kwargs):
+                nonlocal client
+                if client is None:
+                    from modules.llama_cpp_client import LlamaCppClient
+                    client = LlamaCppClient()
+                return client.complete(**kwargs)
+
+            run_next_case(db_path, repo, cases, complete, default_run_tests)
         except Exception as exc:  # noqa: BLE001 - a failed case is retried up to the runner's attempt bound
             logger.warning("function-fill probe: case runner failed: %s", exc)
         if _all_done(rows := _case_rows(db_path, cases), cases):
