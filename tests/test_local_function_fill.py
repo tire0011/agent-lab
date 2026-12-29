@@ -191,6 +191,11 @@ def test_fill_prompt_value_error_when_core_alone_is_too_long():
     source = 'def target(a):\n    """' + "x" * 200 + '"""\n    return a\n'
     with pytest.raises(ValueError):
         fill_prompt(source, "target", FILL_TEST, max_chars=150)
+    # insert_function compares argument defaults, so a signature that
+    # sanitizing would alter is refused instead of shown changed.
+    for default in ('"/tmp/x.py"', '"======="'):
+        with pytest.raises(ValueError):
+            fill_prompt(f'def target(p={default}):\n    return p\n', "target", FILL_TEST)
 
 
 def test_prompts_contain_no_file_paths_or_search_replace_markers():
@@ -216,3 +221,63 @@ def test_repair_prompt_adds_answer_and_failure_within_the_limit():
     assert len(repair) <= 1500 and "assert 1 == 2" in repair
     assert "Previous answer:" in repair and "First failing assertion:" in repair
     assert "def target(alpha: int) -> int:" in repair and "nothing else" in repair
+
+
+def test_fill_prompt_header_ends_at_the_signature_colon():
+    # Comments and decorated nested defs before the first statement are body
+    # text; neither they nor a helper's may leak into the prompt.
+    source = ('def helper(a):\n    # HELPER-BODY-MARKER\n    return a\n\n\n'
+              'def target(a):\n    # TARGET-BODY-MARKER\n    @wraps(helper)\n'
+              '    def inner():\n        pass\n    return helper(a)\n')
+    prompt = fill_prompt(source, "target", FILL_TEST)
+    assert "def target(a):" in prompt and "def helper(a):" in prompt
+    for leaked in ("TARGET-BODY-MARKER", "HELPER-BODY-MARKER", "wraps", "inner"):
+        assert leaked not in prompt
+
+
+def test_fill_prompt_shows_the_test_function_not_a_leading_helper():
+    test_source = ('def make_thing():\n    return 1\n\n\n'
+                   'def test_target():\n    assert target(make_thing()) == 1\n')
+    prompt = fill_prompt(FILL_SOURCE, "target", test_source)
+    assert "def test_target():" in prompt and "def make_thing" not in prompt
+
+
+def test_repair_prompt_reports_the_marked_failing_assertion():
+    # A passing assertion and a test name containing "assert" come first in
+    # pytest output; the marked failing line must be reported instead.
+    failure = ('def test_assert_x():\n    assert target(1) == 1\n'
+               '>       assert target(2) == 4\nE       assert 3 == 4\n')
+    prompt = fill_prompt(FILL_SOURCE, "target", FILL_TEST)
+    repair = repair_prompt(prompt, "def target(alpha: int) -> int:\n    return 0\n", failure)
+    shown = repair.split("First failing assertion:\n")[1].splitlines()[0]
+    assert shown.endswith("assert target(2) == 4") and "test_assert_x" not in shown
+    plain = repair_prompt(prompt, "answer", "output\nassert 1 == 2\ntrailing")
+    assert "First failing assertion:\nassert 1 == 2" in plain
+
+
+def test_repair_prompt_keeps_answer_and_failure_when_the_prompt_is_full():
+    # The prompt nearly fills the limit (its long test was shortened); the
+    # repair round must still show the answer and the failing assertion.
+    test = "def test_target():\n" + "".join(f"    assert target({i}) == {i}\n"
+                                            for i in range(400))
+    prompt = fill_prompt(FILL_SOURCE, "target", test, max_chars=1200)
+    answer = "def target(alpha: int) -> int:\n    return " + "1 + " * 100 + "1\n"
+    repair = repair_prompt(prompt, answer, "E       assert 1 == 2\n", max_chars=1200)
+    assert len(repair) <= 1200
+    assert "Previous answer:\ndef target(alpha" in repair
+    assert "First failing assertion:\nE       assert 1 == 2" in repair
+    assert "def target(alpha: int) -> int:" in repair and "nothing else" in repair
+
+
+def test_prompts_are_pure_and_survive_crashed_steps():
+    # Retries recompute the same prompt; empty or garbage steps still yield one.
+    prompt = fill_prompt(FILL_SOURCE, "target", FILL_TEST)
+    answer = "def target(alpha: int) -> int:\n    return 1\n"
+    assert fill_prompt(FILL_SOURCE, "target", FILL_TEST) == prompt
+    assert repair_prompt(prompt, answer, "E       assert 1 == 2\n") == \
+        repair_prompt(prompt, answer, "E       assert 1 == 2\n")
+    with pytest.raises(ValueError):
+        repair_prompt(prompt, answer, "E       assert 1 == 2\n", max_chars=40)
+    for a, f in (("", ""), ("def target(", "\x00\x01")):
+        text = repair_prompt(prompt, a, f)
+        assert "def target(alpha: int) -> int:" in text and "nothing else" in text
