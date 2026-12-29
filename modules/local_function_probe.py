@@ -4,7 +4,9 @@ Selection+claim and the outcome insert each run in one short ``BEGIN IMMEDIATE``
 the write lock is never held during model calls or pytest runs. An expired claim may be taken over;
 a runner stores its outcome only while it still owns its claim. Explicit client timeout signals
 become ``too_slow``, missing files ``invalid_case``; other errors re-raise and leave the case
-retryable; the worktree is always removed. No scheduler, no real model call (part 4).
+retryable, but only up to MAX_CASE_ATTEMPTS failures: the attempt that reaches the bound stores an
+``error`` row so a permanently failing case cannot block later cases forever (#1359); the worktree
+is always removed. No scheduler, no real model call (part 4).
 """
 
 import asyncio
@@ -26,6 +28,7 @@ MAX_ANSWER_TOKENS = 400
 SEED = 1332
 TEST_TIMEOUT_SECONDS = 120.0
 CLAIM_SECONDS = 900.0
+MAX_CASE_ATTEMPTS = 3  # a case whose run keeps raising is finished as "error" at this many failures
 TIMEOUT_REASONS = {"timeout", "timed_out", "too_slow", "prompt_too_slow", "generation_too_slow", "local_too_slow"}
 TIMEOUT_CLASSES = {"TimeoutError", "TimeoutException", "TimeoutExpired", "Timeout", "APITimeoutError", "LocalTooSlowError"}
 WORKTREE_PREFIX = "nexus-function-fill-"
@@ -37,10 +40,17 @@ SCHEMA = """CREATE TABLE IF NOT EXISTS local_function_fills (id INTEGER PRIMARY 
 CLAIM_SCHEMA = """CREATE TABLE IF NOT EXISTS local_function_claims (module TEXT NOT NULL, function TEXT NOT NULL,
     "commit" TEXT NOT NULL, expires REAL NOT NULL, PRIMARY KEY (module, function, "commit"))"""
 
+ATTEMPT_SCHEMA = """CREATE TABLE IF NOT EXISTS local_function_attempts (module TEXT NOT NULL, function TEXT NOT NULL,
+    "commit" TEXT NOT NULL, attempts INTEGER NOT NULL, PRIMARY KEY (module, function, "commit"))"""
+
 INSERT = ('INSERT INTO local_function_fills (module, function, "commit", outcome, prompt_tokens,'
           ' answer_tokens, seconds, repair_round, created_at) VALUES (?,?,?,?,?,?,?,?,?)')
 CLAIM = 'INSERT OR REPLACE INTO local_function_claims (module, function, "commit", expires) VALUES (?,?,?,?)'
 UNCLAIM = 'DELETE FROM local_function_claims WHERE module=? AND function=? AND "commit"=? AND expires=?'
+ATTEMPT_READ = 'SELECT attempts FROM local_function_attempts WHERE module=? AND function=? AND "commit"=?'
+ATTEMPT_UPSERT = ('INSERT INTO local_function_attempts (module, function, "commit", attempts) VALUES (?,?,?,?)'
+                  ' ON CONFLICT(module, function, "commit") DO UPDATE SET attempts=excluded.attempts')
+ATTEMPT_DELETE = 'DELETE FROM local_function_attempts WHERE module=? AND function=? AND "commit"=?'
 
 
 def _git(repo: str, args: list[str], check: bool = True) -> None:
@@ -164,16 +174,40 @@ def _stored(conn: sqlite3.Connection, key: tuple) -> str | None:
     return row[0] if row else None
 
 
+def _finish(conn: sqlite3.Connection, claim: tuple, result: tuple | None) -> bool:
+    """Atomically release our claim and persist the result. False means retry a failed run."""
+    conn.execute("BEGIN IMMEDIATE")
+    if not conn.execute(UNCLAIM, claim).rowcount:
+        conn.rollback()  # another runner took over, discard even a failed run
+        return True
+    key = claim[:3]
+    if result is None:
+        row = conn.execute(ATTEMPT_READ, key).fetchone()
+        attempts = (row[0] if row else 0) + 1
+        if attempts < MAX_CASE_ATTEMPTS:
+            conn.execute(ATTEMPT_UPSERT, (*key, attempts))
+            conn.commit()
+            return False
+        result = ("error", 0, 0, 0.0, 0)
+    conn.execute(INSERT, (*key, *result, datetime.now(timezone.utc).isoformat()))
+    conn.execute(ATTEMPT_DELETE, key)
+    conn.commit()
+    return True
+
+
 def run_next_case(db_path: str, repo: str, cases: Sequence[Mapping[str, Any]], complete: Any,
                   run_tests: Callable = default_run_tests) -> str | None:
     """Claim the first case with no row and no live claim, run it holding no lock, store the outcome.
 
     Returns the stored outcome; None when all cases are done or claimed, or when another runner
-    took over our expired claim and has not stored a result yet (ours is discarded)."""
+    took over our expired claim and has not stored a result yet (ours is discarded). A run that
+    raises stores nothing and stays retryable, but only up to MAX_CASE_ATTEMPTS failures: the
+    attempt that reaches the bound stores an ``error`` row and returns it (#1359)."""
     conn = sqlite3.connect(db_path, timeout=600.0, isolation_level=None)
     try:
         conn.execute(SCHEMA)
         conn.execute(CLAIM_SCHEMA)
+        conn.execute(ATTEMPT_SCHEMA)
         conn.execute("BEGIN IMMEDIATE")  # short lock: selection + claim only
         now = time.time()
         done = set(conn.execute('SELECT module, function, "commit" FROM local_function_fills'))
@@ -184,18 +218,24 @@ def run_next_case(db_path: str, repo: str, cases: Sequence[Mapping[str, Any]], c
             return None
         key = (case["module"], case["function"], case["commit"])
         claim = (*key, now + CLAIM_SECONDS)
+        released = False
         try:
             conn.execute(CLAIM, claim)
             conn.commit()  # the case runs below with no transaction open
-            result = _run_case(repo, case, complete, run_tests)
-            conn.execute("BEGIN IMMEDIATE")
-            if conn.execute(UNCLAIM, claim).rowcount:  # still our claim: a stale result is discarded
-                conn.execute(INSERT, (*key, *result, datetime.now(timezone.utc).isoformat()))
-            conn.commit()
+            try:
+                result = _run_case(repo, case, complete, run_tests)
+            except Exception:
+                finished = _finish(conn, claim, None)
+                released = True
+                if not finished:
+                    raise
+            else:
+                _finish(conn, claim, result)
         except BaseException as exc:
-            _release(conn, claim)
+            if not released:
+                _release(conn, claim)
             if not isinstance(exc, sqlite3.IntegrityError) or _stored(conn, key) is None:
-                raise  # only a competing stored result excuses a failed insert
+                raise  # only a competing stored result excuses a failed insert; otherwise retry later
         return _stored(conn, key)
     finally:
         conn.close()  # an open transaction rolls back, leaving the case retryable

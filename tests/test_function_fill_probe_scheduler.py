@@ -1,7 +1,9 @@
 """#1344: function-fill probe scheduler tests; fake runner, temporary database only."""
 
 import sqlite3
+import subprocess
 import threading
+from pathlib import Path
 
 import pytest
 
@@ -123,9 +125,69 @@ def test_summary_markdown_for_a_fixed_set_of_rows():
         {"outcome": "pass", "seconds": 10.0, "prompt_tokens": 100, "answer_tokens": 20, "repair_round": 0},
         {"outcome": "pass", "seconds": 20.0, "prompt_tokens": 200, "answer_tokens": 40, "repair_round": 1},
         {"outcome": "tests_fail", "seconds": 30.0, "prompt_tokens": 300, "answer_tokens": 60, "repair_round": 1},
-        {"outcome": "invalid_case", "seconds": 0.0, "prompt_tokens": 0, "answer_tokens": 0, "repair_round": 0}]
+        {"outcome": "invalid_case", "seconds": 0.0, "prompt_tokens": 0, "answer_tokens": 0, "repair_round": 0},
+        {"outcome": "error", "seconds": 0.0, "prompt_tokens": 0, "answer_tokens": 0, "repair_round": 0}]
     assert sched.summary_markdown(rows) == (
-        "## Function-fill probe summary\n\n- cases: 4 (valid: 3)\n"
-        "- outcomes: invalid_case=1, pass=2, tests_fail=1\n"
+        "## Function-fill probe summary\n\n- cases: 5 (valid: 3)\n"
+        "- outcomes: error=1, invalid_case=1, pass=2, tests_fail=1\n"
         "- passes without repair round: 1\n- passes with repair round: 1\n"
         "- median seconds: 20\n- median prompt tokens: 200\n- median answer tokens: 40\n")
+
+
+def test_errored_case_does_not_block_the_run_or_the_summary(db):
+    # #1359: a case that exhausted its attempts has an "error" row; later cases still run and finish
+    with sqlite3.connect(db) as conn:
+        conn.execute(probe.SCHEMA)
+        conn.execute(probe.INSERT, (CASES[0]["module"], "fa", "c1", "error", 0, 0, 0.0, 0, "now"))
+    assert _start(db, wait=True)  # fb runs; fa is not retried
+    assert sorted(_rows(db)) == ["fa", "fb"]
+    summary = _summary(db)
+    assert summary and "error=1" in summary and "- cases: 2 (valid: 1)" in summary
+    assert not _start(db)  # finished: nothing starts again
+
+
+def test_pinned_commit_sha_resolves_in_this_repository():
+    # #1359: the review could not read the shared git directory; confirm the full 40-char SHA here
+    root = Path(__file__).resolve().parent.parent
+    # always checkable: the full SHA must start with the short hash visible in the git log
+    assert len(sched.COMMIT) == 40 and sched.COMMIT[:7] == "336321e"
+    shallow = subprocess.run(["git", "rev-parse", "--is-shallow-repository"],
+                             cwd=root, capture_output=True, text=True).stdout.strip()
+    if shallow == "true":
+        # CI checks out with fetch-depth 1, so the pinned ancestor commit is absent there;
+        # same pattern as tests/test_benchmark.py. Full clones (VM, dev) run the object check.
+        pytest.skip("shallow checkout has no history")
+    done = subprocess.run(["git", "cat-file", "-t", sched.COMMIT], cwd=root, capture_output=True, text=True)
+    assert done.returncode == 0 and done.stdout.strip() == "commit"
+    short = subprocess.run(["git", "rev-parse", "--short", sched.COMMIT],
+                           cwd=root, capture_output=True, text=True).stdout.strip()
+    assert short == "336321e"
+
+
+def test_real_runner_advances_after_bounded_failures(db, monkeypatch):
+    from modules import llama_cpp_client
+
+    def unavailable():
+        raise RuntimeError("client setup failed")
+
+    monkeypatch.setattr(llama_cpp_client, "LlamaCppClient", unavailable)
+    calls = []
+
+    def run(repo, case, complete, tests):
+        calls.append(case["function"])
+        if case == CASES[0]:
+            complete(prompt="test")
+        return "too_slow", 100, 0, 12.0, 0
+
+    monkeypatch.setattr(sched, "run_next_case", probe.run_next_case)
+    monkeypatch.setattr(probe, "_run_case", run)
+    lock = threading.Lock()
+    for _ in range(probe.MAX_CASE_ATTEMPTS):
+        assert _start(db, wait=True, lock=lock)
+        assert _summary(db) is None
+    assert _rows(db) == ["fa"]
+    assert _start(db, wait=True, lock=lock)
+    assert not _start(db, lock=lock)
+    assert calls == ["fa"] * probe.MAX_CASE_ATTEMPTS + ["fb"]
+    summary = _summary(db)
+    assert "error=1, too_slow=1" in summary and "median seconds: 12" in summary

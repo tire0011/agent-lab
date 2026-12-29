@@ -315,3 +315,113 @@ def test_unrelated_io_error_propagates_and_stays_retryable(repo, monkeypatch):
         probe.run_next_case(db, str(root), [case], FakeClient(ADD))
     monkeypatch.undo()
     assert _rows(db) == [] and probe.run_next_case(db, str(root), [case], FakeClient(ADD)) == "pass"
+
+
+def test_repeated_non_timeout_failures_are_bounded_and_move_on(repo):
+    # #1359: a case that fails every time (git worktree add, server down) stored nothing and was
+    # retried on every tick, blocking later cases; now the attempt bound finishes it as "error".
+    root, commit, db = repo
+    cases = [_case(commit, "add"), _case(commit, "sub")]
+    for _ in range(probe.MAX_CASE_ATTEMPTS - 1):
+        with pytest.raises(RuntimeError):
+            probe.run_next_case(db, str(root), cases, FakeClient(RuntimeError("boom")))
+        assert _rows(db) == []  # below the bound nothing is stored: the case stays retryable
+    # the attempt that reaches the bound stores an "error" row and returns it instead of raising
+    assert probe.run_next_case(db, str(root), cases, FakeClient(RuntimeError("boom"))) == "error"
+    (row,) = _rows(db)
+    assert row[0] == "add" and row[1] == "error" and row[2] == 0 and row[3] == 0 and row[4] == 0
+    with sqlite3.connect(db) as conn:  # the attempt count is retired with the case
+        assert conn.execute("SELECT * FROM local_function_attempts").fetchall() == []
+    assert probe.run_next_case(db, str(root), cases, FakeClient(SUB)) == "pass"  # next case, not add again
+    assert probe.run_next_case(db, str(root), cases, FakeClient(ADD)) is None  # every case has a row
+
+
+def test_failures_below_the_bound_do_not_poison_a_later_success(repo):
+    root, commit, db = repo
+    case = _case(commit, "add")
+    for _ in range(probe.MAX_CASE_ATTEMPTS - 1):
+        with pytest.raises(RuntimeError):
+            probe.run_next_case(db, str(root), [case], FakeClient(RuntimeError("boom")))
+    assert probe.run_next_case(db, str(root), [case], FakeClient(ADD)) == "pass"  # transient errors heal
+    (row,) = _rows(db)
+    assert row[1] == "pass"
+    with sqlite3.connect(db) as conn:  # the success retired the attempt count
+        assert conn.execute("SELECT * FROM local_function_attempts").fetchall() == []
+
+
+@pytest.mark.parametrize("prior", [0, probe.MAX_CASE_ATTEMPTS - 1])
+def test_failure_after_takeover_is_discarded(tmp_path, monkeypatch, prior):
+    db = tmp_path / "probe.db"
+    key = ("calc.py", "add", "abc")
+    successor = (*key, time.time() + 5000)
+
+    def takeover(*args):
+        with sqlite3.connect(db) as conn:
+            if prior:
+                conn.execute(probe.ATTEMPT_UPSERT, (*key, prior))
+            conn.execute(probe.CLAIM, successor)
+        raise RuntimeError("stale worker")
+
+    monkeypatch.setattr(probe, "_run_case", takeover)
+    assert probe.run_next_case(db, ".", [_case("abc", "add")], None) is None
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT * FROM local_function_claims").fetchall() == [successor]
+        assert conn.execute(probe.ATTEMPT_READ, key).fetchall() == ([(prior,)] if prior else [])
+        assert not conn.execute("SELECT * FROM local_function_fills").fetchall()
+
+
+@pytest.mark.parametrize("table", ["local_function_claims", "local_function_fills"])
+def test_repeated_write_failures_do_not_consume_attempts(tmp_path, monkeypatch, table):
+    db = tmp_path / "probe.db"
+    cases = [_case("abc", "add")]
+    calls = []
+
+    def success(*args):
+        calls.append(1)
+        return "pass", 10, 5, 1.0, 0
+
+    monkeypatch.setattr(probe, "_run_case", success)
+    with sqlite3.connect(db) as conn:
+        conn.execute(probe.SCHEMA)
+        conn.execute(probe.CLAIM_SCHEMA)
+        condition = "WHEN NEW.outcome = 'pass'" if table == "local_function_fills" else ""
+        conn.execute(f"CREATE TRIGGER blocked AFTER INSERT ON {table} {condition}"
+                     " BEGIN SELECT RAISE(ABORT, 'write failed'); END")
+        for _ in range(probe.MAX_CASE_ATTEMPTS + 1):
+            with pytest.raises(sqlite3.IntegrityError, match="write failed"):
+                probe.run_next_case(db, ".", cases, None)
+            assert not conn.execute("SELECT * FROM local_function_claims").fetchall()
+            assert not conn.execute("SELECT * FROM local_function_attempts").fetchall()
+            assert not conn.execute("SELECT * FROM local_function_fills").fetchall()
+        assert len(calls) == (probe.MAX_CASE_ATTEMPTS + 1 if condition else 0)
+        conn.execute("DROP TRIGGER blocked")
+    assert probe.run_next_case(db, ".", cases, None) == "pass"
+    assert probe.run_next_case(db, ".", cases, None) is None
+
+
+def test_interrupted_run_and_failed_terminal_cleanup_are_retryable(tmp_path, monkeypatch):
+    db = tmp_path / "probe.db"
+    cases = [_case("abc", "add")]
+    failures = iter([KeyboardInterrupt, RuntimeError, RuntimeError])
+
+    def fail(*args):
+        raise next(failures)
+
+    monkeypatch.setattr(probe, "_run_case", fail)
+    with pytest.raises(KeyboardInterrupt):
+        probe.run_next_case(db, ".", cases, None)
+    with sqlite3.connect(db) as conn:
+        assert not conn.execute("SELECT * FROM local_function_claims").fetchall()
+        assert not conn.execute("SELECT * FROM local_function_attempts").fetchall()
+        conn.execute(probe.ATTEMPT_UPSERT, ("calc.py", "add", "abc", probe.MAX_CASE_ATTEMPTS - 1))
+        conn.execute("CREATE TRIGGER blocked BEFORE DELETE ON local_function_attempts"
+                     " BEGIN SELECT RAISE(ABORT, 'cleanup failed'); END")
+    with pytest.raises(sqlite3.IntegrityError, match="cleanup failed"):
+        probe.run_next_case(db, ".", cases, None)
+    with sqlite3.connect(db) as conn:
+        assert not conn.execute("SELECT * FROM local_function_claims").fetchall()
+        assert not conn.execute("SELECT * FROM local_function_fills").fetchall()
+        assert conn.execute("SELECT attempts FROM local_function_attempts").fetchone() == (probe.MAX_CASE_ATTEMPTS - 1,)
+        conn.execute("DROP TRIGGER blocked")
+    assert probe.run_next_case(db, ".", cases, None) == "error"
+    assert probe.run_next_case(db, ".", cases, None) is None
