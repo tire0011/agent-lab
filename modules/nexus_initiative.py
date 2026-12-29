@@ -2188,8 +2188,14 @@ class NexusInitiativeService:
 
             if maybe_start_probe(self.db_path):
                 logger.info("initiative: started the speed-admission probe")
+                return
         except Exception as exc:  # noqa: BLE001 - never fails the tick
             logger.warning("initiative: speed probe start failed: %s", exc)
+        try:  # #1344: neither a draft nor the speed probe started: run one function-fill case
+            from modules.function_fill_probe_scheduler import maybe_start_case
+            maybe_start_case(self.db_path, str(self._preflight_repo()))
+        except Exception as exc:  # noqa: BLE001 - never fails the tick
+            logger.warning("initiative: function-fill probe start failed: %s", exc)
 
     def _main_commit_time(self) -> datetime | None:
         """When origin/main last moved, from the local ref; ``None`` if unreadable."""

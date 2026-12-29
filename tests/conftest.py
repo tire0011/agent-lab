@@ -217,3 +217,5 @@ os.environ["NEXUS_OUTLOOK"] = "0"
 # exists on the VM and holds real models). Its tests opt in through
 # monkeypatch/patch.dict after this file runs.
 os.environ["NEXUS_SPEED_PROBE_AUTO"] = "0"
+# Nor the function-fill probe (#1344); its tests opt in through monkeypatch.
+os.environ["NEXUS_FUNCTION_FILL_PROBE"] = "0"
