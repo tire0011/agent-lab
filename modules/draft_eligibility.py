@@ -1,13 +1,21 @@
-"""#1346 part 1: pure draft_skip_reason(); the wiring comes in part 2.
+"""#1346: pure draft_skip_reason() plus its on/off switch.
 
 Which open issues the free local model cannot draft: another repository,
 a not-before date still in the future, a wait on an open issue,
 measurement-only, or split into part issues. Unclear text returns None so
-the draft still runs.
+the draft still runs. Wired into the tick in modules/nexus_initiative.py.
 """
 
+import os
 import re
 from datetime import date
+
+ENV_ENABLED = "NEXUS_DRAFT_ELIGIBILITY"
+
+
+def enabled() -> bool:
+    """Whether the #1346 skip filter is on; ``NEXUS_DRAFT_ELIGIBILITY=0`` turns it off."""
+    return (os.environ.get(ENV_ENABLED) or "").strip().lower() not in {"0", "false", "off", "no"}
 
 _NOT_BEFORE_RE = re.compile(r"not (?:start )?before (\d{4})-(\d{2})-(\d{2})", re.I)
 _ONLY_AFTER_RE = re.compile(r"only after", re.I)

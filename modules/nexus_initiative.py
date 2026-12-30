@@ -899,14 +899,20 @@ class NexusInitiativeService:
             logger.warning("initiative: cannot assess adoption %s: %s", experiment_id, exc)
             return False
 
-    def _issue_candidates(self, *, record_skips: bool = True) -> list[Candidate]:
-        if self._issue_lister is None:
-            return []
-        try:
-            issues = self._issue_lister() or []
-        except Exception as exc:  # noqa: BLE001 - a source outage must not stop the tick
-            logger.warning("initiative: issue lookup failed: %s", exc)
-            return []
+    def _issue_candidates(self, *, record_skips: bool = True,
+                          issues: list[dict] | None = None) -> list[Candidate]:
+        # #1368 review: ``issues`` is a tick-scoped open-issue list fetched by
+        # the caller (the local-draft path shares one lookup between its skip
+        # filter and this scan, so the lister runs at most once per tick).
+        # None fetches via the lister exactly as before, for every other caller.
+        if issues is None:
+            if self._issue_lister is None:
+                return []
+            try:
+                issues = self._issue_lister() or []
+            except Exception as exc:  # noqa: BLE001 - a source outage must not stop the tick
+                logger.warning("initiative: issue lookup failed: %s", exc)
+                return []
         if record_skips:
             open_numbers = {int(i["number"]) for i in issues if i.get("number") is not None}
             self._close_finished_splits(open_numbers)
@@ -2142,12 +2148,16 @@ class NexusInitiativeService:
         """#815: on a budget_exhausted / providers_cooling_down tick let the free
         local model draft the top issue that has no draft for the current main.
 
+        #1346: a candidate draft_skip_reason() names (another repository, a
+        wait on an open issue, ...) is skipped, so the tick reaches the speed
+        probe or the next function-fill case instead of undraftable work.
+
         Returns True when a draft was started on this tick. Best effort: a
         failure here never fails the tick, and nothing is sent to GitHub or
         counted against the budget.
         """
         try:
-            from modules import local_draft
+            from modules import draft_eligibility, local_draft
             from modules.gate_preflight import main_sha
 
             if not local_draft.enabled():
@@ -2155,9 +2165,41 @@ class NexusInitiativeService:
             sha = main_sha(self._preflight_repo())
             if not sha:
                 return False
-            for candidate in self._issue_candidates(record_skips=False):
+            filter_on = draft_eligibility.enabled()
+            issues = None  # None: the scan below fetches itself (filter off or no lister)
+            open_issues = None
+            if filter_on and self._issue_lister is not None:
+                # #1368 review: one tick-scoped lookup, shared with the scan
+                # below, so the lister runs at most once per tick - also when
+                # it fails (the scan must not retry a failed lookup).
+                try:
+                    issues = self._issue_lister() or []
+                except Exception as exc:  # noqa: BLE001 - never fails the tick
+                    logger.warning("initiative: open issue lookup for drafts failed: %s", exc)
+                    issues = []
+                open_issues = {
+                    int(i["number"]): str(i.get("title") or "")
+                    for i in issues
+                    if isinstance(i, dict) and i.get("number") is not None
+                } or None
+            for candidate in self._issue_candidates(record_skips=False, issues=issues):
                 if candidate.kind != KIND_ISSUE:
                     continue
+                if filter_on:
+                    body = str(candidate.payload.get("body") or "")
+                    try:
+                        reason = draft_eligibility.draft_skip_reason(
+                            candidate.title, body, _utcnow().date(), open_issues,
+                            issue_number=int(candidate.ref),
+                            eu_step=is_eu_step(candidate.title, body),
+                            external=EXTERNAL_ISSUE_MARK in body,
+                        )
+                    except Exception:  # noqa: BLE001 - an unclear text drafts anyway (#1346)
+                        reason = None
+                    if reason:
+                        logger.info("initiative: local draft for issue #%s skipped: %s",
+                                    candidate.ref, reason)
+                        continue
                 if local_draft.has_draft(int(candidate.ref), sha, self.db_path):
                     continue
                 started = local_draft.draft_next(
