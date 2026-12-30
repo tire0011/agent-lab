@@ -99,20 +99,42 @@ def default_run_tests(worktree: str, tests: Sequence[str], timeout: float = TEST
 
 
 def _await(answer: Any) -> Any:
-    """Drive an awaitable to completion from sync code, even in a thread whose event loop is running.
-
-    ``asyncio.run`` (and ``run_until_complete``) raise RuntimeError in that context, so the awaitable
-    is then driven on a helper thread with its own loop; with no running loop it stays on this thread.
-    """
+    """Resolve a completion without nesting loops or moving Futures between loops."""
     try:
-        asyncio.get_running_loop()
+        current = asyncio.get_running_loop()
     except RuntimeError:
-        return asyncio.run(answer)
+        current = None
+
+    async def resolve() -> Any:
+        return await answer
+
+    if asyncio.isfuture(answer):
+        if answer.done():
+            return answer.result()
+        owner = answer.get_loop()
+        if owner is current:
+            # Joining a helper would prevent the owner from making progress.
+            raise RuntimeError("Pending Future belongs to the calling loop. "
+                               "Use asyncio.to_thread for run_next_case.")
+        if owner.is_closed():
+            raise RuntimeError("Pending Future belongs to a closed event loop")
+        if owner.is_running():
+            return asyncio.run_coroutine_threadsafe(resolve(), owner).result()
+    else:
+        owner = None
+
+    def run() -> Any:
+        if owner is not None:
+            return owner.run_until_complete(answer)
+        return asyncio.run(resolve())
+
+    if current is None:
+        return run()
     box: dict[str, Any] = {}
 
     def drive() -> None:
         try:
-            box["value"] = asyncio.run(answer)
+            box["value"] = run()
         except BaseException as exc:  # re-raised below, unchanged
             box["error"] = exc
 

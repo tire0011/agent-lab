@@ -266,6 +266,108 @@ def test_async_client_is_awaited_from_a_thread_with_a_running_loop(repo):
     assert outcomes == ["pass", "too_slow"]  # asyncio.run would raise RuntimeError here
 
 
+@pytest.mark.parametrize("running", [False, True])
+def test_custom_awaitable_and_future_owner(running):
+    class Answer:
+        def __await__(self):
+            return asyncio.sleep(0, result=ADD).__await__()
+
+    owner = asyncio.new_event_loop()
+    future = owner.create_future()
+    owner.call_soon(future.set_result, SUB)
+
+    def check():
+        assert probe._await(Answer()) == ADD
+        assert probe._await(future) == SUB
+        assert not owner.is_closed()
+        assert probe._await(future) == SUB
+
+    async def invoke():
+        check()
+
+    try:
+        if running:
+            asyncio.run(invoke())
+        else:
+            check()
+    finally:
+        owner.close()
+
+
+def test_pending_caller_future_is_left_for_its_loop(repo):
+    root, commit, db = repo
+    args = db, str(root), [_case(commit, "add")]
+
+    async def invoke():
+        loop = asyncio.get_running_loop()
+        future = loop.create_future()
+        loop.call_soon(future.set_result, ADD)
+        with pytest.raises(RuntimeError, match="calling loop"):
+            probe.run_next_case(*args, FakeClient(future))
+        assert not future.done() and not _rows(db)
+        await future
+        assert probe.run_next_case(*args, FakeClient(future)) == "pass"
+
+    asyncio.run(invoke())
+
+
+def test_future_on_another_running_loop():
+    loop = asyncio.new_event_loop()
+    future = loop.create_future()
+    started = threading.Event()
+    finished = threading.Event()
+
+    async def serve():
+        started.set()
+        await asyncio.sleep(0.05)
+        future.set_result(ADD)
+        while not finished.is_set():
+            await asyncio.sleep(0.01)
+
+    thread = threading.Thread(target=loop.run_until_complete, args=(serve(),))
+    thread.start()
+    try:
+        assert started.wait(5)
+        assert probe._await(future) == ADD
+    finally:
+        finished.set()
+        thread.join()
+        loop.close()
+
+
+@pytest.mark.parametrize("error", [asyncio.CancelledError(), KeyboardInterrupt(), RuntimeError("crash")])
+def test_async_repair_failure_releases_claim_and_retry_runs_once(repo, error):
+    root, commit, db = repo
+    args = db, str(root), [_case(commit, "sub")]
+    before = _worktrees()
+
+    async def invoke():
+        client = AsyncFakeClient(WRONG_SUB, error)
+        with pytest.raises(type(error)):
+            probe.run_next_case(*args, client)
+        assert len(client.calls) == 2
+        assert not _rows(db) and _worktrees() == before
+        retry = AsyncFakeClient(SUB)
+        assert probe.run_next_case(*args, retry) == "pass"
+        assert probe.run_next_case(*args, retry) is None
+        assert len(retry.calls) == len(_rows(db)) == 1
+
+    asyncio.run(invoke())
+
+
+def test_async_implicit_timeout_is_stored(repo):
+    root, commit, db = repo
+
+    async def complete(**kwargs):
+        try:
+            raise TimeoutException()
+        except TimeoutException:
+            raise RuntimeError("wrapped")
+
+    assert probe.run_next_case(db, str(root), [_case(commit, "add")], complete) == "too_slow"
+    assert _rows(db)[0][1] == "too_slow"
+
+
 def test_pytest_node_id_is_stripped_to_its_file_for_reading(repo):
     root, commit, db = repo
     case = _case(commit, "add")
