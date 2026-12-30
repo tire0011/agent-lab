@@ -6,7 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from modules.gate_preflight import PreflightResult, preflight
+from modules.gate_preflight import PreflightResult, declared_fixes, preflight
 from modules.nexus_initiative import Candidate, KIND_ISSUE, NexusInitiativeService, REVIEW_RETRY_REASON
 from modules.verification_env import VERIFICATION_TEST_API_KEY
 
@@ -32,6 +32,60 @@ def test_failing_named_test_blocks_and_captures_tail(tmp_path: Path):
     assert result.status == "blocked"
     assert result.failing_ids == ["tests/test_named.py::test_bad"]
     assert "assert False" in (result.tails or {})[result.failing_ids[0]]
+
+
+def test_declared_failing_test_passes_with_ids_visible(tmp_path: Path):
+    repo = _repo(tmp_path, {"tests/test_fix.py": "def test_bad():\n    assert False\n"})
+    result = preflight("Fixes failing test: tests/test_fix.py::test_bad\n", repo)
+    assert result.status == "passed"
+    assert result.failing_ids == ["tests/test_fix.py::test_bad"]
+
+
+def test_prose_mention_of_failing_test_still_blocks(tmp_path: Path):
+    repo = _repo(tmp_path, {"tests/test_fix.py": "def test_bad():\n    assert False\n"})
+    result = preflight("tests/test_fix.py::test_bad is red on main, please look.", repo)
+    assert result.status == "blocked"
+    assert result.failing_ids == ["tests/test_fix.py::test_bad"]
+
+
+def test_one_of_two_failures_declared_still_blocks(tmp_path: Path):
+    repo = _repo(
+        tmp_path,
+        {"tests/test_two.py": "def test_a():\n    assert False\n\ndef test_b():\n    assert False\n"},
+    )
+    result = preflight(
+        "Fixes failing test: tests/test_two.py::test_a\ntests/test_two.py::test_b is red too.",
+        repo,
+    )
+    assert result.status == "blocked"
+    assert result.failing_ids == ["tests/test_two.py::test_a", "tests/test_two.py::test_b"]
+
+
+def test_declared_test_covers_parametrised_cases(tmp_path: Path):
+    repo = _repo(
+        tmp_path,
+        {
+            "tests/test_param.py": (
+                "import pytest\n"
+                "@pytest.mark.parametrize('x', [1, 2])\n"
+                "def test_x(x):\n    assert False\n"
+            )
+        },
+    )
+    result = preflight("Fixes failing test: `tests/test_param.py::test_x`\n", repo)
+    assert result.status == "passed"
+    assert result.failing_ids == ["tests/test_param.py::test_x[1]", "tests/test_param.py::test_x[2]"]
+
+
+def test_declared_fixes_table():
+    cases = [
+        ("Fixes failing test: `tests/test_x.py::test_y`", {"tests/test_x.py::test_y"}),
+        ("Fixes failing test: tests/test_x.py::test_y", {"tests/test_x.py::test_y"}),
+        ("Note Fixes failing test: tests/test_x.py::test_y in passing", set()),
+        ("Fixes failing test: tests/test_x.py", set()),
+    ]
+    for line, expected in cases:
+        assert declared_fixes(line) == expected, line
 
 
 def test_green_main_passes_and_uses_verification_environment(tmp_path: Path):
