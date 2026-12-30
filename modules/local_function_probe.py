@@ -1,12 +1,13 @@
-"""#1343 (#1332 part 3): resumable runner for the function-fill probe; #1355 review follow-up.
+"""#1343 (#1332 part 3): resumable runner for the function-fill probe; #1355/#1357 review follow-up.
 
 Selection+claim and the outcome insert each run in one short ``BEGIN IMMEDIATE`` transaction, so
 the write lock is never held during model calls or pytest runs. An expired claim may be taken over;
 a runner stores its outcome only while it still owns its claim. Explicit client timeout signals
-become ``too_slow``, missing files ``invalid_case``; other errors re-raise and leave the case
-retryable, but only up to MAX_CASE_ATTEMPTS failures: the attempt that reaches the bound stores an
-``error`` row so a permanently failing case cannot block later cases forever (#1359); the worktree
-is always removed. No scheduler, no real model call (part 4).
+(including implicitly chained ones, #1357) become ``too_slow``, missing files ``invalid_case``;
+other errors re-raise and leave the case retryable, but only up to MAX_CASE_ATTEMPTS failures: the
+attempt that reaches the bound stores an ``error`` row so a permanently failing case cannot block
+later cases forever (#1359); the worktree is always removed. Async clients are awaited even from a
+thread whose event loop is already running (#1357). No scheduler, no real model call (part 4).
 """
 
 import asyncio
@@ -16,6 +17,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -69,13 +71,18 @@ def _remove_worktree(repo: str, path: str) -> None:
 
 def _is_timeout(value: Any) -> bool:
     """Explicit timeout signal, raised or returned: a known timeout class, an exact ``reason`` code, or
-    an exception whose ``reason``/direct cause is such a class. Free text never matches."""
+    an exception whose ``reason``, direct cause, or implicitly chained context is such a class
+    (#1357). Free text never matches; an explicitly set or suppressed context (``raise ... from``)
+    is not followed beyond ``__cause__``."""
     if isinstance(value, Mapping):
         return any(isinstance(v, str) and v in TIMEOUT_REASONS for v in map(value.get, ("reason", "error", "status")))
     reason = getattr(value, "reason", None)
+    chained = [getattr(value, "__cause__", None)]
+    if not getattr(value, "__suppress_context__", False):
+        chained.append(getattr(value, "__context__", None))  # implicit chaining: raise inside except
     return isinstance(reason, str) and reason in TIMEOUT_REASONS or any(
         cls.__name__ in TIMEOUT_CLASSES
-        for item in (value, reason, getattr(value, "__cause__", None)) for cls in type(item).__mro__)
+        for item in (value, reason, *chained) for cls in type(item).__mro__)
 
 
 def default_run_tests(worktree: str, tests: Sequence[str], timeout: float = TEST_TIMEOUT_SECONDS) -> tuple[bool, str]:
@@ -89,6 +96,54 @@ def default_run_tests(worktree: str, tests: Sequence[str], timeout: float = TEST
         return done.returncode == 0, (done.stdout + done.stderr)[-4000:]
     except subprocess.TimeoutExpired:
         return False, f"pytest timed out after {timeout:g}s"
+
+
+def _await(answer: Any) -> Any:
+    """Resolve a completion without nesting loops or moving Futures between loops."""
+    try:
+        current = asyncio.get_running_loop()
+    except RuntimeError:
+        current = None
+
+    async def resolve() -> Any:
+        return await answer
+
+    if asyncio.isfuture(answer):
+        if answer.done():
+            return answer.result()
+        owner = answer.get_loop()
+        if owner is current:
+            # Joining a helper would prevent the owner from making progress.
+            raise RuntimeError("Pending Future belongs to the calling loop. "
+                               "Use asyncio.to_thread for run_next_case.")
+        if owner.is_closed():
+            raise RuntimeError("Pending Future belongs to a closed event loop")
+        if owner.is_running():
+            return asyncio.run_coroutine_threadsafe(resolve(), owner).result()
+    else:
+        owner = None
+
+    def run() -> Any:
+        if owner is not None:
+            return owner.run_until_complete(answer)
+        return asyncio.run(resolve())
+
+    if current is None:
+        return run()
+    box: dict[str, Any] = {}
+
+    def drive() -> None:
+        try:
+            box["value"] = run()
+        except BaseException as exc:  # re-raised below, unchanged
+            box["error"] = exc
+
+    helper = threading.Thread(target=drive)
+    helper.start()
+    helper.join()
+    if "error" in box:
+        raise box["error"]
+    return box["value"]
 
 
 def _run_case(repo: str, case: Mapping[str, Any], complete: Any, run_tests: Callable) -> tuple[str, int, int, float, int]:
@@ -124,7 +179,7 @@ def _run_case(repo: str, case: Mapping[str, Any], complete: Any, run_tests: Call
             try:
                 answer = call(prompt=current, temperature=0.0, max_tokens=MAX_ANSWER_TOKENS, seed=SEED)
                 if inspect.isawaitable(answer):  # async client, e.g. LlamaCppClient.complete
-                    answer = asyncio.run(answer)
+                    answer = _await(answer)
                 if _is_timeout(answer):
                     raise TimeoutError("completion client signalled a timeout")
                 answer = str(answer)
