@@ -929,10 +929,11 @@ def _sweep_stalled_experiments(service) -> None:
 def _wait_for_experiments(service=None) -> None:
     """Keep the process alive until the work it started has ended (#358).
 
-    Experiments, adoptions and local drafts (#815) run in daemon threads; the
-    oneshot unit would otherwise kill them on exit.
+    Experiments, adoptions, local drafts (#815) and function-fill probe cases
+    (#1344) run in daemon threads; the oneshot unit would otherwise kill them on exit.
     """
     from modules.experiment_adoption_service import ADOPTION_THREAD_PREFIX
+    from modules.function_fill_probe_scheduler import PROBE_THREAD_PREFIX
     from modules.local_draft import DRAFT_THREAD_PREFIX
     from modules.nexus_controller_service import EXPERIMENT_THREAD_PREFIX
 
@@ -943,7 +944,7 @@ def _wait_for_experiments(service=None) -> None:
         pending = [
             thread for thread in threading.enumerate()
             if thread.is_alive() and thread.name.startswith(
-                (EXPERIMENT_THREAD_PREFIX, ADOPTION_THREAD_PREFIX, DRAFT_THREAD_PREFIX)
+                (EXPERIMENT_THREAD_PREFIX, ADOPTION_THREAD_PREFIX, DRAFT_THREAD_PREFIX, PROBE_THREAD_PREFIX)
             )
         ]
         if not pending:

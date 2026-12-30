@@ -191,3 +191,21 @@ def test_real_runner_advances_after_bounded_failures(db, monkeypatch):
     assert calls == ["fa"] * probe.MAX_CASE_ATTEMPTS + ["fb"]
     summary = _summary(db)
     assert "error=1, too_slow=1" in summary and "median seconds: 12" in summary
+
+
+def test_the_tick_waits_for_a_running_case(db, monkeypatch):
+    """The tick is a oneshot process: exiting early would kill the case's daemon thread."""
+    import nexus_tick
+
+    release = threading.Event()
+    monkeypatch.setattr(sched, "run_next_case", lambda *args: release.wait(30))
+    assert _start(db)
+    waiter = threading.Thread(target=nexus_tick._wait_for_experiments, daemon=True)
+    waiter.start()
+    try:
+        waiter.join(1)
+        assert waiter.is_alive()
+    finally:
+        release.set()
+    waiter.join(30)
+    assert not waiter.is_alive()
