@@ -255,14 +255,38 @@ def _first_failure(failure: str) -> str:
     return (marked or assertions or lines or [""])[0]
 
 
+def _first_body_indent(suffix: str) -> str:
+    """Indentation of the first body statement of the function heading *suffix*.
+
+    The `pass` _is_target appends must copy the body's own indentation: a hardcoded four
+    spaces raises IndentationError/TabError for a docstring statement indented with tabs or
+    two spaces (#1376). Four spaces are kept when no indented body line follows the header
+    (a lone header) or the suffix stops tokenizing first, where any indent parses or none does.
+    """
+    try:
+        depth, header = 0, False
+        for tok in tokenize.generate_tokens(io.StringIO(suffix).readline):
+            if header and tok.type == tokenize.INDENT:
+                return tok.string
+            if tok.type != tokenize.OP:
+                continue
+            depth += (tok.string in "([{") - (tok.string in ")]}")
+            header = header or (tok.string == ":" and depth == 0)
+    except (tokenize.TokenError, SyntaxError):
+        pass
+    return "    "
+
+
 def _is_target(suffix: str) -> bool:
     """True when *suffix* is one whole target: a lone header, optionally with its docstring.
 
     A column-0 `def` line inside the target docstring strands the string's closing quotes in
     its own suffix, so it never parses as a single function; any earlier context definition
-    has the target after it, so its suffix holds several top-level functions."""
+    has the target after it, so its suffix holds several top-level functions. The appended
+    `pass` copies the suffix's own body indentation, so tab- or two-space-indented targets
+    parse too (#1376)."""
     try:
-        tree = ast.parse(suffix + "\n    pass\n")
+        tree = ast.parse(suffix + "\n" + _first_body_indent(suffix) + "pass\n")
     except (SyntaxError, ValueError):
         return False
     return (len(tree.body) == 1

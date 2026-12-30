@@ -281,6 +281,27 @@ def test_repair_prompt_finds_target_when_test_context_is_truncated():
         assert repair.index(f"{keyword} target(a):") < repair.index("def fake(x):")
 
 
+@pytest.mark.parametrize("header, indent", [
+    ("def target(a):", "\t"),
+    ("def target(a):", "  "),
+    ("def target(\n        a: int\n) -> int:", "\t"),
+])
+def test_repair_prompt_splits_a_target_whose_body_keeps_its_own_indent(header, indent):
+    # fill_prompt writes the target docstring at four spaces; a prompt whose target body
+    # statement keeps its own indentation is still well formed and must split the same way,
+    # or no candidate validates and a tight budget raises ValueError (#1376).
+    prompt = ("Answer with this one complete function and nothing else.\n\n"
+              'def helper(x: int) -> int:\n    """Double the input."""\n\n'
+              "def test_target():\n    assert target(1) == 2\n\n"
+              f'{header}\n{indent}"""Compute the thing."""')
+    answer = "def target(a):\n    return a\n"
+    repair = repair_prompt(prompt, answer, "E assert 1 == 2", 230)
+    assert len(repair) <= 230
+    assert f'{header}\n{indent}"""Compute the thing."""' in repair
+    assert answer in repair and repair.endswith("E assert 1 == 2")
+    assert "Double the input" not in repair and "def test_target" not in repair
+
+
 def test_repair_prompt_target_split_survives_crashes_and_repeated_runs():
     prompt = fill_prompt(_docstring_def_source("def"), "target", FILL_TEST)
     first = repair_prompt(prompt, "return a", "E assert 1 == 2")
