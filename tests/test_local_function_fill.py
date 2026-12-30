@@ -124,6 +124,21 @@ def test_insert_keeps_original_decorators():
     assert insert_function(source, "target", answer) == (expected, "")
 
 
+def test_insert_keeps_comment_trailing_the_last_line():
+    # Bytes past the function's end offset survive a blank+insert round trip (#1348).
+    source = "def target(a, b):\n    return a + b  # note\nRESULT = 1\n"
+    blanked = blank_function(source, "target")
+    assert blanked == "def target(a, b):\n    raise NotImplementedError  # note\nRESULT = 1\n"
+    assert insert_function(blanked, "target", source) == (source, "")
+
+
+def test_insert_retains_trailing_comment_with_a_longer_answer():
+    blanked = "def target(a, b):\r\n    raise NotImplementedError  # note\r\n"
+    answer = "def target(a, b):\n    total = a + b\n    return total\n"
+    expected = "def target(a, b):\r\n    total = a + b\r\n    return total  # note\r\n"
+    assert insert_function(blanked, "target", answer) == (expected, "")
+
+
 def test_blank_and_insert_are_idempotent():
     # Re-running a step (retry after a crash or timeout) changes nothing.
     once = blank_function(SOURCE, "target")

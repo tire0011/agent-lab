@@ -117,7 +117,8 @@ def insert_function(source: str, name: str, answer: str) -> tuple[str | None, st
     """Splice the single top-level function in *answer* into *source* at *name*.
 
     Plain Python or one fenced block; same name and arguments; original decorators
-    are kept. Returns (new_source, "") or (None, a fixed reason code)."""
+    and bytes past the last token (e.g. a trailing comment) are kept.
+    Returns (new_source, "") or (None, a fixed reason code)."""
     code, reason = _answer_code(answer)
     if code is None:
         return None, reason
@@ -143,15 +144,16 @@ def insert_function(source: str, name: str, answer: str) -> tuple[str | None, st
         return None, "wrong_arguments"
     data = source.encode("utf-8")
     starts = _line_starts(data)
-    region_end = starts[old_fn.end_lineno] if old_fn.end_lineno < len(starts) else len(data)
+    # Cut at the exact end offset, not the line end: bytes past the last token
+    # (a trailing comment, the line ending) are kept, like blank_function does.
+    end = starts[old_fn.end_lineno - 1] + old_fn.end_col_offset
     newline = next((e for e in (b"\r\n", b"\n", b"\r") if e in data), b"\n")
     ans_data = code.encode("utf-8")
     ans_starts = _line_starts(ans_data)
     piece = ans_data[ans_starts[new_fn.lineno - 1]:
                      ans_starts[new_fn.end_lineno - 1] + new_fn.end_col_offset]
     piece = piece.replace(b"\r\n", b"\n").replace(b"\r", b"\n").replace(b"\n", newline)
-    new_source = (data[:starts[old_fn.lineno - 1]] + piece + newline
-                  + data[region_end:]).decode("utf-8")
+    new_source = (data[:starts[old_fn.lineno - 1]] + piece + data[end:]).decode("utf-8")
     try:
         ast.parse(new_source)
     except (SyntaxError, ValueError):
