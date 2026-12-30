@@ -219,3 +219,5 @@ os.environ["NEXUS_OUTLOOK"] = "0"
 os.environ["NEXUS_SPEED_PROBE_AUTO"] = "0"
 # Nor the function-fill probe (#1344); its tests opt in through monkeypatch.
 os.environ["NEXUS_FUNCTION_FILL_PROBE"] = "0"
+# Nor the prereview probe (#1313); its tests opt in through monkeypatch.
+os.environ["NEXUS_PREREVIEW_PROBE_AUTO"] = "0"
