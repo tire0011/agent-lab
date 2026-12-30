@@ -335,6 +335,57 @@ def test_future_on_another_running_loop():
         loop.close()
 
 
+def _stuck_loop():
+    """A running event loop that never resolves the returned Future (#1385)."""
+    loop = asyncio.new_event_loop()
+    future = loop.create_future()
+    started = threading.Event()
+
+    def serve():
+        asyncio.set_event_loop(loop)
+        started.set()
+        loop.run_forever()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    assert started.wait(5)
+    return loop, future, thread
+
+
+def test_future_whose_loop_never_resolves_times_out(monkeypatch):
+    monkeypatch.setattr(probe, "AWAIT_TIMEOUT_SECONDS", 0.5)
+    loop, future, thread = _stuck_loop()
+    try:
+        assert loop.is_running() and not future.done()
+        with pytest.raises(Exception) as exc_info:
+            probe._await(future)
+        # concurrent.futures.TimeoutError on Python 3.10; builtin TimeoutError on 3.11+
+        assert type(exc_info.value).__name__ == "TimeoutError"
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(timeout=5)
+        loop.close()
+
+
+def test_stuck_future_loop_is_stored_as_too_slow(repo, monkeypatch):
+    monkeypatch.setattr(probe, "AWAIT_TIMEOUT_SECONDS", 0.5)
+    root, commit, db = repo
+    loop, future, thread = _stuck_loop()
+    try:
+        class StuckClient:
+            def complete(self, prompt, **kwargs):
+                return future
+
+        assert probe.run_next_case(db, str(root), [_case(commit, "add")], StuckClient()) == "too_slow"
+        (row,) = _rows(db)
+        assert row[1] == "too_slow" and row[5] > 0  # the wait time is counted
+        assert probe.run_next_case(db, str(root), [_case(commit, "add")], FakeClient(ADD)) is None
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(timeout=5)
+        loop.close()
+
+
 @pytest.mark.parametrize("error", [asyncio.CancelledError(), KeyboardInterrupt(), RuntimeError("crash")])
 def test_async_repair_failure_releases_claim_and_retry_runs_once(repo, error):
     root, commit, db = repo
