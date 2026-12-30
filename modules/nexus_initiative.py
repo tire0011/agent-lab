@@ -2142,12 +2142,16 @@ class NexusInitiativeService:
         """#815: on a budget_exhausted / providers_cooling_down tick let the free
         local model draft the top issue that has no draft for the current main.
 
+        #1346: a candidate draft_skip_reason() names (another repository, a
+        wait on an open issue, ...) is skipped, so the tick reaches the speed
+        probe or the next function-fill case instead of undraftable work.
+
         Returns True when a draft was started on this tick. Best effort: a
         failure here never fails the tick, and nothing is sent to GitHub or
         counted against the budget.
         """
         try:
-            from modules import local_draft
+            from modules import draft_eligibility, local_draft
             from modules.gate_preflight import main_sha
 
             if not local_draft.enabled():
@@ -2155,9 +2159,36 @@ class NexusInitiativeService:
             sha = main_sha(self._preflight_repo())
             if not sha:
                 return False
+            filter_on = draft_eligibility.enabled()
+            open_issues = None
+            if filter_on and self._issue_lister is not None:
+                # #1346: every open issue, also the ones _issue_candidates drops.
+                try:
+                    open_issues = {
+                        int(i["number"]): str(i.get("title") or "")
+                        for i in (self._issue_lister() or [])
+                        if isinstance(i, dict) and i.get("number") is not None
+                    }
+                except Exception as exc:  # noqa: BLE001 - never fails the tick
+                    logger.warning("initiative: open issue lookup for drafts failed: %s", exc)
             for candidate in self._issue_candidates(record_skips=False):
                 if candidate.kind != KIND_ISSUE:
                     continue
+                if filter_on:
+                    body = str(candidate.payload.get("body") or "")
+                    try:
+                        reason = draft_eligibility.draft_skip_reason(
+                            candidate.title, body, _utcnow().date(), open_issues,
+                            issue_number=int(candidate.ref),
+                            eu_step=is_eu_step(candidate.title, body),
+                            external=EXTERNAL_ISSUE_MARK in body,
+                        )
+                    except Exception:  # noqa: BLE001 - an unclear text drafts anyway (#1346)
+                        reason = None
+                    if reason:
+                        logger.info("initiative: local draft for issue #%s skipped: %s",
+                                    candidate.ref, reason)
+                        continue
                 if local_draft.has_draft(int(candidate.ref), sha, self.db_path):
                     continue
                 started = local_draft.draft_next(
