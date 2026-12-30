@@ -1,4 +1,4 @@
-"""#1343 (#1332 part 3): resumable runner for the function-fill probe; #1355/#1357 review follow-up.
+"""#1343 (#1332 part 3): resumable runner for the function-fill probe; #1355/#1357/#1385 review follow-up.
 
 Selection+claim and the outcome insert each run in one short ``BEGIN IMMEDIATE`` transaction, so
 the write lock is never held during model calls or pytest runs. An expired claim may be taken over;
@@ -7,7 +7,8 @@ a runner stores its outcome only while it still owns its claim. Explicit client 
 other errors re-raise and leave the case retryable, but only up to MAX_CASE_ATTEMPTS failures: the
 attempt that reaches the bound stores an ``error`` row so a permanently failing case cannot block
 later cases forever (#1359); the worktree is always removed. Async clients are awaited even from a
-thread whose event loop is already running (#1357). No scheduler, no real model call (part 4).
+thread whose event loop is already running (#1357); a Future on a foreign loop that stops resolving
+it is bounded by AWAIT_TIMEOUT_SECONDS (#1385). No scheduler, no real model call (part 4).
 """
 
 import asyncio
@@ -30,6 +31,8 @@ MAX_ANSWER_TOKENS = 400
 SEED = 1332
 TEST_TIMEOUT_SECONDS = 120.0
 CLAIM_SECONDS = 900.0
+AWAIT_TIMEOUT_SECONDS = 600.0  # backstop for a Future whose owning loop stops resolving it (#1385);
+# above LlamaCppClient's own 300 s timeout, below CLAIM_SECONDS so the outcome is still stored
 MAX_CASE_ATTEMPTS = 3  # a case whose run keeps raising is finished as "error" at this many failures
 TIMEOUT_REASONS = {"timeout", "timed_out", "too_slow", "prompt_too_slow", "generation_too_slow", "local_too_slow"}
 TIMEOUT_CLASSES = {"TimeoutError", "TimeoutException", "TimeoutExpired", "Timeout", "APITimeoutError", "LocalTooSlowError"}
@@ -119,7 +122,7 @@ def _await(answer: Any) -> Any:
         if owner.is_closed():
             raise RuntimeError("Pending Future belongs to a closed event loop")
         if owner.is_running():
-            return asyncio.run_coroutine_threadsafe(resolve(), owner).result()
+            return asyncio.run_coroutine_threadsafe(resolve(), owner).result(timeout=AWAIT_TIMEOUT_SECONDS)
     else:
         owner = None
 
