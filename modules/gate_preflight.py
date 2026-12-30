@@ -15,6 +15,21 @@ from modules import timing_check
 
 MAX_TESTS = 40
 _PATH = re.compile(r"(?<![\w./-])((?:[\w.-]+/)*[\w.-]+\.py)(?![\w./-])")
+_DECLARED_FIX = re.compile(r"Fixes failing test:\s*(`?)([^`\s]+?)\1")
+
+
+def declared_fixes(issue_text: str) -> set[str]:
+    """Ids declared on whole ``Fixes failing test: <file>::<test>`` lines (#1378).
+
+    Optional backticks around the id are allowed; a mere prose mention of a
+    test id does not count, and neither does a line without ``::``.
+    """
+    declared: set[str] = set()
+    for line in (issue_text or "").splitlines():
+        match = _DECLARED_FIX.fullmatch(line.strip())
+        if match and "::" in match.group(2):
+            declared.add(match.group(2))
+    return declared
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,6 +179,13 @@ def _run(issue_text: str, worktree: Path, started: float, budget: float) -> Pref
         return PreflightResult("blocked", error=result)
     failing = sorted(set(timing_check.flagged_tests(result)))
     if failing:
+        declared = declared_fixes(issue_text)
+        if all(test in declared or test.split("[", 1)[0] in declared for test in failing):
+            # Every failure is a test this issue declares it fixes (#1378): an
+            # unparameterised declaration also covers its parametrised cases.
+            # The ids stay visible, and the post-coding verification still
+            # requires the declared test to pass before a merge.
+            return PreflightResult("passed", failing, tails)
         return PreflightResult("blocked", failing, tails)
     if result == "ok":
         return PreflightResult("passed")
