@@ -48,6 +48,7 @@ def blank_function(source: str, name: str) -> str:
     node = matches[0]
     data = source.encode("utf-8")
     starts = _line_starts(data)
+    # AST col offsets are UTF-8 byte offsets, so the surgery runs on bytes.
     first = node.body[0]
     doc = first if (isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant)
                     and isinstance(first.value.value, str)) else None
@@ -81,6 +82,7 @@ def blank_function(source: str, name: str) -> str:
 
 
 def _answer_code(answer: str) -> tuple[str | None, str]:
+    """The answer itself if it parses as Python, else its single fenced block."""
     try:
         ast.parse(answer)
         return answer, ""
@@ -160,6 +162,7 @@ _MARKER_RE = re.compile(r"<{7,}(?:[ \t]*SEARCH)?|={7,}|>{7,}(?:[ \t]*REPLACE)?")
 
 
 def _sanitize(text: str) -> str:
+    """Drop file paths and SEARCH/REPLACE marker lines from prompt text."""
     return _PATH_RE.sub("", _MARKER_RE.sub("", text))
 
 
@@ -183,6 +186,7 @@ def _header(data: bytes, starts: list[int], node: ast.AST) -> str:
 
 
 def _test_text(test_source: str) -> str:
+    """The first top-level test function of *test_source*, or the whole text."""
     try:
         functions = _functions(ast.parse(test_source))
         node = next((f for f in functions if f.name.startswith("test")),
@@ -197,7 +201,8 @@ def _test_text(test_source: str) -> str:
 
 
 def fill_prompt(source: str, name: str, test_source: str, max_chars: int = 3000) -> str:
-    """Prompt for writing one top-level function, never containing its body; over *max_chars* helpers drop first."""
+    """Prompt for writing one top-level function, never containing its body; over
+    *max_chars* helpers drop first."""
     try:
         tree = ast.parse(source)
     except (SyntaxError, ValueError) as exc:
