@@ -13,7 +13,10 @@ import re
 import subprocess
 import sys
 import tempfile
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python < 3.11 (the VM runs 3.10); see requirements-test.txt.
+    import tomli as tomllib
 from pathlib import Path
 
 _TEST_EXTRAS = {"test", "tests", "testing", "dev", "develop"}
