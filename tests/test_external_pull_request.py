@@ -3,11 +3,13 @@ a throwaway runner, and the submission to the owner's fork."""
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -120,6 +122,33 @@ class CheckTests(unittest.TestCase):
     def test_an_error_is_not_a_pass(self):
         failing = lambda argv, **kwargs: subprocess.CompletedProcess(argv, 1, "", "down")  # noqa: E731
         self.assertFalse(ExternalCheck(".", runner=failing, sleep=lambda s: None).run(40, "a/b", "c", "P")[0])
+
+    def _load_script(self, **modules):
+        """Load scripts/external_check.py with sys.modules patched by *modules*."""
+        with patch.dict(sys.modules, modules):
+            spec = importlib.util.spec_from_file_location("external_check_script", SCRIPT)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+        return module
+
+    def test_the_script_falls_back_to_tomli_when_tomllib_is_missing(self):
+        read = []
+        stand_in = types.ModuleType("tomli")
+        stand_in.loads = lambda text: read.append(text) or {
+            "project": {"optional-dependencies": {"test": []}}}
+        module = self._load_script(tomllib=None, tomli=stand_in)
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp)
+            (project / "pyproject.toml").write_text("[project]\nname='w'\n", encoding="utf-8")
+            arguments = module.install_arguments(project)
+        self.assertEqual(read, ["[project]\nname='w'\n"])
+        self.assertEqual(arguments, ["-e", ".[test]", "pytest"])
+
+    def test_the_script_loads_with_tomllib_and_no_tomli(self):
+        stand_in = types.ModuleType("tomllib")
+        stand_in.loads = lambda text: {}
+        module = self._load_script(tomllib=stand_in, tomli=None)
+        self.assertIs(module.tomllib, stand_in)
 
     def _script(self, patch_change):
         with tempfile.TemporaryDirectory() as tmp:

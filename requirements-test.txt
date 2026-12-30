@@ -10,3 +10,7 @@ pytest-asyncio==0.24.0
 # well: 228s -> 73s on a 4-core box. Worker count is NEXUS_TEST_WORKERS in
 # scripts/run_tests_ci.py, which also explains when to lower it.
 pytest-xdist==3.8.0
+
+# scripts/external_check.py imports tomllib, stdlib only since Python 3.11;
+# the VM runs 3.10, so the script falls back to this backport there.
+tomli; python_version < "3.11"
