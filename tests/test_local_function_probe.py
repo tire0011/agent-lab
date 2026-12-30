@@ -1,4 +1,5 @@
-"""Tests for modules/local_function_probe.py (#1343, #1355 follow-up): fake clients, temp repo and db."""
+"""Tests for modules/local_function_probe.py (#1343, #1355/#1357 follow-up): fake clients, temp repo and db."""
+import asyncio
 import sqlite3
 import subprocess
 import tempfile
@@ -155,6 +156,25 @@ def test_timeout_matching_ignores_exception_messages(repo):
     assert probe.run_next_case(db, str(root), [case], FakeClient(ADD)) == "pass"
 
 
+def test_timeout_matching_follows_implicit_context_chaining():
+    try:
+        try:
+            raise TimeoutException("slow")
+        except TimeoutException:
+            raise RuntimeError("wrapped without from")  # implicit chaining: __context__, no __cause__
+    except RuntimeError as exc:
+        wrapped = exc
+    assert wrapped.__cause__ is None and not wrapped.__suppress_context__
+    assert probe._is_timeout(wrapped)
+    try:
+        try:
+            raise TimeoutException("slow")
+        except TimeoutException:
+            raise RuntimeError("suppressed") from None  # explicit suppression is not followed
+    except RuntimeError as exc:
+        assert not probe._is_timeout(exc)
+
+
 @pytest.mark.parametrize("answers", [[RuntimeError("boom")], [WRONG_SUB, RuntimeError("boom")],
                                      [KeyboardInterrupt()]],
                          ids=["first-call", "repair-round", "crash"])
@@ -222,6 +242,28 @@ def test_async_client_is_awaited_not_stringified(repo):
     assert len(client.calls) == 1
     (row,) = _rows(db)
     assert row[1] == "pass" and row[3] > 0  # a stringified coroutine would record "rejected: ..."
+
+
+def test_async_client_is_awaited_from_a_thread_with_a_running_loop(repo):
+    root, commit, db = repo
+    outcomes = []
+
+    def worker():
+        loop = asyncio.new_event_loop()
+
+        async def invoke():
+            # part 4 context: run_next_case called from a thread whose event loop is running
+            outcomes.append(probe.run_next_case(db, str(root), [_case(commit, "add")], AsyncFakeClient(ADD)))
+            outcomes.append(probe.run_next_case(db, str(root), [_case(commit, "sub")],
+                                                AsyncFakeClient(TimeoutError("slow"))))
+
+        loop.run_until_complete(invoke())
+        loop.close()
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    thread.join()
+    assert outcomes == ["pass", "too_slow"]  # asyncio.run would raise RuntimeError here
 
 
 def test_pytest_node_id_is_stripped_to_its_file_for_reading(repo):
