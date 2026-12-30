@@ -50,6 +50,7 @@ CASES = [
         "tests/test_experiment_evaluation.py::GoalHeuristicsTestCase::test_goal_extraction_finds_explicit_path", "tests/test_issue_416_change_section_artifacts.py::ChangeSectionArtifactsTest::test_bold_headings_take_paths_from_change_only"]},
 ]
 
+PROBE_THREAD_PREFIX = "nexus-function-fill-"  # nexus_tick waits for these threads before it exits
 _case_thread = None  # the running case thread (test helper, like modules.local_draft._draft_thread)
 
 def summary_markdown(rows):
@@ -135,7 +136,7 @@ def maybe_start_case(db_path, repo, *, cases=None, lock=None):
             if _replay_lease_held(db_path, datetime.now(timezone.utc)):
                 lock.release()
                 return False
-            _case_thread = threading.Thread(target=_run_case_guarded, daemon=True, name="nexus-function-fill-probe",
+            _case_thread = threading.Thread(target=_run_case_guarded, daemon=True, name=f"{PROBE_THREAD_PREFIX}probe",
                                             kwargs={"db_path": db_path, "repo": repo, "cases": cases, "lock": lock})
             _case_thread.start()
             return True
