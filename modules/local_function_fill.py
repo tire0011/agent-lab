@@ -9,9 +9,8 @@ import tokenize
 
 
 def _functions(tree: ast.Module, name: str | None = None) -> list:
-    return [node for node in tree.body
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-            and (name is None or node.name == name)]
+    return [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and (name is None or n.name == name)]
 
 
 def _line_starts(data: bytes) -> list[int]:
@@ -37,9 +36,8 @@ def _at_line(data: bytes, starts: list[int], lineno: int) -> int:
 
 
 def blank_function(source: str, name: str) -> str:
-    """Replace the body of the one top-level *name* function with `raise NotImplementedError`.
-
-    Everything outside the body is kept; ValueError if *name* is missing or duplicated."""
+    """Blank the one top-level *name* function to `raise NotImplementedError`, keeping every byte
+    outside the body; ValueError if *name* is missing or duplicated."""
     try:
         tree = ast.parse(source)
     except (SyntaxError, ValueError) as exc:
@@ -50,7 +48,6 @@ def blank_function(source: str, name: str) -> str:
     node = matches[0]
     data = source.encode("utf-8")
     starts = _line_starts(data)
-    # AST col offsets are UTF-8 byte offsets, so the surgery runs on bytes.
     first = node.body[0]
     doc = first if (isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant)
                     and isinstance(first.value.value, str)) else None
@@ -84,7 +81,6 @@ def blank_function(source: str, name: str) -> str:
 
 
 def _answer_code(answer: str) -> tuple[str | None, str]:
-    """The answer itself if it parses as Python, else its single fenced block."""
     try:
         ast.parse(answer)
         return answer, ""
@@ -114,11 +110,9 @@ def _answer_code(answer: str) -> tuple[str | None, str]:
 
 
 def insert_function(source: str, name: str, answer: str) -> tuple[str | None, str]:
-    """Splice the single top-level function in *answer* into *source* at *name*.
-
-    Plain Python or one fenced block; same name and arguments; original decorators
-    and bytes past the last token (e.g. a trailing comment) are kept.
-    Returns (new_source, "") or (None, a fixed reason code)."""
+    """Splice the one top-level function of *answer* into *source* at *name*: plain Python or one
+    fenced block, same name and arguments, original decorators and bytes past the last token
+    (e.g. a trailing comment) kept. Returns (new_source, "") or (None, a fixed reason code)."""
     code, reason = _answer_code(answer)
     if code is None:
         return None, reason
@@ -144,8 +138,7 @@ def insert_function(source: str, name: str, answer: str) -> tuple[str | None, st
         return None, "wrong_arguments"
     data = source.encode("utf-8")
     starts = _line_starts(data)
-    # Cut at the exact end offset, not the line end: bytes past the last token
-    # (a trailing comment, the line ending) are kept, like blank_function does.
+    # Cut at the exact end offset: bytes past the last token (a trailing comment) are kept.
     end = starts[old_fn.end_lineno - 1] + old_fn.end_col_offset
     newline = next((e for e in (b"\r\n", b"\n", b"\r") if e in data), b"\n")
     ans_data = code.encode("utf-8")
@@ -167,7 +160,6 @@ _MARKER_RE = re.compile(r"<{7,}(?:[ \t]*SEARCH)?|={7,}|>{7,}(?:[ \t]*REPLACE)?")
 
 
 def _sanitize(text: str) -> str:
-    """Drop file paths and SEARCH/REPLACE marker lines from prompt text."""
     return _PATH_RE.sub("", _MARKER_RE.sub("", text))
 
 
@@ -191,7 +183,6 @@ def _header(data: bytes, starts: list[int], node: ast.AST) -> str:
 
 
 def _test_text(test_source: str) -> str:
-    """The first top-level test function of *test_source*, or the whole text."""
     try:
         functions = _functions(ast.parse(test_source))
         node = next((f for f in functions if f.name.startswith("test")),
@@ -206,8 +197,7 @@ def _test_text(test_source: str) -> str:
 
 
 def fill_prompt(source: str, name: str, test_source: str, max_chars: int = 3000) -> str:
-    """Prompt for writing one top-level function, never containing its body;
-    over *max_chars* helpers drop first, then the test shortens from its end."""
+    """Prompt for writing one top-level function, never containing its body; over *max_chars* helpers drop first."""
     try:
         tree = ast.parse(source)
     except (SyntaxError, ValueError) as exc:
