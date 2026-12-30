@@ -1,6 +1,8 @@
 """Tests for modules/local_function_fill.py (#1341): pure, no network, no model."""
 
 import ast
+import io
+import tokenize
 
 import pytest
 
@@ -244,18 +246,49 @@ def test_prompts_are_pure_and_survive_crashed_steps():
     assert text.endswith("assert False")
 
 
+def _docstring_def_source(keyword: str) -> str:
+    # A column-0 `def` line inside the target docstring is string content, not a header.
+    return (f'{keyword} target(a):\n    """Summary.\n\ndef fake(x):\n    garbage.\n    """\n'
+            f'    return a\n')
+
+
 def test_repair_prompt_splits_on_the_target_header_not_a_docstring_def_line():
-    # A column-0 `def` line inside the target docstring is string content, not a header:
-    # the real signature must stay in the untrimmable target, not the trimmable middle.
+    # The real signature must stay in the untrimmable target, not the trimmable middle.
     helpers = "".join(f"def h{i}(x):\n    return x\n" for i in range(80))
     calls = " + ".join(f"h{i}(a)" for i in range(80))
     for keyword in ("def", "async def"):
-        source = (helpers +
-                  f'{keyword} target(a):\n    """Summary.\n\ndef fake(x):\n    garbage.\n    """\n'
-                  f'    return {calls}\n')
+        source = helpers + _docstring_def_source(keyword).replace("return a", f"return {calls}")
         prompt = fill_prompt(source, "target", FILL_TEST)
         assert "\n\ndef fake(x):" in prompt
         repair = repair_prompt(prompt, "return a", "E assert 1 == 2", 500)
         assert len(repair) <= 500
         assert f'{keyword} target(a):\n    """Summary.' in repair
         assert repair.index(f"{keyword} target(a):") < repair.index("def fake(x):")
+
+
+def test_repair_prompt_finds_target_when_test_context_is_truncated():
+    # The optional test is cut inside an open parenthesis, so the prompt body no longer
+    # tokenizes; the target must still be found from its own suffix, with no textual fallback.
+    for keyword in ("def", "async def"):
+        test = "def test_target():\n    assert target(" + "1, " * 300 + "1) == 2\n"
+        prompt = fill_prompt(_docstring_def_source(keyword), "target", test, 600)
+        rest = prompt.split("\n\n", 1)[1]
+        with pytest.raises(tokenize.TokenError):
+            list(tokenize.generate_tokens(io.StringIO(rest).readline))
+        repair = repair_prompt(prompt, "return a", "E assert 1 == 2", 600)
+        assert len(repair) <= 600
+        assert f'{keyword} target(a):\n    """Summary.' in repair
+        assert repair.index(f"{keyword} target(a):") < repair.index("def fake(x):")
+
+
+def test_repair_prompt_target_split_survives_crashes_and_repeated_runs():
+    prompt = fill_prompt(_docstring_def_source("def"), "target", FILL_TEST)
+    first = repair_prompt(prompt, "return a", "E assert 1 == 2")
+    assert repair_prompt(prompt, "return a", "E assert 1 == 2") == first  # runs twice
+    with pytest.raises(ValueError):  # crashes halfway: too small a budget
+        repair_prompt(prompt, "return a", "E assert 1 == 2", 40)
+    assert repair_prompt(prompt, "return a", "E assert 1 == 2") == first  # retry recovers
+    assert "def target(a):" in first and first.index("def target(a):") < first.index("def fake(x):")
+    # No identifiable target: nothing is trimmable, and no textual guess is made.
+    repair = repair_prompt("Instruction line.\n\nprose without any definition", "answer", "failure")
+    assert "prose without any definition" in repair
