@@ -2233,6 +2233,14 @@ class NexusInitiativeService:
                 return
         except Exception as exc:  # noqa: BLE001 - never fails the tick
             logger.warning("initiative: speed probe start failed: %s", exc)
+        try:  # #1313: run the free pre-review replay from the service environment
+            from modules.prereview_probe_scheduler import maybe_start_probe as maybe_start_prereview
+
+            if maybe_start_prereview(self.db_path, repo_root=str(self._preflight_repo())):
+                logger.info("initiative: started the prereview probe")
+                return
+        except Exception as exc:  # noqa: BLE001 - never fails the tick
+            logger.warning("initiative: prereview probe start failed: %s", exc)
         try:  # #1344: neither a draft nor the speed probe started: run one function-fill case
             from modules.function_fill_probe_scheduler import maybe_start_case
             maybe_start_case(self.db_path, str(self._preflight_repo()))
