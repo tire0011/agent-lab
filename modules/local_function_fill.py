@@ -255,10 +255,40 @@ def _first_failure(failure: str) -> str:
     return (marked or assertions or lines or [""])[0]
 
 
+def _is_target(suffix: str) -> bool:
+    """True when *suffix* is one whole target: a lone header, optionally with its docstring.
+
+    A column-0 `def` line inside the target docstring strands the string's closing quotes in
+    its own suffix, so it never parses as a single function; any earlier context definition
+    has the target after it, so its suffix holds several top-level functions."""
+    try:
+        tree = ast.parse(suffix + "\n    pass\n")
+    except (SyntaxError, ValueError):
+        return False
+    return (len(tree.body) == 1
+            and isinstance(tree.body[0], (ast.FunctionDef, ast.AsyncFunctionDef)))
+
+
+def _target_cut(rest: str) -> int:
+    """Index of the "\\n\\n" before the target header, or -1 when *rest* starts with it.
+
+    Each column-0 `def`/`async def` candidate is judged by parsing its own suffix to the end
+    of the prompt, so a truncated optional test earlier in the prompt cannot hide the real
+    header. When no candidate checks out, nothing is trimmable rather than a textual guess.
+    """
+    cuts = [m.start() for m in re.finditer(r"\n\n(?=(?:async[ \t]+)?def[ \t])", rest)]
+    if re.match(r"(?:async[ \t]+)?def[ \t]", rest):
+        cuts.append(-1)
+    for cut in sorted(cuts, reverse=True):
+        if _is_target(rest[cut + 2:] if cut >= 0 else rest):
+            return cut
+    return -1
+
+
 def repair_prompt(prompt: str, answer: str, failure: str, max_chars: int = 3000) -> str:
     """Reserve space for feedback before retaining optional context."""
     head, sep, rest = _sanitize(prompt).partition("\n\n")
-    cut = max(rest.rfind("\n\ndef "), rest.rfind("\n\nasync def "))
+    cut = _target_cut(rest)
     middle, target = (rest[:cut + 2], rest[cut + 2:]) if cut >= 0 else ("", rest)
     prefix = "\n\nPrevious answer:\n"
     label = "\n\nFirst failing assertion:\n"
