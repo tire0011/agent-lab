@@ -255,10 +255,38 @@ def _first_failure(failure: str) -> str:
     return (marked or assertions or lines or [""])[0]
 
 
+def _target_cut(rest: str) -> int:
+    """Index of the "\\n\\n" before the target header, or -1 when *rest* starts with it.
+
+    The header is the last top-level `def` token, so a column-0 `def` line inside the target
+    docstring's triple-quoted string cannot split the prompt mid-string; falls back to the
+    last textual "\\n\\ndef " when *rest* does not tokenize cleanly (e.g. a truncated test)."""
+    cut = max(rest.rfind("\n\ndef "), rest.rfind("\n\nasync def "))
+    try:
+        starts, pos = [0], 0
+        for line in rest.split("\n"):
+            pos += len(line) + 1
+            starts.append(pos)
+        last = -1
+        for tok in tokenize.generate_tokens(io.StringIO(rest).readline):
+            if tok.type == tokenize.NAME and tok.string == "def":
+                row, col = tok.start
+                prefix = rest[starts[row - 1]:starts[row - 1] + col]
+                if not prefix or re.fullmatch(r"async[ \t]+", prefix):
+                    last = starts[row - 1]
+        if last == 0:
+            cut = -1
+        elif last >= 2 and rest[last - 2:last] == "\n\n":
+            cut = last - 2
+    except (tokenize.TokenError, SyntaxError):  # IndentationError is a SyntaxError
+        pass
+    return cut
+
+
 def repair_prompt(prompt: str, answer: str, failure: str, max_chars: int = 3000) -> str:
     """Reserve space for feedback before retaining optional context."""
     head, sep, rest = _sanitize(prompt).partition("\n\n")
-    cut = max(rest.rfind("\n\ndef "), rest.rfind("\n\nasync def "))
+    cut = _target_cut(rest)
     middle, target = (rest[:cut + 2], rest[cut + 2:]) if cut >= 0 else ("", rest)
     prefix = "\n\nPrevious answer:\n"
     label = "\n\nFirst failing assertion:\n"

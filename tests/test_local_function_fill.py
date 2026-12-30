@@ -242,3 +242,20 @@ def test_prompts_are_pure_and_survive_crashed_steps():
         assert "def target(alpha: int) -> int:" in text and "nothing else" in text
         assert answer in text
     assert text.endswith("assert False")
+
+
+def test_repair_prompt_splits_on_the_target_header_not_a_docstring_def_line():
+    # A column-0 `def` line inside the target docstring is string content, not a header:
+    # the real signature must stay in the untrimmable target, not the trimmable middle.
+    helpers = "".join(f"def h{i}(x):\n    return x\n" for i in range(80))
+    calls = " + ".join(f"h{i}(a)" for i in range(80))
+    for keyword in ("def", "async def"):
+        source = (helpers +
+                  f'{keyword} target(a):\n    """Summary.\n\ndef fake(x):\n    garbage.\n    """\n'
+                  f'    return {calls}\n')
+        prompt = fill_prompt(source, "target", FILL_TEST)
+        assert "\n\ndef fake(x):" in prompt
+        repair = repair_prompt(prompt, "return a", "E assert 1 == 2", 500)
+        assert len(repair) <= 500
+        assert f'{keyword} target(a):\n    """Summary.' in repair
+        assert repair.index(f"{keyword} target(a):") < repair.index("def fake(x):")
