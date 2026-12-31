@@ -31,6 +31,9 @@ PROVIDER_CODEX = "codex"
 PROVIDER_CLAUDE = "claude"
 PROVIDER_MISTRAL = "mistral"
 PROVIDER_LOCAL = "local"
+#: Free models through the Vibe CLI (owner 2026-12-31). Not in the rotation: it
+#: runs on its own extra starts and when every other provider is cooling down.
+PROVIDER_FREE = "free"
 
 _DEFAULT_CODEX_BIN = os.environ.get("AGENT_CODEX_BIN", "/home/agent/.local/bin/codex")
 ENV_VIBE_BIN = "AGENT_VIBE_BIN"
@@ -38,6 +41,8 @@ _MISTRAL_API_HOST = "api.mistral.ai"
 
 KNOWN_PROVIDERS: tuple[str, ...] = (PROVIDER_CODEX, PROVIDER_CLAUDE, PROVIDER_MISTRAL)
 EXTERNAL_PROVIDERS: tuple[str, ...] = KNOWN_PROVIDERS
+#: Providers a usage limit can cool down.
+_COOLDOWN_PROVIDERS: tuple[str, ...] = (*EXTERNAL_PROVIDERS, PROVIDER_FREE)
 
 ENV_PROVIDER_PIN = "AGENT_CODING_PROVIDER"
 ENV_PROVIDER_ALLOW_LIST = "AGENT_CODING_PROVIDERS"
@@ -98,6 +103,21 @@ def coding_model(models: list[model_registry.ModelSpec] | None = None) -> model_
         if _MISTRAL_API_HOST in spec.base_url
     ]
     return found[0] if found else None
+
+
+def free_coding_models() -> list[model_registry.ModelSpec]:
+    """Free coding-role registry models with their key set, in file order. Mistral's
+    own API is left out: those models already run as ``mistral``."""
+    return [
+        spec for spec in model_registry.candidates(
+            model_registry.load_models(), role="coding", max_cost="free")
+        if spec.roles and spec.api_key_env and _MISTRAL_API_HOST not in spec.base_url
+    ]
+
+
+def free_available() -> bool:
+    """Whether the free coder can run here; a pinned provider excludes it."""
+    return pinned_provider() is None and vibe_available() and bool(free_coding_models())
 
 
 def provider_binary(provider: str) -> str:
@@ -192,7 +212,8 @@ def usable_providers() -> list[str]:
     pinned = pinned_provider()
     if pinned is not None:
         return [pinned]
-    return available_providers() or allowed_providers()
+    usable = available_providers() or allowed_providers()
+    return [*usable, PROVIDER_FREE] if free_available() else usable
 
 
 #: One-shot pin for the next selection, set by the initiative tick when it
@@ -259,7 +280,9 @@ def choose_provider(
 
     installed = available_providers()
     cooled = provider_cooldowns(db_path=db_path)
-    candidates = [provider for provider in installed if provider not in cooled] or installed
+    free = [PROVIDER_FREE] if PROVIDER_FREE not in cooled and free_available() else []
+    # Free models rather than nothing while every paid provider is cooling down.
+    candidates = [provider for provider in installed if provider not in cooled] or free or installed
     if not candidates:
         fallback = allowed_providers()[0]
         logger.warning(
@@ -276,7 +299,7 @@ def choose_provider(
         # use_pin=False: a helper worker (e.g. ExperimentService's selection
         # worker, built eagerly) must not use up an extra start meant for the
         # implementation (2026-11-21: the Mistral start ran on Claude).
-        once = _take_next_pin(conn, candidates) if use_pin else None
+        once = _take_next_pin(conn, [*candidates, *free]) if use_pin else None
         if once is not None:
             # A provider-specific extra start: this run uses that provider and
             # the rotation position stays where it was.
@@ -483,7 +506,7 @@ def note_provider_limit(
     returns the time; ``None`` when *error* is no limit or *provider* is not an
     external provider. An existing later cooldown is kept.
     """
-    if not provider or provider not in EXTERNAL_PROVIDERS or not is_provider_limit(error):
+    if not provider or provider not in _COOLDOWN_PROVIDERS or not is_provider_limit(error):
         return None
     now = now or datetime.now(timezone.utc)
     until = parse_limit_reset(error, now)
@@ -544,7 +567,7 @@ def provider_cooldowns(
     for key, value in rows:
         provider = str(key)[len(COOLDOWN_SETTING_PREFIX):]
         until = _parse_utc(value)
-        if provider in EXTERNAL_PROVIDERS and until is not None and until > now:
+        if provider in _COOLDOWN_PROVIDERS and until is not None and until > now:
             found[provider] = until
     return found
 
@@ -556,11 +579,13 @@ def cooling_down(provider: str, *, db_path: str = DEFAULT_DB_PATH, now: datetime
 def other_provider(provider: str | None, *, db_path: str | None = None) -> str | None:
     """Another allowed provider with an installed CLI, for when *provider* is
     overloaded; with *db_path*, providers cooling down after a limit are skipped."""
+    if provider == PROVIDER_FREE:
+        return None  # a free start waits for its limit instead of using paid work
     cooled = provider_cooldowns(db_path=db_path) if db_path else {}
     for candidate in allowed_providers():
         if candidate != provider and candidate not in cooled and is_available(candidate):
             return candidate
-    return None
+    return PROVIDER_FREE if PROVIDER_FREE not in cooled and free_available() else None
 
 
 def provider_of(worker: Any, default: str | None = None) -> str | None:
@@ -568,7 +593,7 @@ def provider_of(worker: Any, default: str | None = None) -> str | None:
     provider name (test doubles, workers predating the attribute) yields
     *default* rather than a value that would be stored or bound to SQL."""
     provider = getattr(worker, "provider", None)
-    if isinstance(provider, str) and provider in (*KNOWN_PROVIDERS, PROVIDER_LOCAL):
+    if isinstance(provider, str) and provider in (*KNOWN_PROVIDERS, PROVIDER_FREE, PROVIDER_LOCAL):
         return provider
     return default
 
@@ -595,6 +620,10 @@ def build_worker(provider: str, *, db_path: str | None = None, **kwargs: Any) ->
         from modules.mistral_worker import MistralWorker
 
         return MistralWorker(db_path=db_path, **kwargs)
+    if provider == PROVIDER_FREE:
+        from modules.free_worker import FreeWorker
+
+        return FreeWorker(db_path=db_path, **kwargs)
     if provider == PROVIDER_LOCAL:
         from modules.local_coding_worker import (
             LocalCodingWorker, local_samples, sample_temperatures, task_split_enabled,

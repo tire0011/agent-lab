@@ -214,7 +214,7 @@ class VibeWorker:
     ) -> WorkerResult:
         """Same signature as ``ClaudeWorker.run``; ``output_schema`` is added to
         the prompt as an instruction (the CLI has no schema flag)."""
-        with audit_run(self._db_path, AUDIT_PROVIDER, phase, task) as audit:
+        with audit_run(self._db_path, self.audit_provider, phase, task) as audit:
             try:
                 validate_worker_config(task, working_dir, sandbox)
             except WorkerConfigError as exc:
@@ -399,7 +399,7 @@ class VibeWorker:
             working_dir=working_dir,
             sandbox=sandbox,
             error=error,
-            provider=PROVIDER,
+            provider=self.provider,
             cost_usd=cost_usd,
             subscription=subscription,
             billing_model=self.model,

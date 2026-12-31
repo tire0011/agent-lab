@@ -78,6 +78,7 @@
       "cost": "free",
       "model": "nvidia/nemotron-3-ultra-550b-a55b:free",
       "roles": [
+        "coding",
         "analysis",
         "planning",
         "review"
@@ -118,6 +119,7 @@
       "cost": "free",
       "model": "nvidia/nemotron-3-ultra-550b-a55b",
       "roles": [
+        "coding",
         "analysis",
         "planning",
         "review"
@@ -158,6 +160,7 @@
       "cost": "free",
       "model": "aisingapore/Qwen-SEA-LION-v5-397B-A17B",
       "roles": [
+        "coding",
         "analysis",
         "planning",
         "review"

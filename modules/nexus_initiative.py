@@ -713,11 +713,13 @@ class NexusInitiativeService:
         down; ``None`` if there is none. Its allowance per rolling 24 hours is the
         standing ``daily_extra_<provider>`` plus an ``extra_budget_<provider>``
         set within the last 24 hours (both by mailbox)."""
-        from modules.coding_provider import available_providers, provider_cooldowns
+        from modules.coding_provider import (
+            PROVIDER_FREE, available_providers, free_available, provider_cooldowns,
+        )
 
         try:
             cooled = provider_cooldowns(db_path=self.db_path)
-            providers = available_providers()
+            providers = [*available_providers(), *([PROVIDER_FREE] if free_available() else [])]
         except Exception:  # noqa: BLE001 - no extra start rather than a broken tick
             return None
         now = _utcnow()
