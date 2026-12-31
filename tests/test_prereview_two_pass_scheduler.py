@@ -185,13 +185,13 @@ class TestTwoPassScheduler:
 
     def test_exception_in_scheduler_does_not_fail_tick(self, env, monkeypatch):
         """An exception in the scheduler does not fail the tick.
-        
+
         The exception in _run_guarded is caught inside the thread and logged.
         The scheduler itself never raises and returns True (thread started).
         """
         # Patch _run_guarded to raise an exception
         monkeypatch.setattr(sched, "_run_guarded", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
-        
+
         # Should not raise - the exception is caught inside the thread
         result = sched.maybe_start_two_pass(env["db"], repo_root="/tmp")
         # The thread was started (returns True), but the exception is caught and logged
@@ -201,13 +201,13 @@ class TestTwoPassScheduler:
             sched._two_pass_thread.join(30)
     def test_exception_in_scheduler_does_not_fail_tick(self, env, monkeypatch):
         """An exception in the scheduler does not fail the tick.
-        
+
         The exception in _run_guarded is caught inside the thread and logged.
         The scheduler itself never raises and returns True (thread started).
         """
         # Patch _run_guarded to raise an exception
         monkeypatch.setattr(sched, "_run_guarded", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
-        
+
         # Should not raise - the exception is caught inside the thread
         result = sched.maybe_start_two_pass(env["db"], repo_root="/tmp")
         # The thread was started (returns True), but the exception is caught and logged
