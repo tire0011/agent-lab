@@ -445,6 +445,50 @@ def live_server_rss_bytes(proc_root: Path = Path("/proc"),
     return None
 
 
+def _cmdline_model_path(cmdline: bytes) -> Path | None:
+    """The ``--model``/``-m`` value of a NUL-separated cmdline; None when absent.
+
+    ``--model-draft`` is a different option and never matches.
+    """
+    args = cmdline.decode("utf-8", "replace").split("\x00")
+    for index, arg in enumerate(args):
+        if arg in ("--model", "-m"):
+            if index + 1 < len(args) and args[index + 1]:
+                return Path(args[index + 1])
+            return None
+        if arg.startswith("--model="):
+            value = arg[len("--model="):]
+            return Path(value) if value else None
+    return None
+
+
+def live_model_path(proc_root: Path = Path("/proc"), port: int = LIVE_PORT) -> Path | None:
+    """The model file the live llama-server has loaded; None when unknown (#1369).
+
+    Read-only (#987): finds the process whose ``exe`` resolves to
+    ``llama-server`` and whose cmdline carries ``--port <port>`` (as
+    :func:`live_server_rss_bytes` - the port alone could belong to an
+    unrelated application) and reads its ``--model``/``-m`` value. No
+    signal, no request. None keeps today's behaviour.
+    """
+    try:
+        entries = sorted((entry for entry in proc_root.iterdir() if entry.name.isdigit()),
+                         key=lambda entry: int(entry.name))
+    except OSError:
+        return None
+    for entry in entries:
+        try:
+            cmdline = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue  # the process exited between iterdir and read
+        if not _cmdline_has_port(cmdline, port) or not _is_llama_server_exe(entry):
+            continue
+        model = _cmdline_model_path(cmdline)
+        if model is not None:
+            return model
+    return None
+
+
 def discover_models(model_dir: Path, names: list[str] | None = None) -> list[Path]:
     """The GGUF files to probe: *names* (resolved against *model_dir*) or all there."""
     if names:
