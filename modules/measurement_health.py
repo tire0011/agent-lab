@@ -95,9 +95,13 @@ def check_pipelines(
          True, "valid",
          "SELECT p.id, CASE p.local_valid WHEN 1 THEN 'valid' ELSE 'invalid' END, "
          f"p.error, {planner_time} AS measured_at FROM planner_shadow AS p {planner_join}"),
-        # Bake-offs are run manually and have no expected cadence.
+        # Bake-offs are run manually and have no expected cadence. A
+        # ``skipped_memory`` row is a decision not to measure (#1369), left
+        # out like ``not_run``: it neither counts as a failure nor breaks a
+        # streak of real ``error`` rows. The rows stay listed.
         ("local_model_bakeoffs", True, False, "completed",
-         "SELECT id, status, error, created_at AS measured_at FROM local_model_bakeoffs WHERE status != 'not_run'"),
+         "SELECT id, status, error, created_at AS measured_at FROM local_model_bakeoffs "
+         "WHERE status NOT IN ('not_run', 'skipped_memory')"),
     )
     results = {}
     for name, enabled, scheduled, success, query in pipelines:

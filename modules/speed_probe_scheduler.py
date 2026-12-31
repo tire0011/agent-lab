@@ -11,7 +11,12 @@ Gating, in order:
 
 1. ``NEXUS_SPEED_PROBE_AUTO=0`` disables the scheduler entirely.
 2. No ``*.gguf`` in the model dir (``NEXUS_LLAMA_MODEL_DIR``, default
-   ``/opt/local-models``) means there is nothing to measure.
+   ``/opt/local-models``) means there is nothing to measure. The live
+   model is removed from the candidates first (#1369): the probe never
+   loads it a second time next to the running server. The fingerprint and
+   the probe get the same filtered list; with no candidate left the
+   scheduler returns False, so the tick can run a function-fill case
+   (#1344). An unknown live model keeps every GGUF a candidate.
 3. A last run stored in ``service_settings`` key ``speed_probe_last`` that is
    younger than 24 h with an unchanged fingerprint (sorted name/size/mtime of
    every ``*.gguf``) means the numbers are still fresh.
@@ -69,17 +74,19 @@ def default_model_dir() -> Path:
     return Path(os.environ.get(ENV_MODEL_DIR) or str(DEFAULT_MODEL_DIR))
 
 
-def fingerprint_models(model_dir: Path) -> list[list[Any]]:
+def fingerprint_models(model_dir: Path, paths: list[Path] | None = None) -> list[list[Any]]:
     """The model-set fingerprint: sorted ``[name, size, mtime_ns]`` per ``*.gguf``.
 
     Unreadable entries are skipped; a missing or unreadable directory
-    fingerprints as empty (nothing to measure).
+    fingerprints as empty (nothing to measure). *paths* replaces the glob
+    when the caller already filtered the candidates (#1369).
     """
+    if paths is None:
+        try:
+            paths = sorted(Path(model_dir).glob("*.gguf"))
+        except OSError:
+            return []
     fingerprint: list[list[Any]] = []
-    try:
-        paths = sorted(Path(model_dir).glob("*.gguf"))
-    except OSError:
-        return fingerprint
     for path in paths:
         try:
             stat = path.stat()
@@ -87,6 +94,39 @@ def fingerprint_models(model_dir: Path) -> list[list[Any]]:
             continue
         fingerprint.append([path.name, stat.st_size, stat.st_mtime_ns])
     return fingerprint
+
+
+def _live_model_path() -> Path | None:
+    """The model the live llama-server has loaded, or None when unknown (#1369).
+
+    Read-only (#987); unknown keeps every GGUF a candidate, as before.
+    """
+    try:
+        from scripts.speed_admission_probe import live_model_path
+
+        return live_model_path()
+    except Exception as exc:  # noqa: BLE001 - best effort, never fails the tick
+        logger.warning("speed probe: cannot read the live model: %s", exc)
+        return None
+
+
+def _candidate_models(model_dir: Path) -> list[Path]:
+    """The ``*.gguf`` probe candidates, without the live model (#1369).
+
+    Compared as resolved paths, so a symlinked model dir still matches.
+    """
+    try:
+        paths = sorted(Path(model_dir).glob("*.gguf"))
+    except OSError:
+        return []
+    live = _live_model_path()
+    if live is None:
+        return paths
+    try:
+        live_resolved = live.resolve()
+        return [path for path in paths if path.resolve() != live_resolved]
+    except OSError:
+        return paths
 
 
 def _parse_timestamp(value: Any) -> datetime | None:
@@ -186,14 +226,11 @@ def _default_run_probe() -> Callable[..., Any]:
     return run_probe
 
 
-def _run_probe_guarded(*, db_path: str, model_dir: Path, fingerprint: list[list[Any]],
+def _run_probe_guarded(*, db_path: str, models: list[Path], fingerprint: list[list[Any]],
                        run_probe: Callable[..., Any], lock: Any | None) -> None:
     """Thread body: run the probe, store the record, always release the lock."""
     try:
         try:
-            from scripts.speed_admission_probe import discover_models
-
-            models = discover_models(model_dir)
             rows = run_probe(models, db_path=db_path)
             record: dict[str, Any] = {
                 "fingerprint": fingerprint,
@@ -245,11 +282,13 @@ def maybe_start_probe(db_path: str, *, model_dir: Any | None = None,
             return False
         now = now or _utcnow()
         dir_path = Path(model_dir) if model_dir is not None else default_model_dir()
-        fingerprint = fingerprint_models(dir_path)
-        if not fingerprint:
-            # Nothing downloaded to measure; a later download changes the
-            # fingerprint and starts the probe then.
+        models = _candidate_models(dir_path)
+        if not models:
+            # Nothing to measure: no GGUF, or only the live model, which is
+            # never probed next to itself (#1369). False lets the same idle
+            # tick run a function-fill case (#1344).
             return False
+        fingerprint = fingerprint_models(dir_path, models)
         last = _load_last(db_path)
         if last is not None:
             finished_at = _parse_timestamp(last.get("finished_at"))
@@ -274,7 +313,7 @@ def maybe_start_probe(db_path: str, *, model_dir: Any | None = None,
                 target=_run_probe_guarded,
                 kwargs={
                     "db_path": db_path,
-                    "model_dir": dir_path,
+                    "models": models,
                     "fingerprint": fingerprint,
                     "run_probe": probe,
                     "lock": lock,
