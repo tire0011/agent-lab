@@ -24,6 +24,7 @@ READ_ONLY_TOOLS: tuple[str, ...] = (
     "experiments_gate_recheck",
     "reverifications_list",
     "known_drift_tests_list",
+    "idle_probes_status",
     "failure_triage_list",
     "experiment_get",
     "experiment_drift_get",

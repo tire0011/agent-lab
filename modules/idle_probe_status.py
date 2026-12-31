@@ -1,0 +1,73 @@
+"""Read-only progress for both idle probes (#1394)."""
+
+import json
+import sqlite3
+from collections import Counter
+from contextlib import closing
+from pathlib import Path
+
+from modules.function_fill_probe_scheduler import CASES as FF_CASES, SETTING_KEY as FF_KEY
+from modules.prereview_probe_scheduler import MODELS, SETTING_KEY as PR_KEY
+
+
+def _setting_raw(conn, key):
+    try:
+        row = conn.execute("SELECT value FROM service_settings WHERE key = ?", (key,)).fetchone()
+        return str(row[0]) if row else None
+    except sqlite3.Error:
+        return None
+
+
+def _prereview(conn):
+    raw = _setting_raw(conn, PR_KEY)
+    if raw is None:
+        return {"state": "not_started"}
+    try:
+        record = json.loads(raw)
+        models = record.get("models", {})
+        cases = record.get("case_ids", record.get("cases", []))
+        if not isinstance(cases, list) or any(
+            not isinstance(record.get(k, ""), (str, type(None))) for k in ("finished_at", "summary_markdown")
+        ):
+            raise ValueError
+        entries = {}
+        for model in MODELS:
+            data = models.get(model, {})
+            status, errors = data.get("status", ""), data.get("errors", 0)
+            if not isinstance(status, str) or type(errors) is not int or errors < 0:
+                raise ValueError
+            entries[model] = {"status": status, "errors": errors}
+    except (ValueError, AttributeError, RecursionError):
+        return {"state": "unreadable"}
+    statuses = [e["status"] for e in entries.values()]
+    state = ("finished" if all(s == "done" or s.startswith("provider_unavailable") for s in statuses)
+             else "partial" if any(statuses) else "not_started")
+    return {"state": state, "finished_at": record.get("finished_at"),
+            "cases": len(cases), "models": entries,
+            "summary_markdown": record.get("summary_markdown")}
+
+
+def _function_fill(conn):
+    summary = _setting_raw(conn, FF_KEY)
+    try:
+        rows = conn.execute('SELECT module, function, "commit", outcome FROM local_function_fills ORDER BY id').fetchall()
+    except sqlite3.Error:
+        rows = []
+    keys = {(c["module"], c["function"], c["commit"]) for c in FF_CASES}
+    seen = {(r[0], r[1], r[2]): r[3] for r in rows if (r[0], r[1], r[2]) in keys}
+    total, finished = len(keys), len(seen)
+    state = ("not_started" if finished == 0 and summary is None
+             else "finished" if finished >= total else "partial")
+    return {"state": state, "finished_cases": finished, "total_cases": total,
+            "outcomes": dict(Counter(seen.values())), "summary_markdown": summary}
+
+
+def idle_probe_status(db_path):
+    path = Path(db_path)
+    if not path.exists():
+        return {"prereview": {"state": "not_started"}, "function_fill": {"state": "not_started"}}
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+            return {"prereview": _prereview(conn), "function_fill": _function_fill(conn)}
+    except sqlite3.Error:
+        return {"prereview": {"state": "unreadable"}, "function_fill": {"state": "unreadable"}}

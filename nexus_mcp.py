@@ -420,6 +420,13 @@ def _build_mount_app() -> tuple[FastAPI, Any]:
             rows = list_known_drift(service._conn, value)
         return {"known_drift_tests": rows, "count": len(rows)}
 
+    @mcp.tool(description="Read idle pre-review replay status per model and function-fill outcomes and summaries.",
+              structured_output=True)
+    def idle_probes_status() -> dict[str, Any]:
+        from modules.idle_probe_status import idle_probe_status
+
+        return idle_probe_status(_api()._resolve_experiment_service().db_path)
+
     @mcp.tool(
         description="Stored failure-triage rows (#873): the grouped and labelled failure "
         "signatures of timing-check needs_review runs - experiment, signature, count, "
