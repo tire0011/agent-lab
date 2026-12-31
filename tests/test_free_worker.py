@@ -33,8 +33,8 @@ FAKE_VIBE = textwrap.dedent('''\
     home = os.environ["VIBE_HOME"]
     with open(root + "/log.jsonl", "a") as log:
         log.write(json.dumps({{"model": model, "prompt": open(opt("--prompt-file")).read(),
-            "config": open(home + "/config.toml").read(), "env_file": open(home + "/.env").read(),
-            "mode": oct(os.stat(home + "/.env").st_mode & 0o777), "home": home,
+            "config": open(home + "/config.toml").read(), "key_file": open(home + "/key").read(),
+            "mode": oct(os.stat(home + "/key").st_mode & 0o777), "home": home,
             "env": sorted(os.environ)}}) + "\\n")
     plan = json.load(open(root + "/plan.json"))
     state = plan.get(model, "ok")
@@ -123,8 +123,9 @@ class FreeWorkerTests(unittest.TestCase):
                         return_value={"PATH": os.environ["PATH"], PROD_DB_SNAPSHOT_ENV: str(snapshot)}):
             self.run_worker({})
         start = self.starts()[0]
-        self.assertEqual((start["env_file"], start["mode"]), ("FREE_TEST_KEY=secret-key\n", "0o600"))
+        self.assertEqual((start["key_file"], start["mode"]), ("secret-key\n", "0o600"))
         self.assertNotIn("FREE_TEST_KEY", start["env"])
+        self.assertNotIn("secret-key", start["config"])
         self.assertNotIn(PROD_DB_SNAPSHOT_ENV, start["env"])
         self.assertFalse(snapshot.exists())
         self.assertFalse(Path(start["home"]).exists())
@@ -137,9 +138,9 @@ class FreeWorkerTests(unittest.TestCase):
     def test_the_config_is_valid_toml(self):
         import tomllib
 
-        config = tomllib.loads(_vibe_config(_spec("a")))
+        config = tomllib.loads(_vibe_config(_spec("a"), "/x/key"))
         self.assertEqual(config["models"][0]["name"], "vendor/a:free")
-        self.assertEqual(config["providers"][0]["api_key_env_var"], "FREE_TEST_KEY")
+        self.assertEqual(config["providers"][0]["credential_command"], ["cat", "/x/key"])
 
 
 class SelectionTests(unittest.TestCase):

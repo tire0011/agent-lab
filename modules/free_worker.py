@@ -6,8 +6,9 @@ same worktree, so the edits made so far are kept. When a whole round of models
 gets nothing done, the run ends with a limit error: the provider cools down
 (``coding_provider.note_provider_limit``) and Nexus tries again later.
 
-The model's key is written to a private ``VIBE_HOME`` that is deleted after the
-run. The copy of the production database that other coders may read is not
+The model's key is a file in a private ``VIBE_HOME`` that is deleted after the
+run; it never enters the environment, where a command the model runs could print
+it. The copy of the production database that other coders may read is not
 handed over: free tiers may keep what they are sent.
 """
 
@@ -39,14 +40,14 @@ _CONTINUE = (
 )
 
 
-def _vibe_config(spec: ModelSpec) -> str:
+def _vibe_config(spec: ModelSpec, key_file: str) -> str:
     """Vibe's ``config.toml`` for one registry model (JSON strings are valid TOML)."""
     q = json.dumps
     return (
         f"active_model = {q(spec.id)}\nenable_telemetry = false\nenable_update_checks = false\n"
         f"api_retry_max_elapsed_time = {_RETRY_SECONDS}\n\n"
         f"[[providers]]\nname = \"free\"\napi_base = {q(spec.base_url)}\n"
-        f"api_key_env_var = {q(spec.api_key_env)}\napi_style = \"openai\"\nbackend = \"generic\"\n\n"
+        f"credential_command = {q(['cat', key_file])}\napi_style = \"openai\"\nbackend = \"generic\"\n\n"
         f"[[models]]\nname = {q(spec.model)}\nprovider = \"free\"\nalias = {q(spec.id)}\n"
     )
 
@@ -73,10 +74,10 @@ class FreeWorker(VibeWorker):
 
     def _run_model(self, spec: ModelSpec, task: str, *args: Any, **kwargs: Any) -> WorkerResult:
         with tempfile.TemporaryDirectory(prefix="nexus-free-") as home:
-            Path(home, "config.toml").write_text(_vibe_config(spec), encoding="utf-8")
-            key_file = Path(home, ".env")
+            key_file = Path(home, "key")
+            Path(home, "config.toml").write_text(_vibe_config(spec, str(key_file)), encoding="utf-8")
             key_file.touch(mode=0o600)
-            key_file.write_text(f"{spec.api_key_env}={os.environ.get(spec.api_key_env, '').strip()}\n", encoding="utf-8")
+            key_file.write_text(os.environ.get(spec.api_key_env, "").strip() + "\n", encoding="utf-8")
             self._home, self.model = home, spec.id
             try:
                 return super().run(task, *args, **kwargs)
