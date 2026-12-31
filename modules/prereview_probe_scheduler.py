@@ -6,6 +6,7 @@ ENV_ENABLED, SETTING_KEY = "NEXUS_PREREVIEW_PROBE_AUTO", "prereview_probe_last"
 THREAD_NAME = "nexus-prereview-probe"  # nexus_tick waits for this thread before it exits
 MODELS = ("codestral", "mistral-small", "gemini-3.5-flash-lite")
 CASE_LIMIT, MAX_CASES_PER_START = 15, 6
+MAX_CASE_ATTEMPTS = 3  # #1400: a case is given up after this many failed (non-rate-limit) attempts
 _probe_thread = None
 def _out_path(db_path, model_id):
     return Path(db_path).resolve().parent / f"prereview_probe_{model_id}.jsonl"
@@ -55,7 +56,7 @@ def _run_guarded(*, db_path, repo_root, record, make_run_prompt_fn):
             except Exception as exc:  # noqa: BLE001
                 if "rate_limited" in str(exc).lower():
                     return None
-                entry["error"] = f"{type(exc).__name__}: {exc}"[:500]
+                entry["error"] = type(exc).__name__  # #1400: type only, never the error text
                 return entry
             answer = str(getattr(result, "answer", "") or "")
             entry.update(latency_s=time.monotonic() - started, answer=answer[:2000])
@@ -82,24 +83,31 @@ def _run_guarded(*, db_path, repo_root, record, make_run_prompt_fn):
                 continue
             out_path = _out_path(db_path, model_id)
             done_ids = set(prereview.load_completed(out_path))
-            errors, ran = int(state.get("errors") or 0), 0
+            case_errors = {k: v for k, v in (state.get("case_errors") or {}).items() if type(v) is int}
+            errors, ran, err_type = int(state.get("errors") or 0), 0, None
             for case in cases:
                 if ran >= MAX_CASES_PER_START:
                     break
-                if case.experiment_id in done_ids:
-                    continue
+                if case.experiment_id in done_ids or case_errors.get(case.experiment_id, 0) >= MAX_CASE_ATTEMPTS:
+                    continue  # finished or given up: never retried, costs no slot (#1400)
                 ran += 1
                 entry = run_case(case, model_id, ask)
-                if entry is None:
+                if entry is None:  # rate limit: not an attempt
                     errors += 1
                     break
                 if "error" in entry:
                     errors += 1
+                    err_type = entry["error"]
+                    case_errors[case.experiment_id] = case_errors.get(case.experiment_id, 0) + 1
                     continue
                 prereview.append_case(out_path, entry)
             done_after = set(prereview.load_completed(out_path))
-            models_state[model_id] = {"status": "done" if all(
-                c.experiment_id in done_after for c in cases) else "partial", "errors": errors}
+            status = ("partial" if (ids := {c.experiment_id for c in cases}) - done_after
+                      - {e for e, n in case_errors.items() if n >= MAX_CASE_ATTEMPTS}
+                      else "done" if done_after & ids
+                      else f"provider_unavailable: every case failed ({err_type or 'unknown'})")
+            models_state[model_id] = {"status": status, "errors": errors,
+                                      **({"case_errors": case_errors} if case_errors else {})}
             record.update(finished_at=datetime.now(timezone.utc).isoformat(), summary_markdown=summary())
             _settings(db_path, record)
             break

@@ -2,7 +2,8 @@
 import json, sqlite3, threading
 from types import SimpleNamespace
 import pytest
-from modules import prereview_probe_scheduler as sched
+from modules import prereview_probe_scheduler as sched, prereview_replay as prereview
+from modules.idle_probe_status import idle_probe_status
 from modules.run_store import init_db
 from scripts.local_prereview_replay import ReplayCase
 @pytest.fixture
@@ -12,7 +13,7 @@ def env(tmp_path, monkeypatch):
                         lambda repo, base, branch: "diff --git a/m.py b/m.py\n+B = 1\n")
     db = str(tmp_path / "agent.db")
     init_db(db).close()
-    mk = lambda eid, b: ReplayCase(experiment_id=eid, issue="1", title="t", branch="experiment/b1",
+    mk = lambda eid, b: ReplayCase(experiment_id=eid, issue="1", title=f"t-{eid}", branch="experiment/b1",
                                    base="abc123", reason="r", blocked=b)
     cases = [mk("exp-b1", True), mk("exp-c1", False)]
     return {"db": db, "cases": cases,
@@ -116,3 +117,95 @@ def test_the_tick_waits_for_a_running_probe(env):
     waiter.join(30)
     assert not waiter.is_alive()
     sched._probe_thread.join(30)
+
+
+def _factory(log, fail=None):
+    def factory(via, mailbox_dir, model_id):
+        def ask(kind, payload):
+            log.append((model_id, payload["prompt"]))
+            exc = fail(model_id, payload["prompt"]) if fail else None
+            if exc is not None:
+                raise exc
+            return SimpleNamespace(host=f"free:{model_id}", answer="NONE", seconds=1.0)
+        return ask
+    return factory
+
+
+def _seed(env, models):
+    keys = ("experiment_id", "issue", "title", "branch", "base", "reason", "blocked")
+    cases = [{k: getattr(c, k) for k in keys} for c in env["cases"]]
+    sched._settings(env["db"], {"case_ids": [c["experiment_id"] for c in cases], "cases": cases,
+                                "models": models, "finished_at": "2026-01-01T00:00:00+00:00"})
+
+
+def _jsonl_ids(env, model_id):
+    return {json.loads(ln)["experiment_id"] for ln in sched._out_path(env["db"], model_id).read_text().splitlines()}
+
+
+def test_one_failing_case_is_given_up_and_the_next_model_runs(env):
+    log, fail = [], lambda m, p: ValueError("too long") if m == "codestral" and "t-exp-b1" in p else None
+    for _ in range(3):
+        assert _start(env, make_run_prompt_fn=_factory(log, fail))
+    assert sched._settings(env["db"])["models"]["codestral"] == {"status": "done", "errors": 3, "case_errors": {"exp-b1": 3}}
+    assert sum(1 for m, p in log if m == "codestral" and "t-exp-b1" in p) == 3
+    assert _start(env, make_run_prompt_fn=_factory(log, fail))
+    assert sched._settings(env["db"])["models"]["mistral-small"]["status"] == "done"
+
+
+def test_every_case_failing_marks_provider_unavailable_and_the_next_model_runs(env):
+    log, fail = [], lambda m, p: ValueError("too long for sk-SECRET") if m == "codestral" else None
+    for _ in range(3):
+        assert _start(env, make_run_prompt_fn=_factory(log, fail))
+    cs = sched._settings(env["db"])["models"]["codestral"]
+    assert cs["status"] == "provider_unavailable: every case failed (ValueError)" and cs["case_errors"] == {"exp-b1": 3, "exp-c1": 3}
+    assert "sk-SECRET" not in json.dumps(sched._settings(env["db"]))
+    assert _start(env, make_run_prompt_fn=_factory(log, fail))
+    assert sched._settings(env["db"])["models"]["mistral-small"]["status"] == "done"
+
+
+def test_rate_limits_never_count_as_attempts(env):
+    log, fail = [], lambda m, p: RuntimeError("free provider failed: rate_limited") if m == "codestral" else None
+    for _ in range(5):
+        assert _start(env, make_run_prompt_fn=_factory(log, fail))
+    assert sched._settings(env["db"])["models"]["codestral"] == {"status": "partial", "errors": 5}
+    assert len(log) == 5  # still attempted on every start: nothing given up
+
+
+def test_case_failing_twice_then_working_is_finished(env):
+    log, n = [], {"c": 0}
+    def fail(m, p):
+        n["c"] += m == "codestral" and "t-exp-b1" in p
+        return ValueError("too long") if n["c"] <= 2 and m == "codestral" and "t-exp-b1" in p else None
+    for _ in range(3):
+        assert _start(env, make_run_prompt_fn=_factory(log, fail))
+    assert sched._settings(env["db"])["models"]["codestral"]["status"] == "done"
+    assert _jsonl_ids(env, "codestral") == {"exp-b1", "exp-c1"}
+
+
+def test_old_record_without_case_errors_resumes(env):
+    _seed(env, {"codestral": {"status": "partial", "errors": 1}})
+    prereview.append_case(sched._out_path(env["db"], "codestral"), {"experiment_id": "exp-b1", "model": "codestral", "answer": "NONE"})
+    log = []
+    assert _start(env, make_run_prompt_fn=_ok_factory(log))
+    assert sched._settings(env["db"])["models"]["codestral"] == {"status": "done", "errors": 1}
+    assert log == ["codestral"]
+
+
+def test_given_up_case_is_not_called_and_costs_no_slot(env):
+    for i in range(2, 7):
+        env["cases"].append(ReplayCase(experiment_id=f"exp-c{i}", issue="1", title=f"t-exp-c{i}", branch="experiment/b1", base="abc123", reason="r", blocked=False))
+    _seed(env, {"codestral": {"status": "partial", "errors": 3, "case_errors": {"exp-b1": 3}}})
+    log = []
+    assert _start(env, make_run_prompt_fn=_ok_factory(log))
+    assert len(log) == 6  # exp-b1 given up: skipped without using one of the 6 places
+    assert _jsonl_ids(env, "codestral") == {f"exp-c{i}" for i in range(1, 7)}
+    assert sched._settings(env["db"])["models"]["codestral"]["status"] == "done"
+
+
+def test_idle_probe_status_reads_case_errors_without_returning_them(env):
+    log, fail = [], lambda m, p: ValueError("too long") if m == "codestral" and "t-exp-b1" in p else None
+    assert _start(env, make_run_prompt_fn=_factory(log, fail))
+    assert sched._settings(env["db"])["models"]["codestral"]["case_errors"] == {"exp-b1": 1}
+    pr = idle_probe_status(env["db"])["prereview"]
+    assert pr["state"] == "partial" and pr["models"]["codestral"] == {"status": "partial", "errors": 1}
+    assert "case_errors" not in json.dumps(pr)
