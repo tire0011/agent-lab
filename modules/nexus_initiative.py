@@ -2216,6 +2216,21 @@ class NexusInitiativeService:
             logger.warning("initiative: local draft start failed: %s", exc)
             return False
 
+    def _maybe_start_prereview_probe(self) -> None:
+        """#1405: start the free pre-review replay on every working tick.
+
+        It calls free providers over the network, not the local model, so it
+        does not have to wait for a draft (#1317, #1314, #1284 wait for it).
+        Best effort like the draft: never raises, never fails the tick.
+        """
+        try:  # #1313: run the free pre-review replay from the service environment
+            from modules.prereview_probe_scheduler import maybe_start_probe as maybe_start_prereview
+
+            if maybe_start_prereview(self.db_path, repo_root=str(self._preflight_repo())):
+                logger.info("initiative: started the prereview probe")
+        except Exception as exc:  # noqa: BLE001 - never fails the tick
+            logger.warning("initiative: prereview probe start failed: %s", exc)
+
     def _maybe_start_speed_probe(self) -> None:
         """#1168: on an idle budget-exhausted tick measure the downloaded models.
 
@@ -2233,14 +2248,6 @@ class NexusInitiativeService:
                 return
         except Exception as exc:  # noqa: BLE001 - never fails the tick
             logger.warning("initiative: speed probe start failed: %s", exc)
-        try:  # #1313: run the free pre-review replay from the service environment
-            from modules.prereview_probe_scheduler import maybe_start_probe as maybe_start_prereview
-
-            if maybe_start_prereview(self.db_path, repo_root=str(self._preflight_repo())):
-                logger.info("initiative: started the prereview probe")
-                return
-        except Exception as exc:  # noqa: BLE001 - never fails the tick
-            logger.warning("initiative: prereview probe start failed: %s", exc)
         try:  # #1344: neither a draft nor the speed probe started: run one function-fill case
             from modules.function_fill_probe_scheduler import maybe_start_case
             maybe_start_case(self.db_path, str(self._preflight_repo()))
@@ -3157,6 +3164,7 @@ class NexusInitiativeService:
         # Hand off maintenance after the busy and stale-service guards.
         # A completed pass can enter the normal adoption path on a later tick.
         self._reverify_parked()
+        self._maybe_start_prereview_probe()  # #1405: free pre-review probe on every working tick
 
         cooling = self._providers_cooling_down()
         if cooling is not None:
