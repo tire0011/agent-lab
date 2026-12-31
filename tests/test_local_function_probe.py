@@ -531,6 +531,34 @@ def test_repeated_non_timeout_failures_are_bounded_and_move_on(repo):
     assert probe.run_next_case(db, str(root), cases, FakeClient(ADD)) is None  # every case has a row
 
 
+@pytest.mark.parametrize("crash", [KeyboardInterrupt(), SystemExit()],
+                         ids=["keyboard-interrupt", "system-exit"])
+def test_persistent_base_exception_failures_are_bounded_and_move_on(tmp_path, monkeypatch, crash):
+    # #1361: a runner persistently raising BaseException never reached MAX_CASE_ATTEMPTS and was
+    # retried every idle tick, blocking later cases; now those failures count toward the bound.
+    db = tmp_path / "probe.db"
+    cases = [_case("abc", "add"), _case("abc", "sub")]
+
+    def run(repo, case, complete, run_tests):
+        if case["function"] == "add":
+            raise crash
+        return "pass", 10, 5, 1.0, 0
+
+    monkeypatch.setattr(probe, "_run_case", run)
+    for attempt in range(1, probe.MAX_CASE_ATTEMPTS):
+        with pytest.raises(type(crash)):  # below the bound the crash still propagates
+            probe.run_next_case(db, ".", cases, None)
+        with sqlite3.connect(db) as conn:
+            assert not conn.execute("SELECT * FROM local_function_fills").fetchall()
+            assert conn.execute("SELECT attempts FROM local_function_attempts").fetchone() == (attempt,)
+    # the attempt that reaches the bound stores an "error" row and returns it instead of raising
+    assert probe.run_next_case(db, ".", cases, None) == "error"
+    with sqlite3.connect(db) as conn:  # the attempt count is retired with the case
+        assert conn.execute("SELECT * FROM local_function_attempts").fetchall() == []
+    assert probe.run_next_case(db, ".", cases, None) == "pass"  # the next case runs, not add again
+    assert probe.run_next_case(db, ".", cases, None) is None
+
+
 def test_failures_below_the_bound_do_not_poison_a_later_success(repo):
     root, commit, db = repo
     case = _case(commit, "add")
@@ -607,7 +635,8 @@ def test_interrupted_run_and_failed_terminal_cleanup_are_retryable(tmp_path, mon
         probe.run_next_case(db, ".", cases, None)
     with sqlite3.connect(db) as conn:
         assert not conn.execute("SELECT * FROM local_function_claims").fetchall()
-        assert not conn.execute("SELECT * FROM local_function_attempts").fetchall()
+        # #1361: the interrupt still propagates and the case stays retryable, but it consumes an attempt
+        assert conn.execute("SELECT attempts FROM local_function_attempts").fetchone() == (1,)
         conn.execute(probe.ATTEMPT_UPSERT, ("calc.py", "add", "abc", probe.MAX_CASE_ATTEMPTS - 1))
         conn.execute("CREATE TRIGGER blocked BEFORE DELETE ON local_function_attempts"
                      " BEGIN SELECT RAISE(ABORT, 'cleanup failed'); END")

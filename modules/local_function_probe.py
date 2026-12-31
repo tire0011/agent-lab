@@ -1,12 +1,13 @@
-"""#1343 (#1332 part 3): resumable runner for the function-fill probe; #1355/#1357/#1385 review follow-up.
+"""#1343 (#1332 part 3): resumable runner for the function-fill probe; #1355/#1357/#1385/#1361 review follow-up.
 
 Selection+claim and the outcome insert each run in one short ``BEGIN IMMEDIATE`` transaction, so
 the write lock is never held during model calls or pytest runs. An expired claim may be taken over;
 a runner stores its outcome only while it still owns its claim. Explicit client timeout signals
 (including implicitly chained ones, #1357) become ``too_slow``, missing files ``invalid_case``;
-other errors re-raise and leave the case retryable, but only up to MAX_CASE_ATTEMPTS failures: the
-attempt that reaches the bound stores an ``error`` row so a permanently failing case cannot block
-later cases forever (#1359); the worktree is always removed. Async clients are awaited even from a
+other errors re-raise and leave the case retryable, but only up to MAX_CASE_ATTEMPTS failures —
+BaseException subclasses such as KeyboardInterrupt count too (#1361): the attempt that reaches the
+bound stores an ``error`` row so a permanently failing case cannot block later cases forever (#1359);
+the worktree is always removed. Async clients are awaited even from a
 thread whose event loop is already running (#1357); a Future on a foreign loop that stops resolving
 it is bounded by AWAIT_TIMEOUT_SECONDS (#1385). No scheduler, no real model call (part 4).
 """
@@ -33,7 +34,7 @@ TEST_TIMEOUT_SECONDS = 120.0
 CLAIM_SECONDS = 900.0
 AWAIT_TIMEOUT_SECONDS = 600.0  # backstop for a Future whose owning loop stops resolving it (#1385);
 # above LlamaCppClient's own 300 s timeout, below CLAIM_SECONDS so the outcome is still stored
-MAX_CASE_ATTEMPTS = 3  # a case whose run keeps raising is finished as "error" at this many failures
+MAX_CASE_ATTEMPTS = 3  # run failures (BaseException included, #1361) before a case is finished as "error"
 TIMEOUT_REASONS = {"timeout", "timed_out", "too_slow", "prompt_too_slow", "generation_too_slow", "local_too_slow"}
 TIMEOUT_CLASSES = {"TimeoutError", "TimeoutException", "TimeoutExpired", "Timeout", "APITimeoutError", "LocalTooSlowError"}
 WORKTREE_PREFIX = "nexus-function-fill-"
@@ -259,8 +260,8 @@ def run_next_case(db_path: str, repo: str, cases: Sequence[Mapping[str, Any]], c
 
     Returns the stored outcome; None when all cases are done or claimed, or when another runner
     took over our expired claim and has not stored a result yet (ours is discarded). A run that
-    raises stores nothing and stays retryable, but only up to MAX_CASE_ATTEMPTS failures: the
-    attempt that reaches the bound stores an ``error`` row and returns it (#1359)."""
+    raises stores nothing and stays retryable, but only up to MAX_CASE_ATTEMPTS failures (BaseException
+    included, #1361): the attempt that reaches the bound stores an ``error`` row and returns it (#1359)."""
     conn = sqlite3.connect(db_path, timeout=600.0, isolation_level=None)
     try:
         conn.execute(SCHEMA)
@@ -282,7 +283,7 @@ def run_next_case(db_path: str, repo: str, cases: Sequence[Mapping[str, Any]], c
             conn.commit()  # the case runs below with no transaction open
             try:
                 result = _run_case(repo, case, complete, run_tests)
-            except Exception:
+            except BaseException:  # #1361: KeyboardInterrupt/SystemExit count toward the bound too
                 finished = _finish(conn, claim, None)
                 released = True
                 if not finished:
