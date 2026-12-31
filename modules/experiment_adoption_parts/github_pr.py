@@ -10,6 +10,21 @@ from modules.experiment_adoption_parts.core import (
 
 logger = logging.getLogger("modules.experiment_adoption_service")
 
+FOLLOW_UP_TITLE_PREFIX = "Review follow-up for "
+CHAIN_RECORD_KINDS = ("edge_case", "follow_up")
+
+
+def split_chain_findings(source_title, deferred):
+    """On a follow-up issue (#1389) the kinds that only ever produce another
+    link in the chain are recorded, not scheduled: no issue off a follow-up.
+    Everything else still opens one."""
+    if not str(source_title or "").startswith(FOLLOW_UP_TITLE_PREFIX):
+        return list(deferred), []
+    record = [(k, t) for k, t in deferred if k in CHAIN_RECORD_KINDS]
+    opened = [(k, t) for k, t in deferred if k not in CHAIN_RECORD_KINDS]
+    return opened, record
+
+
 class GitHubPrMixin:
     """GitHub pull-request flow: readiness, review and merge state of :class:`ExperimentAdoptionService`."""
 
@@ -53,12 +68,24 @@ class GitHubPrMixin:
 
     def _open_review_follow_ups(self, work_ref, result, elog) -> None:
         """Deferred review findings do not vanish: edge cases become one issue
-        Nexus can work on, work outside this repo one question to the owner."""
+        Nexus can work on, work outside this repo one question to the owner.
+        On a follow-up issue (#1389) the rare-case kinds are recorded in a
+        comment instead, so no chain of follow-up issues grows."""
         issue = getattr(work_ref, "issue_number", None)
         source = f"#{issue}" if issue else f"PR #{work_ref.pr_number}"
+        deferred = list(getattr(result, "deferred", None) or [])
+        title = ""
+        if deferred and issue:
+            try:
+                title = str(self.github_work_tracking.get_issue(issue).get("title") or "")
+            except Exception:  # noqa: BLE001 - keep today's behaviour
+                title = ""
+        open_items, record_items = split_chain_findings(title, deferred)
+        if record_items and not self._record_chain_findings(work_ref, result, issue, record_items, source, elog):
+            open_items = deferred  # the comment failed: no finding may be lost
         groups = {
-            "edge_case": [t for k, t in result.deferred if k != "elsewhere"],
-            "elsewhere": [t for k, t in result.deferred if k == "elsewhere"],
+            "edge_case": [t for k, t in open_items if k != "elsewhere"],
+            "elsewhere": [t for k, t in open_items if k == "elsewhere"],
         }
         for kind, items in groups.items():
             if not items:
@@ -76,9 +103,31 @@ class GitHubPrMixin:
                 if elog is not None:
                     elog.info("adoption", "review_follow_up_opened",
                               f"Deferred review findings ({kind}) -> issue #{opened.get('number')}",
-                              kind=kind, count=len(items))
+                              kind=kind, count=len(items),
+                              kinds=(",".join(sorted({k for k, _t in open_items if k != "elsewhere"}))
+                                     if kind != "elsewhere" else "elsewhere"))
             except Exception as exc:  # noqa: BLE001 - the merge must not fail on this
                 logger.warning("could not open review follow-up for %s: %s", source, exc)
+
+    def _record_chain_findings(self, work_ref, result, issue, record_items, source, elog) -> bool:
+        """Post the recorded findings as one comment on the source issue;
+        ``False`` means the comment failed and they must open an issue."""
+        kinds = ", ".join(sorted({k for k, _t in record_items}))
+        body = (f"Findings from the {result.reviewer} review of PR #{work_ref.pr_number} "
+                f"({source}) recorded on this follow-up issue instead of scheduling "
+                "a new one:\n\n"
+                + "\n".join(f"- [{k}] {t}" for k, t in record_items)
+                + "\n\nRecorded, not scheduled.")
+        try:
+            self.github_work_tracking.comment(issue, body)
+        except Exception as exc:  # noqa: BLE001 - the merge must not fail on this
+            logger.warning("could not record review findings on %s: %s", source, exc)
+            return False
+        if elog is not None:
+            elog.info("adoption", "review_follow_up_recorded",
+                      f"Recorded review findings ({kinds}) on {source}",
+                      count=len(record_items), kinds=kinds)
+        return True
 
 
     def _review_blocks(
