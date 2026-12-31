@@ -420,12 +420,8 @@ def _build_mount_app() -> tuple[FastAPI, Any]:
             rows = list_known_drift(service._conn, value)
         return {"known_drift_tests": rows, "count": len(rows)}
 
-    @mcp.tool(
-        description="Read-only status of the two free idle-tick probes (#1394): pre-review "
-        "replay (#1313) per-model status and function-fill probe (#1344) case outcomes. "
-        "Counts and states only, never stored case text.",
-        structured_output=True,
-    )
+    @mcp.tool(description="Read idle pre-review replay status per model and function-fill outcomes and summaries.",
+              structured_output=True)
     def idle_probes_status() -> dict[str, Any]:
         from modules.idle_probe_status import idle_probe_status
 
