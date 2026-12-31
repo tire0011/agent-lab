@@ -2233,6 +2233,20 @@ class NexusInitiativeService:
         except Exception as exc:  # noqa: BLE001 - never fails the tick
             logger.warning("initiative: prereview probe start failed: %s", exc)
 
+    def _maybe_start_prereview_two_pass(self) -> None:
+        """#1412: start the two-pass free pre-review after the single-prompt replay is done.
+
+        Uses the same cases, codestral only, at most 3 cases per start.
+        Best effort like the draft: never raises, never fails the tick.
+        """
+        try:
+            from modules.prereview_two_pass_scheduler import maybe_start_two_pass
+
+            if maybe_start_two_pass(self.db_path, repo_root=str(self._preflight_repo())):
+                logger.info("initiative: started the prereview two-pass probe")
+        except Exception as exc:  # noqa: BLE001 - never fails the tick
+            logger.warning("initiative: prereview two-pass probe start failed: %s", exc)
+
     def _maybe_start_speed_probe(self) -> None:
         """#1168: on an idle budget-exhausted tick measure the downloaded models.
 
@@ -3185,6 +3199,7 @@ class NexusInitiativeService:
         # A completed pass can enter the normal adoption path on a later tick.
         self._reverify_parked()
         self._maybe_start_prereview_probe()  # #1405: free pre-review probe on every working tick
+        self._maybe_start_prereview_two_pass()  # #1412: two-pass free pre-review after single-prompt is done
 
         cooling = self._providers_cooling_down()
         if cooling is not None:

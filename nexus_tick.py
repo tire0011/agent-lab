@@ -930,10 +930,11 @@ def _wait_for_experiments(service=None) -> None:
     """Keep the process alive until the work it started has ended (#358).
 
     Experiments, adoptions, local drafts (#815), function-fill probe cases
-    (#1344), the pre-review probe (#1313) and the speed probe (#1168) run in
-    daemon threads; the oneshot unit would otherwise kill them on exit.
+    (#1344), the pre-review probe (#1313), the two-pass pre-review (#1412)
+    and the speed probe (#1168) run in daemon threads; the oneshot unit would
+    otherwise kill them on exit.
     """
-    from modules import prereview_probe_scheduler, speed_probe_scheduler
+    from modules import prereview_probe_scheduler, prereview_two_pass_scheduler, speed_probe_scheduler
     from modules.experiment_adoption_service import ADOPTION_THREAD_PREFIX
     from modules.function_fill_probe_scheduler import PROBE_THREAD_PREFIX
     from modules.local_draft import DRAFT_THREAD_PREFIX
@@ -948,6 +949,7 @@ def _wait_for_experiments(service=None) -> None:
             if thread.is_alive() and thread.name.startswith(
                 (EXPERIMENT_THREAD_PREFIX, ADOPTION_THREAD_PREFIX, DRAFT_THREAD_PREFIX,
                  PROBE_THREAD_PREFIX, prereview_probe_scheduler.THREAD_NAME,
+                 prereview_two_pass_scheduler.THREAD_NAME,
                  speed_probe_scheduler.THREAD_NAME)
             )
         ]
