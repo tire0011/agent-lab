@@ -209,3 +209,31 @@ def test_the_tick_waits_for_a_running_case(db, monkeypatch):
         release.set()
     waiter.join(30)
     assert not waiter.is_alive()
+
+
+def test_every_probe_thread_the_initiative_starts_is_waited_for():
+    """#1399 guard: each scheduler _maybe_start_speed_probe can start must be in the wait list."""
+    import importlib, inspect, re
+    import nexus_tick
+    from modules.nexus_initiative import NexusInitiativeService
+    src = inspect.getsource(NexusInitiativeService._maybe_start_speed_probe)
+    names = set(re.findall(r"from (modules\.\w+) import", src))
+    assert {"modules.speed_probe_scheduler", "modules.prereview_probe_scheduler",
+            "modules.function_fill_probe_scheduler"} <= names
+    release = threading.Event()
+    for module_name in sorted(names):
+        module = importlib.import_module(module_name)
+        name = getattr(module, "THREAD_NAME", None) or module.PROBE_THREAD_PREFIX + "guard"
+        release.clear()
+        thread = threading.Thread(target=release.wait, args=(30,), daemon=True, name=name)
+        thread.start()
+        waiter = threading.Thread(target=nexus_tick._wait_for_experiments, daemon=True)
+        waiter.start()
+        try:
+            waiter.join(1)
+            assert waiter.is_alive(), name
+        finally:
+            release.set()
+        waiter.join(30)
+        thread.join(30)
+        assert not waiter.is_alive(), name
