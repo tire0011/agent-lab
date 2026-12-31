@@ -5,13 +5,12 @@ logger = logging.getLogger(__name__)
 ENV_ENABLED, SETTING_KEY = "NEXUS_PREREVIEW_PROBE_AUTO", "prereview_probe_last"
 THREAD_NAME = "nexus-prereview-probe"  # nexus_tick waits for this thread before it exits
 MODELS = ("codestral", "mistral-small", "gemini-3.5-flash-lite")
-CASE_LIMIT, MAX_CASES_PER_START = 15, 6
-MAX_CASE_ATTEMPTS = 3  # #1400: a case is given up after this many failed (non-rate-limit) attempts
+CASE_LIMIT, MAX_CASES_PER_START, MAX_CASE_ATTEMPTS = 15, 6, 3
 _probe_thread = None
 def _out_path(db_path, model_id):
     return Path(db_path).resolve().parent / f"prereview_probe_{model_id}.jsonl"
 def _settings(db_path, record=None):
-    """Load the stored record (record=None) or upsert it; None on any failure."""
+    """Load the stored record (record=None) or upsert it (True when saved); None on failure."""
     try:
         with sqlite3.connect(db_path) as conn:
             if record is None:
@@ -21,8 +20,11 @@ def _settings(db_path, record=None):
             conn.execute("CREATE TABLE IF NOT EXISTS service_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)")
             conn.execute("INSERT INTO service_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
                          (SETTING_KEY, json.dumps(record), record.get("finished_at") or datetime.now(timezone.utc).isoformat()))
+            return True
     except Exception as exc:  # noqa: BLE001
         logger.warning("prereview probe: settings %s failed: %s", SETTING_KEY, exc)
+        if record is None and isinstance(exc, sqlite3.Error) and "no such table" not in str(exc):
+            raise  # #1400: an unreadable record is not a missing one; starting over drops the counts
     return None
 def _run_guarded(*, db_path, repo_root, record, make_run_prompt_fn):
     """Thread body: process models in order, store progress, never raise."""
@@ -51,13 +53,7 @@ def _run_guarded(*, db_path, repo_root, record, make_run_prompt_fn):
                 entry["skipped"] = True
                 return entry
             started = time.monotonic()
-            try:
-                result = ask("review_draft", _payload(prereview.prompt(diff, case.title)))
-            except Exception as exc:  # noqa: BLE001
-                if "rate_limited" in str(exc).lower():
-                    return None
-                entry["error"] = type(exc).__name__  # #1400: type only, never the error text
-                return entry
+            result = ask("review_draft", _payload(prereview.prompt(diff, case.title)))
             answer = str(getattr(result, "answer", "") or "")
             entry.update(latency_s=time.monotonic() - started, answer=answer[:2000])
             if case.blocked:
@@ -67,48 +63,53 @@ def _run_guarded(*, db_path, repo_root, record, make_run_prompt_fn):
             else:
                 entry["false_alarm"] = bool(prereview.local_claims(answer))
             return entry
+        def store(model_id, status, errors, case_errors):
+            models_state[model_id] = {"status": status, "errors": errors} | ({"case_errors": case_errors} if case_errors else {})
+            record["finished_at"] = datetime.now(timezone.utc).isoformat()
+            return _settings(db_path, record)
         for model_id in MODELS:
             state = models_state.get(model_id) or {}
             if (status := str(state.get("status") or "")) == "done" or status.startswith("provider_unavailable"):
                 continue
+            errors, ran, err_type, ids = int(state.get("errors") or 0), 0, "unknown", {c.experiment_id for c in cases}
+            case_errors = dict(state.get("case_errors") or {})
             try:
                 ask = factory("free", None, model_id)
-            except ValueError as exc:
-                why = str(exc)
-                models_state[model_id] = {"status": why if "provider_unavailable" in why
-                                          else f"provider_unavailable: {model_id} ({why})",
-                                          "errors": state.get("errors", 0)}
-                record.update(finished_at=datetime.now(timezone.utc).isoformat(), summary_markdown=summary())
+            except Exception as exc:  # noqa: BLE001 - only the type is stored, the text may hold a key
+                store(model_id, f"provider_unavailable: {model_id} ({type(exc).__name__})", errors, case_errors)
+                record["summary_markdown"] = summary()
                 _settings(db_path, record)
                 continue
             out_path = _out_path(db_path, model_id)
             done_ids = set(prereview.load_completed(out_path))
-            case_errors = {k: v for k, v in (state.get("case_errors") or {}).items() if type(v) is int}
-            errors, ran, err_type = int(state.get("errors") or 0), 0, None
+            def save():
+                closed = done_ids | {e for e, n in case_errors.items() if n >= MAX_CASE_ATTEMPTS}
+                status = "partial" if ids - closed else "done" if ids & done_ids else f"provider_unavailable: every case failed ({err_type})"
+                return store(model_id, status, errors, case_errors)
             for case in cases:
                 if ran >= MAX_CASES_PER_START:
                     break
-                if case.experiment_id in done_ids or case_errors.get(case.experiment_id, 0) >= MAX_CASE_ATTEMPTS:
-                    continue  # finished or given up: never retried, costs no slot (#1400)
+                eid = case.experiment_id
+                if eid in done_ids or case_errors.get(eid, 0) >= MAX_CASE_ATTEMPTS:
+                    continue
                 ran += 1
-                entry = run_case(case, model_id, ask)
-                if entry is None:  # rate limit: not an attempt
+                try:
+                    entry = run_case(case, model_id, ask)
+                except Exception as exc:  # noqa: BLE001
+                    entry = None if "rate_limited" in str(exc).lower() else {"error": type(exc).__name__}
+                if entry is None:
                     errors += 1
                     break
                 if "error" in entry:
                     errors += 1
-                    err_type = entry["error"]
-                    case_errors[case.experiment_id] = case_errors.get(case.experiment_id, 0) + 1
+                    err_type, case_errors[eid] = entry["error"], case_errors.get(eid, 0) + 1
+                    if not save():  # saved before anything else can fail; an unsaved count ends the start
+                        break
                     continue
                 prereview.append_case(out_path, entry)
-            done_after = set(prereview.load_completed(out_path))
-            status = ("partial" if (ids := {c.experiment_id for c in cases}) - done_after
-                      - {e for e, n in case_errors.items() if n >= MAX_CASE_ATTEMPTS}
-                      else "done" if done_after & ids
-                      else f"provider_unavailable: every case failed ({err_type or 'unknown'})")
-            models_state[model_id] = {"status": status, "errors": errors,
-                                      **({"case_errors": case_errors} if case_errors else {})}
-            record.update(finished_at=datetime.now(timezone.utc).isoformat(), summary_markdown=summary())
+                done_ids.add(eid)
+            save()  # before summary(), which may raise
+            record["summary_markdown"] = summary()
             _settings(db_path, record)
             break
     except Exception as exc:  # noqa: BLE001

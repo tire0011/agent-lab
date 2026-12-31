@@ -68,7 +68,6 @@ def test_missing_key_stores_provider_unavailable_and_moves_on(env):
     assert _start(env, make_run_prompt_fn=factory)
     last = sched._settings(env["db"])
     assert last["models"]["codestral"]["status"].startswith("provider_unavailable")
-    assert "MISTRAL_API_KEY" in last["models"]["codestral"]["status"]
     assert last["models"]["mistral-small"]["status"] == "done"
     assert len(log) == 2
 def test_429_ends_the_start_and_leaves_the_case_unfinished(env):
@@ -117,95 +116,63 @@ def test_the_tick_waits_for_a_running_probe(env):
     waiter.join(30)
     assert not waiter.is_alive()
     sched._probe_thread.join(30)
-
-
-def _factory(log, fail=None):
+def _run(env, fail, starts=1):  # returns the codestral calls; fail(title) gives the exception to raise
+    log = []
     def factory(via, mailbox_dir, model_id):
         def ask(kind, payload):
-            log.append((model_id, payload["prompt"]))
-            exc = fail(model_id, payload["prompt"]) if fail else None
-            if exc is not None:
-                raise exc
-            return SimpleNamespace(host=f"free:{model_id}", answer="NONE", seconds=1.0)
+            title = next(c.title for c in env["cases"] if c.title in payload["prompt"])
+            if model_id == "codestral":
+                log.append(title)
+                if exc := fail(title):
+                    raise exc
+            return SimpleNamespace(answer="NONE")
         return ask
-    return factory
-
-
-def _seed(env, models):
-    keys = ("experiment_id", "issue", "title", "branch", "base", "reason", "blocked")
-    cases = [{k: getattr(c, k) for k in keys} for c in env["cases"]]
-    sched._settings(env["db"], {"case_ids": [c["experiment_id"] for c in cases], "cases": cases,
-                                "models": models, "finished_at": "2026-01-01T00:00:00+00:00"})
-
-
-def _jsonl_ids(env, model_id):
-    return {json.loads(ln)["experiment_id"] for ln in sched._out_path(env["db"], model_id).read_text().splitlines()}
-
-
-def test_one_failing_case_is_given_up_and_the_next_model_runs(env):
-    log, fail = [], lambda m, p: ValueError("too long") if m == "codestral" and "t-exp-b1" in p else None
-    for _ in range(3):
-        assert _start(env, make_run_prompt_fn=_factory(log, fail))
-    assert sched._settings(env["db"])["models"]["codestral"] == {"status": "done", "errors": 3, "case_errors": {"exp-b1": 3}}
-    assert sum(1 for m, p in log if m == "codestral" and "t-exp-b1" in p) == 3
-    assert _start(env, make_run_prompt_fn=_factory(log, fail))
-    assert sched._settings(env["db"])["models"]["mistral-small"]["status"] == "done"
-
-
-def test_every_case_failing_marks_provider_unavailable_and_the_next_model_runs(env):
-    log, fail = [], lambda m, p: ValueError("too long for sk-SECRET") if m == "codestral" else None
-    for _ in range(3):
-        assert _start(env, make_run_prompt_fn=_factory(log, fail))
-    cs = sched._settings(env["db"])["models"]["codestral"]
-    assert cs["status"] == "provider_unavailable: every case failed (ValueError)" and cs["case_errors"] == {"exp-b1": 3, "exp-c1": 3}
-    assert "sk-SECRET" not in json.dumps(sched._settings(env["db"]))
-    assert _start(env, make_run_prompt_fn=_factory(log, fail))
-    assert sched._settings(env["db"])["models"]["mistral-small"]["status"] == "done"
-
-
-def test_rate_limits_never_count_as_attempts(env):
-    log, fail = [], lambda m, p: RuntimeError("free provider failed: rate_limited") if m == "codestral" else None
-    for _ in range(5):
-        assert _start(env, make_run_prompt_fn=_factory(log, fail))
-    assert sched._settings(env["db"])["models"]["codestral"] == {"status": "partial", "errors": 5}
-    assert len(log) == 5  # still attempted on every start: nothing given up
-
-
-def test_case_failing_twice_then_working_is_finished(env):
-    log, n = [], {"c": 0}
-    def fail(m, p):
-        n["c"] += m == "codestral" and "t-exp-b1" in p
-        return ValueError("too long") if n["c"] <= 2 and m == "codestral" and "t-exp-b1" in p else None
-    for _ in range(3):
-        assert _start(env, make_run_prompt_fn=_factory(log, fail))
-    assert sched._settings(env["db"])["models"]["codestral"]["status"] == "done"
-    assert _jsonl_ids(env, "codestral") == {"exp-b1", "exp-c1"}
-
-
-def test_old_record_without_case_errors_resumes(env):
-    _seed(env, {"codestral": {"status": "partial", "errors": 1}})
-    prereview.append_case(sched._out_path(env["db"], "codestral"), {"experiment_id": "exp-b1", "model": "codestral", "answer": "NONE"})
-    log = []
-    assert _start(env, make_run_prompt_fn=_ok_factory(log))
-    assert sched._settings(env["db"])["models"]["codestral"] == {"status": "done", "errors": 1}
-    assert log == ["codestral"]
-
-
-def test_given_up_case_is_not_called_and_costs_no_slot(env):
-    for i in range(2, 7):
-        env["cases"].append(ReplayCase(experiment_id=f"exp-c{i}", issue="1", title=f"t-exp-c{i}", branch="experiment/b1", base="abc123", reason="r", blocked=False))
-    _seed(env, {"codestral": {"status": "partial", "errors": 3, "case_errors": {"exp-b1": 3}}})
-    log = []
-    assert _start(env, make_run_prompt_fn=_ok_factory(log))
-    assert len(log) == 6  # exp-b1 given up: skipped without using one of the 6 places
-    assert _jsonl_ids(env, "codestral") == {f"exp-c{i}" for i in range(1, 7)}
-    assert sched._settings(env["db"])["models"]["codestral"]["status"] == "done"
-
-
-def test_idle_probe_status_reads_case_errors_without_returning_them(env):
-    log, fail = [], lambda m, p: ValueError("too long") if m == "codestral" and "t-exp-b1" in p else None
-    assert _start(env, make_run_prompt_fn=_factory(log, fail))
-    assert sched._settings(env["db"])["models"]["codestral"]["case_errors"] == {"exp-b1": 1}
-    pr = idle_probe_status(env["db"])["prereview"]
-    assert pr["state"] == "partial" and pr["models"]["codestral"] == {"status": "partial", "errors": 1}
-    assert "case_errors" not in json.dumps(pr)
+    assert all([_start(env, make_run_prompt_fn=factory) for _ in range(starts)])
+    return log
+_b1_fails = lambda title: ValueError("sk-SECRET") if title == "t-exp-b1" else None
+def _models(env):
+    assert "sk-SECRET" not in json.dumps(record := sched._settings(env["db"]))
+    return record["models"]
+def _raise(exc):
+    raise exc
+def test_failing_case_is_given_up_and_the_next_model_runs(env, monkeypatch):
+    monkeypatch.setattr(sched, "MAX_CASES_PER_START", 1)
+    assert _run(env, _b1_fails, 2) == ["t-exp-b1"] * 2
+    shown = idle_probe_status(env["db"])["prereview"]
+    assert shown["models"]["codestral"] == {"status": "partial", "errors": 2} and "case_errors" not in str(shown)
+    assert _run(env, _b1_fails, 3) == ["t-exp-b1", "t-exp-c1"]  # given up: costs no place
+    assert _models(env) == {"codestral": {"status": "done", "errors": 3, "case_errors": {"exp-b1": 3}},
+                            "mistral-small": {"status": "partial", "errors": 0}}
+def test_every_case_failing_ends_as_provider_unavailable(env):
+    assert len(_run(env, lambda title: ValueError("sk-SECRET"), 4)) == 6
+    assert _models(env)["codestral"]["status"] == "provider_unavailable: every case failed (ValueError)"
+    assert _models(env)["mistral-small"]["status"] == "done"
+def test_rate_limits_give_nothing_up_and_a_record_without_case_errors_resumes(env):
+    _run(env, lambda title: RuntimeError("rate_limited"), 5)
+    assert _models(env) == {"codestral": {"status": "partial", "errors": 5}}  # the old record shape
+    _run(env, lambda title: None)
+    assert _models(env) == {"codestral": {"status": "done", "errors": 5}}
+def test_case_that_fails_twice_then_works_is_finished(env):
+    assert len(_run(env, _b1_fails, 2) + _run(env, lambda title: None)) == 4
+    assert _models(env)["codestral"] == {"status": "done", "errors": 2, "case_errors": {"exp-b1": 2}}
+@pytest.mark.parametrize("step", ["append_case", "summary_markdown"])
+def test_interrupted_batches_keep_the_attempt_limit(env, monkeypatch, step):
+    with monkeypatch.context() as patch:
+        patch.setattr(prereview, step, lambda *a: _raise(OSError("disk")))
+        assert _run(env, _b1_fails, 4).count("t-exp-b1") == 3
+    _run(env, _b1_fails)
+    assert _models(env)["codestral"] == {"status": "done", "errors": 3, "case_errors": {"exp-b1": 3}}
+def test_factory_failure_keeps_the_counts_and_hides_the_text(env):
+    _run(env, _b1_fails)
+    assert _start(env, make_run_prompt_fn=lambda *a: _raise(RuntimeError("provider_unavailable: sk-SECRET")))
+    assert _models(env)["codestral"] == {"errors": 1, "case_errors": {"exp-b1": 1},
+                                         "status": "provider_unavailable: codestral (RuntimeError)"}
+def test_failed_save_ends_the_start_and_failed_read_does_not_reset(env, monkeypatch):
+    with monkeypatch.context() as patch:
+        patch.setattr(sched, "_settings", lambda *a: None)
+        assert _run(env, lambda title: ValueError("x")) == ["t-exp-b1"]
+    _run(env, _b1_fails)
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", lambda *a: _raise(sqlite3.OperationalError("locked")))
+        assert not _start(env)
+    assert _models(env)["codestral"]["case_errors"] == {"exp-b1": 1}
