@@ -30,7 +30,7 @@ def pull_request_body(spec: dict[str, Any]) -> str:
     return (
         f"Fixes #{spec['issue']}\n\n{spec['summary']}\n\n"
         "**Tests:** the changed tests pass with this change and fail without it "
-        "(run on Linux with Python 3.12).\n\n"
+        "(run on Linux).\n\n"
         "**AI use:** an AI coding agent wrote this change, and a second AI model "
         "reviewed it. The account owner is responsible for it and answers questions here.\n"
     )

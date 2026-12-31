@@ -22,6 +22,9 @@ from pathlib import Path
 _TEST_EXTRAS = {"test", "tests", "testing", "dev", "develop"}
 # Optional parts a project's tests need; without them they would only be skipped.
 _PROJECT_EXTRAS = {"openeurollm/oellm-eval": {"eval-base"}}
+# Python 3.<minor>, preferred first. ai-research-graph picks projects by the same list.
+_PYTHON_MINORS = (12, 13, 14, 11, 10)
+_SPECIFIER_RE = re.compile(r"(===|==|!=|<=|>=|~=|<|>)\s*(\d+(?:\.\d+)*)(\.\*)?")
 _TEST_FILE_RE = re.compile(r"(^|/)(test_[^/]*|[^/]*_test)\.py$")
 
 
@@ -63,6 +66,34 @@ def install_arguments(project: Path, repo: str = "") -> list[str]:
     return [*arguments, "pytest"]
 
 
+def _allows(clause: str, python: tuple[int, ...]) -> bool:
+    """Whether *python* satisfies one requires-python clause; an unreadable one allows all."""
+    found = _SPECIFIER_RE.fullmatch(clause.strip())
+    if not found:
+        return True
+    op, version = found.group(1), tuple(map(int, found.group(2).split(".")))
+    if found.group(3) or op == "~=":
+        prefix = version if found.group(3) else version[:-1]
+        same = python[:len(prefix)] == prefix
+        return not same if op == "!=" else same and (op != "~=" or python >= version)
+    size = max(len(python), len(version))
+    have, want = (value + (0,) * (size - len(value)) for value in (python, version))
+    return {"==": have == want, "===": have == want, "!=": have != want, ">=": have >= want,
+            "<=": have <= want, ">": have > want, "<": have < want}[op]
+
+
+def python_version(project: Path) -> str:
+    """The first of our Python versions the project's requires-python allows."""
+    path = project / "pyproject.toml"
+    data = tomllib.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    required = str((data.get("project") or {}).get("requires-python") or "")
+    for minor in _PYTHON_MINORS:
+        # x.y stands for its newest patch release, so ">=3.13.2" allows 3.13.
+        if all(_allows(clause, (3, minor)) or _allows(clause, (3, minor, 99)) for clause in required.split(",")):
+            return f"3.{minor}"
+    sys.exit(f"RESULT: could not check: no Python for requires-python {required!r}")
+
+
 def main(spec_path: str) -> None:
     spec = json.loads(Path(spec_path).read_text(encoding="utf-8"))
     with tempfile.TemporaryDirectory() as tmp:
@@ -83,7 +114,7 @@ def main(spec_path: str) -> None:
         project = project_dir(root, tests[0])
         venv = Path(tmp) / "venv"
         python = str(venv / "bin" / "python")
-        run(["uv", "venv", "-q", "--python", "3.12", str(venv)], project)
+        run(["uv", "venv", "-q", "--python", python_version(project), str(venv)], project)
         run(["uv", "pip", "install", "-q", "--python", python, *install_arguments(project, spec["repo"])], project)
         command = [python, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider",
                    *(str(root / name) for name in tests)]
