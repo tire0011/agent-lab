@@ -23,7 +23,8 @@ def _settings(db_path, record=None):
             return True
     except Exception as exc:  # noqa: BLE001
         logger.warning("prereview probe: settings %s failed: %s", SETTING_KEY, exc)
-        if record is None and isinstance(exc, sqlite3.Error) and "no such table" not in str(exc):
+        if record is None and (isinstance(exc, ValueError)  # #1403: corrupt JSON is unreadable, not missing
+                               or isinstance(exc, sqlite3.Error) and "no such table" not in str(exc)):
             raise  # #1400: an unreadable record is not a missing one; starting over drops the counts
     return None
 def _run_guarded(*, db_path, repo_root, record, make_run_prompt_fn):

@@ -176,3 +176,15 @@ def test_failed_save_ends_the_start_and_failed_read_does_not_reset(env, monkeypa
         patch.setattr(sqlite3, "connect", lambda *a: _raise(sqlite3.OperationalError("locked")))
         assert not _start(env)
     assert _models(env)["codestral"]["case_errors"] == {"exp-b1": 1}
+def test_corrupt_stored_json_is_reraised_and_not_treated_as_missing(env, tmp_path):
+    """#1403: json.loads raises ValueError, not sqlite3.Error; the record must not look missing."""
+    with sqlite3.connect(env["db"]) as conn:
+        conn.execute("INSERT INTO service_settings (key, value, updated_at) VALUES (?, ?, ?)",
+                     (sched.SETTING_KEY, "{corrupt", "2026-01-01T00:00:00+00:00"))
+    with pytest.raises(ValueError):
+        sched._settings(env["db"])
+    assert not _start(env)  # starting over would overwrite the record and drop case_errors
+    with sqlite3.connect(env["db"]) as conn:
+        assert conn.execute("SELECT value FROM service_settings WHERE key = ?",
+                            (sched.SETTING_KEY,)).fetchone()[0] == "{corrupt"
+    assert sched._settings(str(tmp_path / "fresh.db")) is None  # a missing table is still missing
