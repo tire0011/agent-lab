@@ -10,16 +10,26 @@ from modules.function_fill_probe_scheduler import CASES as FF_CASES, SETTING_KEY
 from modules.prereview_probe_scheduler import MODELS, SETTING_KEY as PR_KEY
 
 
+def _missing_table(exc):
+    """True when the DB is valid but empty (no such table yet); other errors mean unreadable."""
+    return isinstance(exc, sqlite3.OperationalError) and "no such table" in str(exc)
+
+
 def _setting_raw(conn, key):
     try:
         row = conn.execute("SELECT value FROM service_settings WHERE key = ?", (key,)).fetchone()
         return str(row[0]) if row else None
-    except sqlite3.Error:
-        return None
+    except sqlite3.Error as exc:
+        if _missing_table(exc):
+            return None
+        raise
 
 
 def _prereview(conn):
-    raw = _setting_raw(conn, PR_KEY)
+    try:
+        raw = _setting_raw(conn, PR_KEY)
+    except sqlite3.Error:
+        return {"state": "unreadable"}
     if raw is None:
         return {"state": "not_started"}
     try:
@@ -40,18 +50,25 @@ def _prereview(conn):
     except (ValueError, AttributeError, RecursionError):
         return {"state": "unreadable"}
     statuses = [e["status"] for e in entries.values()]
+    # A stored record means the probe started (the scheduler writes it only after
+    # loading cases), so without model statuses it is in progress, not not_started (#1397).
     state = ("finished" if all(s == "done" or s.startswith("provider_unavailable") for s in statuses)
-             else "partial" if any(statuses) else "not_started")
+             else "partial")
     return {"state": state, "finished_at": record.get("finished_at"),
             "cases": len(cases), "models": entries,
             "summary_markdown": record.get("summary_markdown")}
 
 
 def _function_fill(conn):
-    summary = _setting_raw(conn, FF_KEY)
+    try:
+        summary = _setting_raw(conn, FF_KEY)
+    except sqlite3.Error:
+        return {"state": "unreadable"}
     try:
         rows = conn.execute('SELECT module, function, "commit", outcome FROM local_function_fills ORDER BY id').fetchall()
-    except sqlite3.Error:
+    except sqlite3.Error as exc:
+        if not _missing_table(exc):
+            return {"state": "unreadable"}
         rows = []
     keys = {(c["module"], c["function"], c["commit"]) for c in FF_CASES}
     seen = {(r[0], r[1], r[2]): r[3] for r in rows if (r[0], r[1], r[2]) in keys}
