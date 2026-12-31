@@ -1,5 +1,5 @@
 """#1313: prereview probe scheduler tests; fake run_prompt, temporary database, no network."""
-import json, sqlite3
+import json, sqlite3, threading
 from types import SimpleNamespace
 import pytest
 from modules import prereview_probe_scheduler as sched
@@ -94,3 +94,25 @@ def test_off_switch_and_already_done_start_nothing(env, monkeypatch):
         "models": {m: {"status": "done", "errors": 0} for m in sched.MODELS},
         "finished_at": "2026-01-01T00:00:00+00:00"})
     assert not _start(env, make_run_prompt_fn=_ok_factory([]))
+
+def test_the_tick_waits_for_a_running_probe(env):
+    """#1399: the tick is a oneshot process; exiting early would kill the probe thread."""
+    import nexus_tick
+    release = threading.Event()
+    def factory(via, mailbox_dir, model_id):
+        def ask(kind, payload):
+            release.wait(30)
+            return SimpleNamespace(host=f"free:{model_id}", answer="NONE", seconds=1.0)
+        return ask
+    assert sched.maybe_start_probe(env["db"], repo_root="/tmp", load_cases_fn=env["load"],
+                                   make_run_prompt_fn=factory)
+    waiter = threading.Thread(target=nexus_tick._wait_for_experiments, daemon=True)
+    waiter.start()
+    try:
+        waiter.join(1)
+        assert waiter.is_alive()
+    finally:
+        release.set()
+    waiter.join(30)
+    assert not waiter.is_alive()
+    sched._probe_thread.join(30)

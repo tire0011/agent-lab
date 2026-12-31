@@ -3,6 +3,7 @@ import json, logging, os, sqlite3, threading, time
 from datetime import datetime, timezone; from pathlib import Path
 logger = logging.getLogger(__name__)
 ENV_ENABLED, SETTING_KEY = "NEXUS_PREREVIEW_PROBE_AUTO", "prereview_probe_last"
+THREAD_NAME = "nexus-prereview-probe"  # nexus_tick waits for this thread before it exits
 MODELS = ("codestral", "mistral-small", "gemini-3.5-flash-lite")
 CASE_LIMIT, MAX_CASES_PER_START = 15, 6
 _probe_thread = None
@@ -134,7 +135,7 @@ def maybe_start_probe(db_path, *, repo_root=None, make_run_prompt_fn=None, load_
             kwargs={"db_path": db_path,
                     "repo_root": repo_root or str(Path(__file__).resolve().parent.parent),
                     "record": last, "make_run_prompt_fn": make_run_prompt_fn},
-            daemon=True, name="nexus-prereview-probe")
+            daemon=True, name=THREAD_NAME)
         _probe_thread.start()
         return True
     except Exception as exc:  # noqa: BLE001 - never fails the initiative tick

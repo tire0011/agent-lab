@@ -167,6 +167,27 @@ class SchedulerTests(unittest.TestCase):
         self.assertTrue(local_draft._draft_lock.acquire(blocking=False))
         local_draft._draft_lock.release()
 
+    def test_the_tick_waits_for_a_running_probe(self):
+        """#1399: the tick is a oneshot process; exiting early would kill the probe thread."""
+        import nexus_tick
+        self._gguf("a.gguf")
+        release = threading.Event()
+
+        def blocking_probe(models, *, db_path, **kwargs):
+            release.wait(30)
+            return []
+
+        self.assertTrue(self._start(run_probe=blocking_probe))
+        waiter = threading.Thread(target=nexus_tick._wait_for_experiments, daemon=True)
+        waiter.start()
+        try:
+            waiter.join(1)
+            self.assertTrue(waiter.is_alive())
+        finally:
+            release.set()
+        waiter.join(30)
+        self.assertFalse(waiter.is_alive())
+
     def test_run_probe_raising_is_recorded_and_nothing_propagates(self):
         self._gguf("a.gguf")
         calls = []
