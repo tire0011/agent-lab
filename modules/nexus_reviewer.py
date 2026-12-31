@@ -223,7 +223,7 @@ class NexusReviewer:
             "mistral": lambda prompt, root: _run_mistral(prompt, root, self.db_path),
             "azure": lambda prompt, root: _run_azure(prompt, root, self.db_path),
             # #1284: the shadow reviewer, never part of REVIEWERS' turn-taking.
-            SHADOW_REVIEWER: lambda prompt, _root, db=self.db_path: _run_mistral_nano(prompt, db),
+            SHADOW_REVIEWER: lambda prompt, root: _run_mistral_nano(prompt, root, self.db_path),
         }
         with self._connect() as conn:
             conn.execute(
@@ -266,9 +266,10 @@ class NexusReviewer:
                     JOIN github_experiment_links other ON other.experiment_id = r.experiment_id
                     JOIN github_experiment_links mine ON mine.issue_number = other.issue_number
                     WHERE mine.experiment_id = ? AND r.experiment_id != ? AND r.verdict = ?
+                    AND r.reviewer != ?
                     ORDER BY r.id {order} LIMIT 1
                     """.format(order="ASC" if first else "DESC"),
-                    (experiment_id, experiment_id, VERDICT_BLOCK),
+                    (experiment_id, experiment_id, VERDICT_BLOCK, SHADOW_REVIEWER),
                 ).fetchone()
         except sqlite3.Error:
             return None
@@ -348,13 +349,18 @@ class NexusReviewer:
             model_written_tests=model_written_tests,
             earlier_findings=first[1] if first is not None else "", follow_up=follow_up)
         if shadow is not None:
-            with self._connect() as conn:
-                conn.execute(
-                    "INSERT INTO nexus_pr_reviews (experiment_id, reviewer, verdict, summary, created_at) "
-                    "VALUES (?, ?, ?, ?, ?)",
-                    (experiment_id, shadow.reviewer, shadow.verdict, shadow.summary,
-                     datetime.now(timezone.utc).isoformat()),
-                )
+            try:
+                with self._connect() as conn:
+                    conn.execute(
+                        "INSERT INTO nexus_pr_reviews (experiment_id, reviewer, verdict, summary, created_at) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        (experiment_id, shadow.reviewer, shadow.verdict, shadow.summary,
+                         datetime.now(timezone.utc).isoformat()),
+                    )
+            except sqlite3.Error as exc:
+                # The shadow row is measurement data only; a failed write must
+                # never change the primary verdict or break the merge (#1284).
+                logger.warning("shadow review: could not store the row: %s", exc)
         return result
 
     def _shadow_review(self, *, goal: str, diff: str, worktree_path: str,

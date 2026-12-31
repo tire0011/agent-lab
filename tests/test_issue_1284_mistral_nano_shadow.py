@@ -78,6 +78,108 @@ class ShadowReviewTests(unittest.TestCase):
                                  base_sha="").reviewer for _ in REVIEWERS]
         self.assertEqual(names, list(REVIEWERS))  # the shadow never takes a turn
 
+    def test_production_runner_passes_worktree_and_db_path_to_the_nano_call(self):
+        """Review fix 1: the default runner must bind (prompt, worktree_path, db_path),
+        so audit_run records tokens and cost instead of writing no runs row."""
+        import modules.nexus_reviewer as nr
+        calls = []
+
+        def fake_nano(prompt, worktree_path, db_path=None, **kw):
+            calls.append((worktree_path, db_path))
+            return APPROVE
+
+        with mock.patch.object(nr, "_run_mistral_nano", fake_nano), \
+                mock.patch.object(nr, "_run_claude", lambda p, r, db=None: APPROVE), \
+                mock.patch.object(nr, "_run_codex", lambda p, r, db=None: APPROVE), \
+                mock.patch.object(nr, "_run_mistral", lambda p, r, db=None: APPROVE), \
+                mock.patch.object(nr, "_run_azure", lambda p, r, db=None: APPROVE):
+            reviewer = NexusReviewer(db_path=self.db)  # production runners, none injected
+            reviewer.review(experiment_id="e", goal="g", worktree_path="/wt", base_sha="")
+        self.assertEqual(calls, [("/wt", self.db)])
+
+    def _link(self, issue, experiment_id):
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("CREATE TABLE IF NOT EXISTS github_experiment_links "
+                         "(issue_number INTEGER, experiment_id TEXT)")
+            conn.execute("INSERT INTO github_experiment_links VALUES (?, ?)", (issue, experiment_id))
+
+    def _insert_review(self, experiment_id, reviewer, verdict, summary):
+        with sqlite3.connect(self.db) as conn:
+            conn.execute(
+                "INSERT INTO nexus_pr_reviews (experiment_id, reviewer, verdict, summary, created_at) "
+                "VALUES (?, ?, ?, ?, ?)", (experiment_id, reviewer, verdict, summary, "2026-01-01"))
+
+    def test_earlier_block_ignores_shadow_rows_when_the_shadow_is_newest(self):
+        """Review fix 2a: latest block must find the primary block even when a
+        shadow block row is newer (LIMIT 1 used to pick the shadow row -> None)."""
+        reviewer = NexusReviewer(db_path=self.db, runners={})
+        self._link(511, "old")
+        self._link(511, "new")
+        self._insert_review("old", "azure", "block", "real primary findings")
+        self._insert_review("old", SHADOW_REVIEWER, "block", "shadow findings")
+        self.assertEqual(reviewer._earlier_block("new"), ("azure", "real primary findings"))
+
+    def test_earlier_block_ignores_shadow_rows_when_the_shadow_is_oldest(self):
+        """Review fix 2b: first block must skip a shadow row that is the oldest
+        block row (ASC LIMIT 1 used to pick it -> None, losing the follow-up)."""
+        reviewer = NexusReviewer(db_path=self.db, runners={})
+        self._link(511, "old")
+        self._link(511, "new")
+        self._insert_review("old", SHADOW_REVIEWER, "block", "shadow findings")
+        self._insert_review("old", "azure", "block", "real primary findings")
+        self.assertEqual(reviewer._earlier_block("new", first=True), ("azure", "real primary findings"))
+
+    def test_shadow_insert_failure_keeps_the_primary_verdict(self):
+        """Review fix 3: a sqlite error on the shadow-row INSERT must not escape
+        review() and turn a primary BLOCK into no_verdict at the caller."""
+        block = json.dumps({"verdict": "block", "summary": "s", "problems": ["p"]})
+        reviewer = NexusReviewer(db_path=self.db, runners={
+            "azure": lambda p, r: block, SHADOW_REVIEWER: lambda p, r: APPROVE})
+        real_connect = reviewer._connect
+
+        class FailShadowInsert:
+            def __init__(self, conn):
+                self._conn = conn
+
+            def execute(self, sql, params=()):
+                if sql.strip().upper().startswith("INSERT") and SHADOW_REVIEWER in params:
+                    raise sqlite3.OperationalError("database is locked")
+                return self._conn.execute(sql, params)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, *args):
+                if exc_type is None:
+                    self._conn.commit()
+                else:
+                    self._conn.rollback()
+                self._conn.close()
+
+        with mock.patch.object(reviewer, "_connect", lambda: FailShadowInsert(real_connect())):
+            result = reviewer.review(experiment_id="e", goal="g", worktree_path=".", base_sha="")
+        self.assertTrue(result.blocks)  # the primary BLOCK survives
+        self.assertEqual(result.reviewer, "azure")
+        self.assertEqual(self._rows(), [("azure", "block")])  # primary row persisted, shadow missing
+
+    def test_repeated_runs_with_shadow_rows_stay_consistent(self):
+        """Running review() twice: shadow rows accumulate but never disturb
+        rotation or _earlier_block; a retry still sees the primary block."""
+        block = json.dumps({"verdict": "block", "summary": "s", "problems": ["p"]})
+        reviewer = NexusReviewer(db_path=self.db, runners={
+            "azure": lambda p, r: block, SHADOW_REVIEWER: lambda p, r: APPROVE})
+        self._link(511, "e1")
+        self._link(511, "e2")
+        reviewer.review(experiment_id="e1", goal="g", worktree_path=".", base_sha="")
+        reviewer.review(experiment_id="e1", goal="g", worktree_path=".", base_sha="")
+        rows = self._rows()
+        self.assertEqual(len(rows), 4)  # 2 primary + 2 shadow, none lost
+        self.assertEqual([r for r in rows if r[0] == SHADOW_REVIEWER],
+                         [(SHADOW_REVIEWER, "approve")] * 2)
+        earlier = reviewer._earlier_block("e2")
+        self.assertIsNotNone(earlier)
+        self.assertEqual(earlier[0], "azure")  # the primary blocker, not a shadow row
+
 
 class NanoRunnerTests(unittest.TestCase):
     def setUp(self):
