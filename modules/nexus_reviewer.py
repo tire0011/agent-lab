@@ -19,7 +19,7 @@ import sqlite3
 import subprocess
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Callable
+from typing import Any, Callable
 
 from modules.nexus_planner import _json_object
 from modules.run_store import DEFAULT_DB_PATH
@@ -222,6 +222,8 @@ class NexusReviewer:
             "codex": lambda prompt, root: _run_codex(prompt, root, self.db_path),
             "mistral": lambda prompt, root: _run_mistral(prompt, root, self.db_path),
             "azure": lambda prompt, root: _run_azure(prompt, root, self.db_path),
+            # #1284: the shadow reviewer, never part of REVIEWERS' turn-taking.
+            SHADOW_REVIEWER: lambda prompt, _root, db=self.db_path: _run_mistral_nano(prompt, db),
         }
         with self._connect() as conn:
             conn.execute(
@@ -239,11 +241,16 @@ class NexusReviewer:
         return sqlite3.connect(self.db_path, timeout=30)
 
     def _order(self) -> list[str]:
-        """All reviewers, starting with the one after the last that reviewed."""
+        """All reviewers, starting with the one after the last that reviewed.
+
+        Shadow rows (#1284) are skipped: they never take a turn, so they must
+        not push the rotation back to its start on every review.
+        """
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT reviewer FROM nexus_pr_reviews WHERE verdict != 'unreviewed' "
-                "ORDER BY id DESC LIMIT 1"
+                "AND reviewer != ? ORDER BY id DESC LIMIT 1",
+                (SHADOW_REVIEWER,),
             ).fetchone()
         start = (REVIEWERS.index(row[0]) + 1) % len(REVIEWERS) if row and row[0] in REVIEWERS else 0
         return [REVIEWERS[(start + i) % len(REVIEWERS)] for i in range(len(REVIEWERS))]
@@ -268,12 +275,17 @@ class NexusReviewer:
         return (str(row[0]), str(row[1])) if row and row[0] in REVIEWERS else None
 
     def latest_blocking_review(self, experiment_id: str) -> tuple[str, str] | None:
-        """Return the persisted findings before the adoption reason's clipping."""
+        """Return the persisted findings before the adoption reason's clipping.
+
+        Shadow rows (#1284) never block, so they are never the findings a
+        retry has to fix.
+        """
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT reviewer, summary FROM nexus_pr_reviews "
-                "WHERE experiment_id = ? AND verdict = ? ORDER BY id DESC LIMIT 1",
-                (experiment_id, VERDICT_BLOCK),
+                "WHERE experiment_id = ? AND verdict = ? AND reviewer != ? "
+                "ORDER BY id DESC LIMIT 1",
+                (experiment_id, VERDICT_BLOCK, SHADOW_REVIEWER),
             ).fetchone()
         return (str(row[0]), str(row[1])) if row else None
 
@@ -331,7 +343,47 @@ class NexusReviewer:
                 (experiment_id, result.reviewer, result.verdict, result.summary,
                  datetime.now(timezone.utc).isoformat()),
             )
+        shadow = self._shadow_review(
+            goal=goal, diff=diff, worktree_path=worktree_path, gate_findings=gate_findings,
+            model_written_tests=model_written_tests,
+            earlier_findings=first[1] if first is not None else "", follow_up=follow_up)
+        if shadow is not None:
+            with self._connect() as conn:
+                conn.execute(
+                    "INSERT INTO nexus_pr_reviews (experiment_id, reviewer, verdict, summary, created_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (experiment_id, shadow.reviewer, shadow.verdict, shadow.summary,
+                     datetime.now(timezone.utc).isoformat()),
+                )
         return result
+
+    def _shadow_review(self, *, goal: str, diff: str, worktree_path: str,
+                       gate_findings: str, model_written_tests: str,
+                       earlier_findings: str = "", follow_up: bool = False) -> ReviewResult | None:
+        """The #1284 shadow pass: Mistral 5 Nano answers the same prompt next to
+        the primary reviewer. Its verdict is stored for the cost/agreement
+        measurement but never blocks and never replaces the primary verdict - a
+        broken or missing shadow run is logged and skipped, never a merge error."""
+        if os.environ.get(SHADOW_ENV, "").strip().lower() == "off":
+            return None
+        runner = self._runners.get(SHADOW_REVIEWER)
+        if runner is None:
+            return None
+        prompt = review_prompt(goal, diff, can_read_files=False, gate_findings=gate_findings,
+                               earlier_findings=earlier_findings,
+                               model_written_tests=model_written_tests)
+        try:
+            raw = runner(prompt, worktree_path)
+            parsed = parse_review(raw)
+            if parsed is None:
+                raise ValueError(f"no usable verdict: {(raw or '')[:200]!r}")
+            # The same convergence rules as the primary run of this attempt.
+            verdict, summary, deferred = converge(
+                *parsed, parse_problems(raw, "unfixed" if follow_up else "bug"), follow_up)
+            return ReviewResult(SHADOW_REVIEWER, verdict, summary, deferred)
+        except Exception as exc:  # noqa: BLE001 - the shadow must never break the merge
+            logger.warning("shadow review: %s could not review: %s", SHADOW_REVIEWER, exc)
+            return None
 
 
 def default_reviewer(db_path: str = DEFAULT_DB_PATH) -> NexusReviewer | None:
@@ -395,6 +447,52 @@ def _run_mistral(prompt: str, worktree_path: str, db_path: str | None = None,
     if not result.success:
         raise RuntimeError(result.error or "mistral review failed")
     return result.final_message or ""
+
+
+#: Mistral 5 Nano on La Plateforme (#1284): the shadow reviewer next to Azure.
+SHADOW_MODEL_ID = "mistral-5-nano"
+#: Row label of the shadow reviewer in ``nexus_pr_reviews``: never in
+#: :data:`REVIEWERS`, so it never takes a turn and never blocks a merge.
+SHADOW_REVIEWER = "mistral-5-nano"
+#: ``NEXUS_SHADOW_REVIEW=off`` turns the shadow pass off (#1284).
+SHADOW_ENV = "NEXUS_SHADOW_REVIEW"
+
+
+def _run_mistral_nano(prompt: str, worktree_path: str, db_path: str | None = None,
+                      *, phase: str = "review", max_tokens: int = 3000,
+                      transport: Any = None) -> str:
+    """Ask Mistral 5 Nano through the registry, audited with its token cost.
+
+    Pay-per-token on La Plateforme, so unlike the Vibe-run ``mistral`` reviewer
+    this run must land in ``runs`` with usage; the built-in ``mistral-5-nano``
+    price row (#1284) makes the audit's ``estimated_cost`` real. Raises when
+    the model is unavailable or answers nothing, like every other runner.
+    *transport* overrides the HTTP call (tests).
+    """
+    import time
+
+    from modules import model_registry
+    from modules.worker_audit import audit_run
+
+    started = time.monotonic()
+    with audit_run(db_path, "mistral", phase, prompt) as audit:
+        # Off until the owner sets MISTRAL_API_KEY: an unavailable spec raises,
+        # the shadow pass skips it, and no rotation position is lost.
+        spec = next((m for m in model_registry.load_models()
+                     if m.id == SHADOW_MODEL_ID and m.available), None)
+        if spec is None:
+            raise RuntimeError(f"registry model {SHADOW_MODEL_ID} unavailable")
+        result = model_registry.chat(spec, prompt, max_tokens=max_tokens, transport=transport)
+        raw = result.usage or {}
+        usage = {target: raw[key] for key, target in (
+            ("prompt_tokens", "input_tokens"), ("completion_tokens", "output_tokens"),
+        ) if type(raw.get(key)) is int}
+        error = None if result.success else (result.error or "mistral-5-nano failed")
+        audit.finish(model=spec.model, success=result.success, error=error, usage=usage,
+                     runtime_ms=round((time.monotonic() - started) * 1000))
+        if not result.success:
+            raise RuntimeError(error)
+        return result.content[:4000]
 
 
 # 3000, not 1500: 2026-11-25 a follow-up review answer did not fit (#834).

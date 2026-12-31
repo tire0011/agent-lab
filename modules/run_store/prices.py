@@ -62,6 +62,11 @@ DEFAULT_MODEL_PRICES: tuple[tuple[str, str, float, float, str, str, str], ...] =
      "builtin: La Plateforme free tier (config/models.json cost=free)"),
     ("mistral", "mistral-small-latest", 0.00, 0.00, "USD", "2026-01-01T00:00:00Z",
      "builtin: La Plateforme free tier (config/models.json cost=free)"),
+    # Mistral 5 Nano on La Plateforme (#1284): public preview list price,
+    # pay-per-token, unlike the free-tier rows above. Valid from the preview
+    # date, so runs before it stay unpriced rather than retroactively costed.
+    ("mistral", "mistral-5-nano", 0.105, 0.30, "USD", "2026-12-17T00:00:00Z",
+     "builtin: La Plateforme mistral-5-nano public preview list price"),
 )
 
 
