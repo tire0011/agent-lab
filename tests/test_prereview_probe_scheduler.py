@@ -2,7 +2,8 @@
 import json, sqlite3, threading
 from types import SimpleNamespace
 import pytest
-from modules import prereview_probe_scheduler as sched
+from modules import prereview_probe_scheduler as sched, prereview_replay as prereview
+from modules.idle_probe_status import idle_probe_status
 from modules.run_store import init_db
 from scripts.local_prereview_replay import ReplayCase
 @pytest.fixture
@@ -12,7 +13,7 @@ def env(tmp_path, monkeypatch):
                         lambda repo, base, branch: "diff --git a/m.py b/m.py\n+B = 1\n")
     db = str(tmp_path / "agent.db")
     init_db(db).close()
-    mk = lambda eid, b: ReplayCase(experiment_id=eid, issue="1", title="t", branch="experiment/b1",
+    mk = lambda eid, b: ReplayCase(experiment_id=eid, issue="1", title=f"t-{eid}", branch="experiment/b1",
                                    base="abc123", reason="r", blocked=b)
     cases = [mk("exp-b1", True), mk("exp-c1", False)]
     return {"db": db, "cases": cases,
@@ -67,7 +68,6 @@ def test_missing_key_stores_provider_unavailable_and_moves_on(env):
     assert _start(env, make_run_prompt_fn=factory)
     last = sched._settings(env["db"])
     assert last["models"]["codestral"]["status"].startswith("provider_unavailable")
-    assert "MISTRAL_API_KEY" in last["models"]["codestral"]["status"]
     assert last["models"]["mistral-small"]["status"] == "done"
     assert len(log) == 2
 def test_429_ends_the_start_and_leaves_the_case_unfinished(env):
@@ -116,3 +116,63 @@ def test_the_tick_waits_for_a_running_probe(env):
     waiter.join(30)
     assert not waiter.is_alive()
     sched._probe_thread.join(30)
+def _run(env, fail, starts=1):  # returns the codestral calls; fail(title) gives the exception to raise
+    log = []
+    def factory(via, mailbox_dir, model_id):
+        def ask(kind, payload):
+            title = next(c.title for c in env["cases"] if c.title in payload["prompt"])
+            if model_id == "codestral":
+                log.append(title)
+                if exc := fail(title):
+                    raise exc
+            return SimpleNamespace(answer="NONE")
+        return ask
+    assert all([_start(env, make_run_prompt_fn=factory) for _ in range(starts)])
+    return log
+_b1_fails = lambda title: ValueError("sk-SECRET") if title == "t-exp-b1" else None
+def _models(env):
+    assert "sk-SECRET" not in json.dumps(record := sched._settings(env["db"]))
+    return record["models"]
+def _raise(exc):
+    raise exc
+def test_failing_case_is_given_up_and_the_next_model_runs(env, monkeypatch):
+    monkeypatch.setattr(sched, "MAX_CASES_PER_START", 1)
+    assert _run(env, _b1_fails, 2) == ["t-exp-b1"] * 2
+    shown = idle_probe_status(env["db"])["prereview"]
+    assert shown["models"]["codestral"] == {"status": "partial", "errors": 2} and "case_errors" not in str(shown)
+    assert _run(env, _b1_fails, 3) == ["t-exp-b1", "t-exp-c1"]  # given up: costs no place
+    assert _models(env) == {"codestral": {"status": "done", "errors": 3, "case_errors": {"exp-b1": 3}},
+                            "mistral-small": {"status": "partial", "errors": 0}}
+def test_every_case_failing_ends_as_provider_unavailable(env):
+    assert len(_run(env, lambda title: ValueError("sk-SECRET"), 4)) == 6
+    assert _models(env)["codestral"]["status"] == "provider_unavailable: every case failed (ValueError)"
+    assert _models(env)["mistral-small"]["status"] == "done"
+def test_rate_limits_give_nothing_up_and_a_record_without_case_errors_resumes(env):
+    _run(env, lambda title: RuntimeError("rate_limited"), 5)
+    assert _models(env) == {"codestral": {"status": "partial", "errors": 5}}  # the old record shape
+    _run(env, lambda title: None)
+    assert _models(env) == {"codestral": {"status": "done", "errors": 5}}
+def test_case_that_fails_twice_then_works_is_finished(env):
+    assert len(_run(env, _b1_fails, 2) + _run(env, lambda title: None)) == 4
+    assert _models(env)["codestral"] == {"status": "done", "errors": 2, "case_errors": {"exp-b1": 2}}
+@pytest.mark.parametrize("step", ["append_case", "summary_markdown"])
+def test_interrupted_batches_keep_the_attempt_limit(env, monkeypatch, step):
+    with monkeypatch.context() as patch:
+        patch.setattr(prereview, step, lambda *a: _raise(OSError("disk")))
+        assert _run(env, _b1_fails, 4).count("t-exp-b1") == 3
+    _run(env, _b1_fails)
+    assert _models(env)["codestral"] == {"status": "done", "errors": 3, "case_errors": {"exp-b1": 3}}
+def test_factory_failure_keeps_the_counts_and_hides_the_text(env):
+    _run(env, _b1_fails)
+    assert _start(env, make_run_prompt_fn=lambda *a: _raise(RuntimeError("provider_unavailable: sk-SECRET")))
+    assert _models(env)["codestral"] == {"errors": 1, "case_errors": {"exp-b1": 1},
+                                         "status": "provider_unavailable: codestral (RuntimeError)"}
+def test_failed_save_ends_the_start_and_failed_read_does_not_reset(env, monkeypatch):
+    with monkeypatch.context() as patch:
+        patch.setattr(sched, "_settings", lambda *a: None)
+        assert _run(env, lambda title: ValueError("x")) == ["t-exp-b1"]
+    _run(env, _b1_fails)
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", lambda *a: _raise(sqlite3.OperationalError("locked")))
+        assert not _start(env)
+    assert _models(env)["codestral"]["case_errors"] == {"exp-b1": 1}
