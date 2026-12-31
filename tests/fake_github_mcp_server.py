@@ -67,5 +67,11 @@ def list_commits(owner: str, repo: str, perPage: int = 30) -> list[dict[str, Any
     return [{"sha": "abc1234def", "commit": {"message": "Initial commit"}}]
 
 
+@server.tool()
+def merge_pull_request(owner: str, repo: str, pullNumber: int) -> dict[str, Any]:
+    """Merge a pull request."""
+    return {"merged": True}
+
+
 if __name__ == "__main__":
     server.run("stdio")

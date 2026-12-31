@@ -11,6 +11,7 @@ agents_module = ModuleType("agents")
 agents_module.__path__ = []
 agents_mcp_module = ModuleType("agents.mcp")
 agents_mcp_module.MCPServerStdio = object
+agents_mcp_module.create_static_tool_filter = lambda **kwargs: kwargs
 
 with patch.dict(
     sys.modules,
@@ -102,6 +103,7 @@ class BuildGitHubServerTests(unittest.TestCase):
         self.assertEqual(kwargs["params"]["args"], ["stdio"])
         self.assertEqual(kwargs["params"]["env"]["GITHUB_PERSONAL_ACCESS_TOKEN"], "tok")
         self.assertTrue(kwargs["cache_tools_list"])
+        self.assertEqual(kwargs["tool_filter"], {"blocked_tool_names": ["merge_pull_request"]})
 
 
 if __name__ == "__main__":

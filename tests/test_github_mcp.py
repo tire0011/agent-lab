@@ -171,6 +171,15 @@ class RegistryOperationTests(unittest.TestCase):
         )
         self.assertFalse(result.success)
 
+    def test_a_pull_request_is_never_merged_through_the_general_access(self):
+        # #1392 (2026-12-31): the controller merged it before its own review.
+        result = self.registry.execute("github_mcp_call", {
+            "tool": " merge_pull_request ", "arguments": {"owner": "o", "repo": "r", "pullNumber": 1}})
+        self.assertFalse(result.success)
+        self.assertIn("only after its own review", result.error_summary)
+        listed = self.registry.execute("github_mcp_tools", {}).output_lines
+        self.assertFalse([line for line in listed if line.startswith("merge_pull_request")])
+
     def test_github_mcp_call_rejects_non_object_arguments(self):
         with self.assertRaises(OperationValidationError):
             self.registry.execute("github_mcp_call", {"tool": "list_issues", "arguments": "[1]"})
