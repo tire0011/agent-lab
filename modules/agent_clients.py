@@ -8,10 +8,10 @@ import shlex
 
 from openai import AsyncOpenAI
 
-from agents.mcp import MCPServerStdio
+from agents.mcp import MCPServerStdio, create_static_tool_filter
 
 from modules.env import get_required_env
-from modules.github_mcp import SERVER_NAME as GITHUB_SERVER_NAME, GitHubMcpConfig
+from modules.github_mcp import BLOCKED_TOOLS, SERVER_NAME as GITHUB_SERVER_NAME, GitHubMcpConfig
 
 
 def build_openai_client() -> AsyncOpenAI:
@@ -51,4 +51,5 @@ def build_github_server(config: GitHubMcpConfig | None = None) -> MCPServerStdio
         params=config.stdio_params(),
         cache_tools_list=True,
         client_session_timeout_seconds=config.timeout_seconds,
+        tool_filter=create_static_tool_filter(blocked_tool_names=list(BLOCKED_TOOLS)),
     )

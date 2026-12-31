@@ -37,6 +37,8 @@ DEFAULT_REPOSITORY = "tire0011/agent-lab"
 DEFAULT_TIMEOUT_SECONDS = 60.0
 TOKEN_ENV_NAMES = ("GITHUB_PERSONAL_ACCESS_TOKEN", "GITHUB_TOKEN", "GH_TOKEN")
 SERVER_NAME = "github"
+# Nexus merged #1392 with this tool, past its own review (owner 2026-12-31).
+BLOCKED_TOOLS = ("merge_pull_request",)
 
 T = TypeVar("T")
 
@@ -163,12 +165,16 @@ class GitHubMcpSession:
             page = await self._session.list_tools(
                 params=PaginatedRequestParams(cursor=cursor) if cursor else None
             )
-            tools.extend(page.tools)
+            tools.extend(tool for tool in page.tools if tool.name not in BLOCKED_TOOLS)
             cursor = getattr(page, "next_cursor", None)
             if not cursor:
                 return tools
 
     async def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> GitHubMcpToolResult:
+        if name in BLOCKED_TOOLS:
+            return GitHubMcpToolResult(name, True, (
+                f"{name} is blocked: Nexus merges a pull request only after its own review "
+                "of the experiment. Leave the pull request open."))
         result = await self._session.call_tool(
             name,
             arguments or {},
