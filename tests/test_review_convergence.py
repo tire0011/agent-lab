@@ -116,19 +116,66 @@ class ReviewerTests(unittest.TestCase):
 
 
 class FollowUpTests(unittest.TestCase):
-    def test_deferred_findings_open_a_follow_up_and_an_owner_question(self):
+    def _run(self, deferred, issue_title, **tracking):
         from modules.experiment_adoption_parts import github_pr
 
-        tracking = mock.Mock()
-        tracking.open_issue.return_value = {"number": 900}
-        tracking.open_need_issue.return_value = {"number": 901}
-        holder = SimpleNamespace(github_work_tracking=tracking)
-        result = ReviewResult("codex", "approve", "s", [("edge_case", "rare"), ("elsewhere", "mailbox client")])
-        github_pr.GitHubPrMixin._open_review_follow_ups(holder, SimpleNamespace(issue_number=797, pr_number=12), result, None)
+        holder = github_pr.GitHubPrMixin()
+        holder.github_work_tracking = mock.Mock(**tracking)
+        holder.github_work_tracking.get_issue.return_value = {"title": issue_title}
+        result = ReviewResult("codex", "approve", "s", deferred)
+        holder._open_review_follow_ups(
+            SimpleNamespace(issue_number=797, pr_number=12), result, None)
+        return holder.github_work_tracking
+
+    def test_a_normal_source_opens_a_follow_up_as_today(self):
+        tracking = self._run([("edge_case", "rare")], "Add the bounded wait")
         title, body = tracking.open_issue.call_args[0]
         self.assertIn("#797", title)
         self.assertIn("- rare", body)
+        self.assertEqual(tracking.comment.call_count, 0)
+
+    def test_findings_only_off_a_follow_up_are_recorded_in_one_comment(self):
+        tracking = self._run([("edge_case", "rare"), ("follow_up", "a 5000-digit value is slow")],
+                             "Review follow-up for #1348")
+        self.assertEqual(tracking.open_issue.call_count, 0)
+        self.assertEqual(tracking.comment.call_count, 1)
+        self.assertEqual(tracking.comment.call_args[0][0], 797)
+        body = tracking.comment.call_args[0][1]
+        self.assertIn("codex", body)
+        self.assertIn("PR #12", body)
+        for text in ("- [edge_case] rare", "- [follow_up] a 5000-digit value is slow"):
+            self.assertIn(text, body)
+        self.assertIn("not scheduled", body)
+
+    def test_a_bug_on_a_follow_up_still_opens_an_issue_the_edge_case_is_recorded(self):
+        tracking = self._run([("bug", "missing lock"), ("edge_case", "rare")],
+                             "Review follow-up for #1348")
+        _title, body = tracking.open_issue.call_args[0]
+        self.assertIn("- missing lock", body)
+        self.assertNotIn("rare", body)
+        self.assertIn("[edge_case] rare", tracking.comment.call_args[0][1])
+
+    def test_elsewhere_on_a_follow_up_still_asks_the_owner(self):
+        tracking = self._run([("elsewhere", "mailbox client")], "Review follow-up for #1348")
         self.assertIn("mailbox client", tracking.open_need_issue.call_args[0][1])
+        self.assertEqual(tracking.comment.call_count, 0)
+
+    def test_a_failing_get_issue_or_comment_still_opens_the_follow_up(self):
+        for kwargs in ({"get_issue.side_effect": RuntimeError("api")}, {"comment.side_effect": RuntimeError("api")}):
+            tracking = self._run([("edge_case", "rare")], "Review follow-up for #1348", **kwargs)
+            self.assertIn("- rare", tracking.open_issue.call_args[0][1])
+
+    def test_split_chain_findings_keeps_every_other_kind_openable(self):
+        from modules.experiment_adoption_parts.github_pr import split_chain_findings
+
+        deferred = [("edge_case", "a"), ("follow_up", "b"), ("bug", "c"), ("task", "d"),
+                    ("after_merge", "e"), ("elsewhere", "f"), ("mystery", "g")]
+        self.assertEqual(split_chain_findings("Review follow-up for #1348", deferred),
+                         ([("bug", "c"), ("task", "d"), ("after_merge", "e"),
+                           ("elsewhere", "f"), ("mystery", "g")],
+                          [("edge_case", "a"), ("follow_up", "b")]))
+        self.assertEqual(split_chain_findings("Add the bounded wait", deferred)[0], deferred)
+        self.assertEqual(split_chain_findings("Add the bounded wait", deferred)[1], [])
 
 
 if __name__ == "__main__":
