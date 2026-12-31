@@ -1,14 +1,14 @@
 """#1372 (review follow-up for #1368): the Measure-step script.
 
-Temp SQLite only, no network, no model call. Each test builds a small
-run_store and checks the window count, the undraftable replay (the exact
-tick call) and the 10-case function-fill count the script reports on #1346.
+Temp SQLite only, no network, no model call: each test checks the window
+count, the undraftable replay (the exact tick call) and the 10-case fill count.
 """
 
 from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import sqlite3
 import sys
 import tempfile
@@ -16,6 +16,7 @@ import unittest
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -119,7 +120,11 @@ class CliTests(unittest.TestCase):
             return verify.main([str(a) for a in argv]), out.getvalue()
 
     def test_missing_db_is_a_usage_error(self):
-        code, out = self._run()
+        # conftest assigns AGENT_DB_PATH suite-wide; empty is falsy, so the
+        # script finds no path to fall back on (patch.dict restores them).
+        with mock.patch.dict(os.environ,
+                             {"NEXUS_PROD_DB_SNAPSHOT": "", "AGENT_DB_PATH": ""}):
+            code, out = self._run()
         self.assertEqual((code, "error" in out), (verify.EXIT_USAGE, False))
 
     def test_report_on_a_real_file(self):

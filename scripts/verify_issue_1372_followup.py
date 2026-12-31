@@ -1,23 +1,17 @@
 #!/usr/bin/env python3
 """Post-merge measurement for issue #1372 (review follow-up for #1368).
 
-The mistral review of PR #1371 deferred #1346 part 2's Measure step so the
-change could merge: three days later, report on #1346 how many local drafts
-were started, how many were for issues that cannot be drafted in agent-lab
-(target 0), and how many of the 10 function-fill cases have a result. This
-script computes those numbers over ``[merge of #1368, now)`` on
-``local_drafts.created_at``; posting the comment stays with the tick.
+The Measure step #1346 deferred in the review of #1371: how many local drafts
+were started since #1368 merged, how many were for issues that cannot be
+drafted in agent-lab (target 0), and how many of the 10 function-fill cases
+have a result. The numbers cover ``[merge, now)`` on ``local_drafts.created_at``.
 
-``undraftable_drafts`` replays the exact tick call (``draft_skip_reason``
-with ``eu_step``/``external`` worked out the same way) on an open-issues
-export passed as ``--issues-json``, because the snapshot stores issue
-numbers, not issue text. Without an export the value is ``null``, never 0:
-a missing export must not read as "target met".
-
-Reads the NEXUS_PROD_DB_SNAPSHOT copy read-only only; the live database is
-never opened and the live llama-server is never touched (#987). Exit 0 =
-report computed, 2 = usage error, 1 = database error; the report is one
-JSON object on stdout.
+``undraftable_drafts`` replays the tick's ``draft_skip_reason`` call on the
+open-issues export passed as ``--issues-json`` (the snapshot stores issue
+numbers, not issue text). Without an export it is ``null``, never 0: a missing
+export must not read as "target met". Reads the NEXUS_PROD_DB_SNAPSHOT copy
+read-only only; the live database and llama-server are never touched (#987).
+Exit 0 = report computed, 2 = usage error, 1 = database error.
 """
 
 from __future__ import annotations
