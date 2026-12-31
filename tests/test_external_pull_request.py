@@ -150,6 +150,24 @@ class CheckTests(unittest.TestCase):
         module = self._load_script(tomllib=stand_in, tomli=None)
         self.assertIs(module.tomllib, stand_in)
 
+    def test_the_python_version_follows_the_project(self):
+        module = self._load_script()
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp)
+            self.assertEqual(module.python_version(project), "3.12")  # setup.py only
+            for required, expected in (
+                (">=3.9", "3.12"), ("", "3.12"), (">=3.12,<3.15", "3.12"), ("==3.12", "3.12"),
+                (">=3.13,<3.14", "3.13"), (">=3.13.2", "3.13"), (">=3.14", "3.14"), ("~=3.13.1", "3.13"),
+                ("<3.12", "3.11"), (">=3.10,<=3.11", "3.11"), ("==3.10.*", "3.10"), (">=3.10,!=3.12.*", "3.13"),
+                ("not a version", "3.12"),
+            ):
+                (project / "pyproject.toml").write_text(
+                    f"[project]\nname='w'\nrequires-python='{required}'\n", encoding="utf-8")
+                self.assertEqual(module.python_version(project), expected, required)
+            (project / "pyproject.toml").write_text("[project]\nname='w'\nrequires-python='<3.9'\n", encoding="utf-8")
+            with self.assertRaisesRegex(SystemExit, "no Python for requires-python"):
+                module.python_version(project)
+
     def _script(self, patch_change):
         with tempfile.TemporaryDirectory() as tmp:
             root, tools = Path(tmp) / "up", Path(tmp) / "bin"
