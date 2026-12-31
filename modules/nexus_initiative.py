@@ -2238,21 +2238,39 @@ class NexusInitiativeService:
         per 24 h and per model-set change, never while a draft or replay holds
         the CPU) so ``local_model_bakeoffs`` finally has numbers for the weekly
         review when no local draft started. Best effort like the draft: the
-        scheduler never raises and never fails the tick.
+        scheduler never raises and never fails the tick. The function-fill
+        cases are not tried here anymore (#1406): they run first in
+        ``_maybe_start_free_local_work``.
         """
         try:
             from modules.speed_probe_scheduler import maybe_start_probe
 
             if maybe_start_probe(self.db_path):
                 logger.info("initiative: started the speed-admission probe")
-                return
         except Exception as exc:  # noqa: BLE001 - never fails the tick
             logger.warning("initiative: speed probe start failed: %s", exc)
-        try:  # #1344: neither a draft nor the speed probe started: run one function-fill case
+
+    def _maybe_start_free_local_work(self) -> None:
+        """#1406: the free local work of a tick, in a fixed order: one
+        function-fill case (#1344), then the local draft (#815), then the
+        speed probe (#1168). The first one that starts ends the search.
+
+        The cases come first so all 10 get a result; once every case has a
+        row ``maybe_start_case`` returns False and drafts come first again,
+        as before. Best effort like the draft: never raises, never fails the
+        tick; a failed start is logged and the next kind is still tried.
+        """
+        try:
             from modules.function_fill_probe_scheduler import maybe_start_case
-            maybe_start_case(self.db_path, str(self._preflight_repo()))
+
+            if maybe_start_case(self.db_path, str(self._preflight_repo())):
+                logger.info("initiative: started a function-fill case")
+                return
         except Exception as exc:  # noqa: BLE001 - never fails the tick
             logger.warning("initiative: function-fill probe start failed: %s", exc)
+        if self._maybe_start_local_draft():
+            return
+        self._maybe_start_speed_probe()
 
     def _main_commit_time(self) -> datetime | None:
         """When origin/main last moved, from the local ref; ``None`` if unreadable."""
@@ -3172,8 +3190,7 @@ class NexusInitiativeService:
             # The local worker is not limited and keeps running its own work.
             earliest = min(cooling.values())
             logger.warning("initiative: all coding providers cooling down; earliest reset %s", earliest)
-            if not self._maybe_start_local_draft():  # #815: the free local model drafts first
-                self._maybe_start_speed_probe()  # #1168: otherwise measure the downloaded models
+            self._maybe_start_free_local_work()  # #1406: case, then draft, then speed probe
             return self._record(InitiativeDecision(
                 DECISION_PROVIDERS_COOLING_DOWN,
                 detail=json.dumps({"earliest_reset": earliest, "providers": cooling}, sort_keys=True),
@@ -3217,8 +3234,7 @@ class NexusInitiativeService:
                         self._idle_refill(tick_id)
                         extra_provider = None
             if not found:
-                if not self._maybe_start_local_draft():  # #815: free local draft while the budget is spent
-                    self._maybe_start_speed_probe()  # #1168: otherwise measure the downloaded models
+                self._maybe_start_free_local_work()  # #1406: case, then draft, then speed probe
                 return self._record(
                     InitiativeDecision(
                         "budget_exhausted",

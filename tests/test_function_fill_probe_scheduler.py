@@ -212,12 +212,13 @@ def test_the_tick_waits_for_a_running_case(db, monkeypatch):
 
 
 def test_every_probe_thread_the_initiative_starts_is_waited_for():
-    """#1399/#1405 guard: each scheduler the probe methods can start must be in the wait list."""
+    """#1399/#1405/#1406 guard: each scheduler the probe methods can start must be in the wait list."""
     import importlib, inspect, re
     import nexus_tick
     from modules.nexus_initiative import NexusInitiativeService
     src = (inspect.getsource(NexusInitiativeService._maybe_start_speed_probe)
-           + inspect.getsource(NexusInitiativeService._maybe_start_prereview_probe))
+           + inspect.getsource(NexusInitiativeService._maybe_start_prereview_probe)
+           + inspect.getsource(NexusInitiativeService._maybe_start_free_local_work))
     names = set(re.findall(r"from (modules\.\w+) import", src))
     assert {"modules.speed_probe_scheduler", "modules.prereview_probe_scheduler",
             "modules.function_fill_probe_scheduler"} <= names
