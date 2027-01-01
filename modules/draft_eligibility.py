@@ -25,6 +25,18 @@ _TITLE_PART_RE = re.compile(r"#(\d+)\s+part\s+\d+", re.I)
 _PATH_RE = re.compile(r"[\w.-]+/[\w./-]+")
 
 
+def starts_later(title, body, today):
+    """Whether the title or the head of the body names a not-before date still ahead."""
+    for match in _NOT_BEFORE_RE.finditer(str(title or "") + "\n" + str(body or "")[:600]):
+        try:
+            when = date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
+        except ValueError:
+            continue
+        if when > today:
+            return True
+    return False
+
+
 def draft_skip_reason(title, body, today, open_issues, *, issue_number=None,
                       eu_step=False, external=False):
     """Why the free model cannot draft this issue, or None; first match wins:
@@ -39,13 +51,8 @@ def draft_skip_reason(title, body, today, open_issues, *, issue_number=None,
     if eu_step or external:
         return "other_repo"
     head = body[:600]
-    for match in _NOT_BEFORE_RE.finditer(title + "\n" + head):
-        try:
-            when = date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
-        except ValueError:
-            continue
-        if when > today:
-            return "not_before"
+    if starts_later(title, body, today):
+        return "not_before"
     titles = open_issues or {}
     if _waits_for(title, head, titles):
         return "waits_for"

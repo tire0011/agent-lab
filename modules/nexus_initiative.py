@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from modules import github_authorization
-from modules import issue_approvals, issue_done_probe
+from modules import draft_eligibility, issue_approvals, issue_done_probe
 from modules.run_store import insert_activity
 from modules.run_store.schema import ACTIVITY_SCHEMA
 from modules import review_size_stats
@@ -227,6 +227,8 @@ IDLE_REFILL_EVERY = timedelta(hours=6)
 IDLE_REFILL_MARK = "Opened by the Nexus planning step because no open issue was workable."
 _MAX_NO_WORK_PICKS = 2
 _MIN_DONE_CHARS = 80
+# The controller starts its answer like this when the work could not begin.
+_NOT_STARTED_RE = re.compile(r"\W*not started\b", re.I)
 # Reasons only _check_goal_policy produces. A rejection with one of them is
 # known in advance from the goal text, so retrying the same text is pointless.
 _GOAL_POLICY_REASON_PREFIXES = tuple(
@@ -963,6 +965,10 @@ class NexusInitiativeService:
             waiting, answer = _waiting_and_answer(issue)
             if waiting:
                 logger.info("initiative: issue #%s waits for an answer on the issue", number)
+                continue
+            if draft_eligibility.starts_later(issue.get("title"), issue.get("body"), _utcnow().date()):
+                # 2027-01-01: #1328 cost two coding runs before its date.
+                logger.info("initiative: issue #%s skipped: its not-before date is still ahead", number)
                 continue
             if int(number) in resuming:
                 # #928: the tick resumed this issue's interrupted run before
@@ -2159,7 +2165,7 @@ class NexusInitiativeService:
         counted against the budget.
         """
         try:
-            from modules import draft_eligibility, local_draft
+            from modules import local_draft
             from modules.gate_preflight import main_sha
 
             if not local_draft.enabled():
@@ -3753,6 +3759,14 @@ class NexusInitiativeService:
             # only with a real justification: #953 was closed with just "done"
             # 17 seconds after it was picked, its measurement never run.
             done = message or str(getattr(outcome, "reason", "") or "").strip()
+            # 2027-01-01: #1413 and #1407 were closed as done although their start
+            # condition was not met, and their parents were closed with them.
+            if action == "answer" and _NOT_STARTED_RE.match(done):
+                self._wait_on_issue(
+                    number, candidate,
+                    f"{done[:3000]}\n\nThe issue stays open. A comment here releases it.",
+                )
+                return
             if action == "answer" and self._issue_closer is not None and len(done) >= _MIN_DONE_CHARS:
                 self._issue_closer(number, f"Nexus considers this issue done:\n\n{done[:3000]}")
                 self._record(InitiativeDecision(

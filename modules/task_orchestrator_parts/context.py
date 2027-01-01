@@ -194,6 +194,7 @@ RULES:
 - Implementation tasks are complete only after change + verification.
 - If a tool is refused because of another experiment, tell the user which experiment blocks it. Never resume that experiment: resume_experiment is only for an experiment this task started or the user asked to resume.
 - Ask clarification only when essential information is really missing.
+- When a start condition of the task is not met (a date, a missing input, another issue), do not do the work: `answer` with a message that begins with "Not started:" and names the condition.
 - An observation with `"status":"succeeded"` already carries that call's result. Never call that operation again with the same arguments; use the result and choose a different next step, or `answer` if the request is satisfied.
 - Return exactly one next action.
 
