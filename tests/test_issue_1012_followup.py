@@ -19,6 +19,7 @@ import sqlite3
 import stat
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -367,7 +368,11 @@ class OutputSafetyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             db = self._snapshot(tmp)
             out = Path(tmp) / "report.json"
-            with mock.patch("sys.stdout"):
+            # measured_at is the only wall-clock field; pin it so byte equality
+            # tests the rerun, not whether a second boundary was crossed (#1372).
+            frozen = mock.patch.object(verify, "datetime", **{
+                "now.return_value": datetime(2026, 12, 31, tzinfo=timezone.utc)})
+            with mock.patch("sys.stdout"), frozen:
                 self.assertEqual(verify.main(["--db", str(db), "--out", str(out)]), 0)
                 first = out.read_bytes()
                 self.assertEqual(verify.main(["--db", str(db), "--out", str(out)]), 0)

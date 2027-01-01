@@ -35,8 +35,6 @@ _DRAFTABLE = {"number": 101, "title": "Fix the log tail", "body": "Change module
 
 
 class Store:
-    """A temp run_store with helpers to insert drafts and function fills."""
-
     def __init__(self, case: unittest.TestCase, *, drafts=True, fills=True):
         tmp = tempfile.TemporaryDirectory(prefix="nexus-1372-")
         case.addCleanup(tmp.cleanup)

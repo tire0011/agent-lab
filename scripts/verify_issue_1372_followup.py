@@ -7,11 +7,9 @@ drafted in agent-lab (target 0), and how many of the 10 function-fill cases
 have a result. The numbers cover ``[merge, now)`` on ``local_drafts.created_at``.
 
 ``undraftable_drafts`` replays the tick's ``draft_skip_reason`` call on the
-open-issues export passed as ``--issues-json`` (the snapshot stores issue
-numbers, not issue text). Without an export it is ``null``, never 0: a missing
-export must not read as "target met". Reads the NEXUS_PROD_DB_SNAPSHOT copy
-read-only only; the live database and llama-server are never touched (#987).
-Exit 0 = report computed, 2 = usage error, 1 = database error.
+open-issues export passed as ``--issues-json``; without one it is ``null``,
+never 0, so a missing export cannot read as "target met". Reads the snapshot
+read-only only (#987). Exit 0 = computed, 2 = usage error, 1 = database error.
 """
 
 from __future__ import annotations
@@ -98,9 +96,7 @@ def measure(conn: sqlite3.Connection, since: str, until: str,
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        prog="verify_issue_1372_followup.py",
-        description="Measure the #1368 Measure-step numbers on the run_store "
-                    "(read-only; #1372).")
+        prog="verify_issue_1372_followup.py", description=__doc__.splitlines()[0])
     parser.add_argument("--db", help="run_store SQLite path (default: "
                         "$NEXUS_PROD_DB_SNAPSHOT or $AGENT_DB_PATH)")
     parser.add_argument("--issues-json",
