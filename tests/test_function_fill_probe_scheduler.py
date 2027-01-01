@@ -17,31 +17,32 @@ def _wait():
     if sched._case_thread:
         sched._case_thread.join(30)
 
-def _rows(db):
+def _rows(db, table="local_function_fills"):
     try:
         with sqlite3.connect(db) as conn:
-            return [r[0] for r in conn.execute("SELECT function FROM local_function_fills")]
+            return [r[0] for r in conn.execute(f"SELECT function FROM {table}")]
     except sqlite3.Error:
         return []
 
-def _summary(db):
+def _summary(db, key=sched.SETTING_KEY):
     try:
         with sqlite3.connect(db) as conn:
-            row = conn.execute("SELECT value FROM service_settings WHERE key=?", (sched.SETTING_KEY,)).fetchone()
+            row = conn.execute("SELECT value FROM service_settings WHERE key=?", (key,)).fetchone()
         return row[0] if row else None
     except sqlite3.Error:
         return None
 
-def _insert(db, case):
+def _insert(db, case, table="local_function_fills"):
+    schema, insert, _ = probe._result_sql(table)
     with sqlite3.connect(db) as conn:
-        conn.execute(probe.SCHEMA)
-        conn.execute(probe.INSERT, (case["module"], case["function"], case["commit"], "pass", 100, 20, 1.5, 0, "now"))
+        conn.execute(schema)
+        conn.execute(insert, (case["module"], case["function"], case["commit"], "pass", 100, 20, 1.5, 0, "now"))
 
-def _fake(db_path, repo, cases, complete, run_tests):
-    done = set(_rows(db_path))
+def _fake(db_path, repo, cases, complete, run_tests, table="local_function_fills"):
+    done = set(_rows(db_path, table))
     case = next((c for c in cases if c["function"] not in done), None)
     if case:
-        _insert(db_path, case)
+        _insert(db_path, case, table)
         return "pass"
     return None
 
@@ -71,7 +72,9 @@ def test_one_case_per_tick_then_nothing_when_all_done(db, monkeypatch):
     assert sorted(_rows(db)) == ["fa", "fb"]
     summary = _summary(db)
     assert summary and "- cases: 2 (valid: 2)" in summary  # the last case stored the summary
-    assert not _start(db, lock=lock) and _summary(db) == summary  # finished: nothing starts or changes
+    assert _start(db, lock=lock, wait=True)  # #1432: the first run done starts the second run
+    assert _start(db, lock=lock, wait=True)
+    assert not _start(db, lock=lock) and _summary(db) == summary  # both runs done: nothing starts
 
 def test_no_start_while_the_lock_or_the_lease_is_held_or_switched_off(db, monkeypatch):
     lock = threading.Lock()
@@ -117,6 +120,8 @@ def test_duplicate_rows_do_not_finish_the_run_and_a_lost_summary_is_healed(db):
     assert sorted(_rows(db)) == ["fa", "fa", "fb"] and _summary(db)  # now genuinely finished
     with sqlite3.connect(db) as conn:  # a crash lost the summary after the last row
         conn.execute("DELETE FROM service_settings WHERE key=?", (sched.SETTING_KEY,))
+    for case in CASES:  # #1432: finish the second run too so nothing starts anymore
+        _insert(db, case, sched.TABLE_R2)
     assert not _start(db)  # nothing starts; the tick stores the lost summary
     assert "- cases: 2 (valid: 2)" in _summary(db)  # distinct identities, not 3 rows
 
@@ -143,7 +148,28 @@ def test_errored_case_does_not_block_the_run_or_the_summary(db):
     assert sorted(_rows(db)) == ["fa", "fb"]
     summary = _summary(db)
     assert summary and "error=1" in summary and "- cases: 2 (valid: 1)" in summary
-    assert not _start(db)  # finished: nothing starts again
+    for case in CASES:  # #1432: finish the second run too
+        _insert(db, case, sched.TABLE_R2)
+    assert not _start(db)  # both runs finished: nothing starts again
+
+
+def test_second_run_starts_only_after_the_first_is_complete(db):
+    """#1432: after the first run finishes, the same cases run again into local_function_fills_r2."""
+    lock = threading.Lock()
+    assert _start(db, lock=lock, wait=True)  # first run incomplete: a first-run case starts
+    assert _rows(db) == ["fa"] and _rows(db, sched.TABLE_R2) == []  # none of the second run
+    assert _start(db, lock=lock, wait=True)  # first run: fb
+    assert sorted(_rows(db)) == ["fa", "fb"] and _rows(db, sched.TABLE_R2) == []
+    first_summary = _summary(db)
+    assert first_summary and _summary(db, sched.SETTING_KEY_R2) is None
+    assert _start(db, lock=lock, wait=True)  # first run complete: a second-run case starts
+    assert _rows(db, sched.TABLE_R2) == ["fa"]
+    assert sorted(_rows(db)) == ["fa", "fb"] and _summary(db) == first_summary  # first run untouched
+    assert _start(db, lock=lock, wait=True)  # second run: fb
+    assert sorted(_rows(db, sched.TABLE_R2)) == ["fa", "fb"]
+    assert not _start(db, lock=lock)  # both complete: nothing starts
+    assert _summary(db) == first_summary  # first run's summary unchanged
+    assert _summary(db, sched.SETTING_KEY_R2)  # second run stored under its own key
 
 
 def test_pinned_commit_sha_resolves_in_this_repository():
@@ -187,6 +213,8 @@ def test_real_runner_advances_after_bounded_failures(db, monkeypatch):
         assert _summary(db) is None
     assert _rows(db) == ["fa"]
     assert _start(db, wait=True, lock=lock)
+    for case in CASES:  # #1432: finish the second run too so nothing starts anymore
+        _insert(db, case, sched.TABLE_R2)
     assert not _start(db, lock=lock)
     assert calls == ["fa"] * probe.MAX_CASE_ATTEMPTS + ["fb"]
     summary = _summary(db)

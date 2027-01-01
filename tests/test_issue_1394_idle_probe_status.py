@@ -94,5 +94,20 @@ def test_crash_before_summary_and_repeated_reads(db):
     assert idle_probe_status(db)["function_fill"]["summary_markdown"] == "summary"
 
 
+def test_function_fill_r2_alongside_function_fill(db):
+    """#1432: the second run is reported next to the first, even before its table exists."""
+    db.touch()
+    r = idle_probe_status(db)
+    assert r["function_fill"]["state"] == "not_started"
+    assert r["function_fill_r2"]["state"] == "not_started"
+    for case in ff_sched.CASES:
+        _fill(db, case)
+    r = idle_probe_status(db)
+    assert r["function_fill"]["state"] == "finished"
+    assert r["function_fill_r2"]["state"] == "not_started"  # r2 table does not exist yet
+    _set(db, ff_sched.SETTING_KEY_R2, "r2 summary")
+    assert idle_probe_status(db)["function_fill_r2"]["summary_markdown"] == "r2 summary"
+
+
 def test_tool_classification():
     assert "idle_probes_status" in READ_ONLY_TOOLS and "idle_probes_status" not in WRITE_TOOLS
