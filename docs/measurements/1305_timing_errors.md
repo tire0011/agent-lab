@@ -24,6 +24,34 @@ python scripts/timing_error_report.py --db "$NEXUS_PROD_DB_SNAPSHOT" --since 202
 ## After #1305
 The second window starts at 2026-12-27 23:06 UTC and ends on 2027-01-10 at 23:06 UTC. It is still open.
 
+### Interim measurement (#1324 follow-up, snapshot 2027-01-01T09:22:33Z)
+
+Measured with `scripts/verify_issue_1324_followup.py`, which wraps
+`scripts/timing_error_report.py` and adds the `paid_retries_saved` breakdown:
+host faults in `needs_review` experiments plus activity-log
+(`nexus_initiative_log`) `preflight_blocked` entries whose `detail.error` is
+a host fault (#1305 blocks preflight on host faults, so no paid coding start
+ran). Both are paid retries #1305 saved.
+
+```sh
+python scripts/verify_issue_1324_followup.py --db "$NEXUS_PROD_DB_SNAPSHOT" \
+    --since 2026-12-27T23:06:00+00:00 --until 2027-01-01T09:22:33+00:00
+```
+
+| metric | baseline (14d) | post-merge interim (~3.4d of 14d) |
+| --- | --- | --- |
+| bare_error | 0 | 0 |
+| paid_retries_saved.total | 0 | 0 |
+| paid_retries_saved.host_faults | 0 | 0 |
+| paid_retries_saved.preflight_host_fault_blocks | 0 | 0 |
+
+No bare timing-check errors and no host faults occurred in either window, so
+no paid retries were saved yet. The 8 post-merge preflight blocks (signature
+`059d8810…`, issues #1313/#1362) are regular test-failure blocks (empty
+`detail.error`), not host-fault blocks, so they are not counted as paid
+retries saved by #1305. The window is still open; re-run the command above
+after 2027-01-10T23:06Z for the full 14-day result.
+
 ## Preflight blocks
 The only #1313 signature had one baseline block on one main commit. The interim table below overlaps the baseline, so counts are not additive.
 
