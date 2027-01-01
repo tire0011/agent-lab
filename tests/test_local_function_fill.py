@@ -85,14 +85,26 @@ def test_insert_universal_newlines(nl):
 @pytest.mark.parametrize("answer, reason", [
     ("def target(a, b)\n    pass\n", "syntax_error"),  # missing colon
     ("x = 1\n", "no_function"),
-    ("def target(a, b):\n    return a\n\ndef other():\n    pass\n", "several_functions"),
+    ("def target(a, b):\n    return a\n\ndef target(a, b):\n    return b\n", "several_functions"),
+    ("def other(a, b):\n    return a\n\ndef another():\n    pass\n", "wrong_name"),
     ("def other(a, b):\n    return a\n", "wrong_name"),
     ("def target(a):\n    return a\n", "wrong_arguments"),
+    ("def target(a):\n    return a\n\ndef other():\n    pass\n", "wrong_arguments"),
     ("```python\ndef target(a, b):\n    return a\n```\ntext\n```\ndef other():\n    pass\n```\n",
      "several_blocks"),
 ])
 def test_reason_codes(answer, reason):
     assert insert_function(SIMPLE_BLANKED, "target", answer) == (None, reason)
+
+
+def test_insert_picks_only_the_target_out_of_several_functions():
+    # A repeated test or an extra helper in the answer is ignored; nothing else is
+    # added to the source, in either order (#1430).
+    extras = ["def test_target():\n    assert target(1, 2) == 3\n",
+              "def helper(x):\n    return x * 2\n"]
+    for extra in extras:
+        for answer in (SIMPLE + "\n" + extra, extra + "\n" + SIMPLE):
+            assert insert_function(SIMPLE_BLANKED, "target", answer) == (SIMPLE, "")
 
 
 def test_text_around_single_fenced_block_is_ignored():
