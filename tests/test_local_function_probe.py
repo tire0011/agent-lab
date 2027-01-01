@@ -1,5 +1,6 @@
 """Tests for modules/local_function_probe.py (#1343, #1355/#1357 follow-up): fake clients, temp repo and db."""
 import asyncio
+import logging
 import sqlite3
 import subprocess
 import tempfile
@@ -79,6 +80,12 @@ def _rows(db):
     with sqlite3.connect(db) as conn:
         return conn.execute('SELECT function, outcome, prompt_tokens, answer_tokens, repair_round, seconds'
                             ' FROM local_function_fills').fetchall()
+
+
+def _answers(db):
+    with sqlite3.connect(db) as conn:
+        return conn.execute('SELECT run_table, module, function, "commit", round, reason, answer, created_at'
+                            ' FROM local_function_answers ORDER BY rowid').fetchall()
 
 
 def _worktrees():
@@ -560,7 +567,7 @@ def test_persistent_base_exception_failures_are_bounded_and_move_on(tmp_path, mo
     db = tmp_path / "probe.db"
     cases = [_case("abc", "add"), _case("abc", "sub")]
 
-    def run(repo, case, complete, run_tests):
+    def run(repo, case, complete, run_tests, **_):
         if case["function"] == "add":
             raise crash
         return "pass", 10, 5, 1.0, 0
@@ -599,7 +606,7 @@ def test_failure_after_takeover_is_discarded(tmp_path, monkeypatch, prior):
     key = ("calc.py", "add", "abc")
     successor = (*key, time.time() + 5000)
 
-    def takeover(*args):
+    def takeover(*args, **_):
         with sqlite3.connect(db) as conn:
             if prior:
                 conn.execute(probe.ATTEMPT_UPSERT, (*key, prior))
@@ -620,7 +627,7 @@ def test_repeated_write_failures_do_not_consume_attempts(tmp_path, monkeypatch, 
     cases = [_case("abc", "add")]
     calls = []
 
-    def success(*args):
+    def success(*args, **_):
         calls.append(1)
         return "pass", 10, 5, 1.0, 0
 
@@ -648,7 +655,7 @@ def test_interrupted_run_and_failed_terminal_cleanup_are_retryable(tmp_path, mon
     cases = [_case("abc", "add")]
     failures = iter([KeyboardInterrupt, RuntimeError, RuntimeError])
 
-    def fail(*args):
+    def fail(*args, **_):
         raise next(failures)
 
     monkeypatch.setattr(probe, "_run_case", fail)
@@ -670,3 +677,79 @@ def test_interrupted_run_and_failed_terminal_cleanup_are_retryable(tmp_path, mon
         conn.execute("DROP TRIGGER blocked")
     assert probe.run_next_case(db, ".", cases, None) == "error"
     assert probe.run_next_case(db, ".", cases, None) is None
+
+
+def test_second_result_table_runs_a_finished_case_and_leaves_the_first_untouched(repo):
+    # #1431: local_function_fills is unique on (module, function, commit) and stays the baseline,
+    # so the second run writes local_function_fills_r2 and re-runs even finished cases.
+    root, commit, db = repo
+    case = _case(commit, "add")
+    assert probe.run_next_case(db, str(root), [case], FakeClient(ADD)) == "pass"
+    before = _rows(db)
+    rejected = ADD + "\n\n" + ADD  # the same function twice: several_functions in both rounds
+    outcome = probe.run_next_case(db, str(root), [case], FakeClient(rejected, rejected),
+                                  table="local_function_fills_r2")
+    assert outcome == "rejected: several_functions"
+    assert _rows(db) == before  # the baseline table keeps its rows unchanged
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT function, outcome FROM local_function_fills_r2").fetchall() == [
+            ("add", "rejected: several_functions")]
+    assert [(r[0], r[4], r[5]) for r in _answers(db)] == [
+        ("local_function_fills", 0, "pass"),
+        ("local_function_fills_r2", 0, "several_functions"),
+        ("local_function_fills_r2", 1, "several_functions")]
+    assert probe.run_next_case(db, str(root), [case], FakeClient(ADD)) is None  # still done in table 1
+
+
+@pytest.mark.parametrize("table", ["local_function_fills_r3", "local_function_claims", "local_function_answers"])
+def test_unknown_result_table_raises_value_error(repo, table):
+    root, commit, db = repo
+    with pytest.raises(ValueError, match="unknown result table"):
+        probe.run_next_case(db, str(root), [_case(commit, "add")], FakeClient(ADD), table=table)
+    assert not Path(db).exists()  # rejected before any database is created
+
+
+def test_both_rounds_are_stored_with_their_reason_and_a_long_answer_is_cut(repo):
+    root, commit, db = repo
+    long_answer = "def sub(a, b)\n    return a - b\n" + "x" * 5000  # syntax error, over 4000 characters
+    client = FakeClient(WRONG_SUB, long_answer)
+    assert probe.run_next_case(db, str(root), [_case(commit, "sub")], client) == "rejected: syntax_error"
+    first, second = _answers(db)
+    assert first[:7] == ("local_function_fills", "calc.py", "sub", commit, 0, "tests_fail", WRONG_SUB)
+    assert second[:6] == ("local_function_fills", "calc.py", "sub", commit, 1, "syntax_error")
+    assert second[6] == long_answer[:4000] and len(second[6]) == 4000
+    assert first[7] and second[7]  # created_at is set on both rows
+
+
+def test_raising_answer_callback_is_logged_and_leaves_the_outcome_unchanged(repo, caplog):
+    root, commit, db = repo
+
+    def bad_store(round_no, reason, answer):
+        raise RuntimeError("store failed")
+
+    with caplog.at_level(logging.ERROR, logger=probe.__name__):
+        result = probe._run_case(str(root), _case(commit, "add"), FakeClient(ADD),
+                                 probe.default_run_tests, store_answer=bad_store)
+    assert result[0] == "pass"
+    assert "store failed" in caplog.text
+    # the same protection covers the runner's own storing callback when the insert fails (#1431)
+    with sqlite3.connect(db) as conn:
+        conn.execute(probe.ANSWER_SCHEMA)
+        conn.execute("CREATE TRIGGER blocked BEFORE INSERT ON local_function_answers"
+                     " BEGIN SELECT RAISE(ABORT, 'no answers'); END")
+    caplog.clear()
+    with caplog.at_level(logging.ERROR, logger=probe.__name__):
+        assert probe.run_next_case(db, str(root), [_case(commit, "sub")], FakeClient(SUB)) == "pass"
+    assert "no answers" in caplog.text
+    (row,) = _rows(db)
+    assert row[0] == "sub" and row[1] == "pass"
+
+
+def test_call_without_the_table_keyword_behaves_as_before(repo):
+    root, commit, db = repo
+    case = _case(commit, "add")
+    assert probe.run_next_case(db, str(root), [case], FakeClient(ADD)) == "pass"
+    (row,) = _rows(db)
+    assert row[0] == "add" and row[1] == "pass" and row[4] == 0
+    assert probe.run_next_case(db, str(root), [case], FakeClient(ADD)) is None
+    assert [(r[0], r[4], r[5]) for r in _answers(db)] == [("local_function_fills", 0, "pass")]

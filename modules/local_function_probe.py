@@ -10,10 +10,14 @@ bound stores an ``error`` row so a permanently failing case cannot block later c
 the worktree is always removed. Async clients are awaited even from a
 thread whose event loop is already running (#1357); a Future on a foreign loop that stops resolving
 it is bounded by AWAIT_TIMEOUT_SECONDS (#1385). No scheduler, no real model call (part 4).
+#1431: ``run_next_case`` takes a result ``table`` (``local_function_fills`` or ``local_function_fills_r2``;
+claims and attempts stay shared) and stores each round's answer, cut to 4000 characters, in
+``local_function_answers`` through a callback whose errors are logged and never change the outcome.
 """
 
 import asyncio
 import inspect
+import logging
 import shutil
 import sqlite3
 import subprocess
@@ -27,6 +31,8 @@ from typing import Any, Callable, Mapping, Sequence
 
 from modules.local_function_fill import blank_function, fill_prompt, insert_function, repair_prompt
 from modules.verification_env import build_verification_test_env
+
+logger = logging.getLogger(__name__)
 
 MAX_ANSWER_TOKENS = 400
 SEED = 1332
@@ -57,6 +63,21 @@ ATTEMPT_READ = 'SELECT attempts FROM local_function_attempts WHERE module=? AND 
 ATTEMPT_UPSERT = ('INSERT INTO local_function_attempts (module, function, "commit", attempts) VALUES (?,?,?,?)'
                   ' ON CONFLICT(module, function, "commit") DO UPDATE SET attempts=excluded.attempts')
 ATTEMPT_DELETE = 'DELETE FROM local_function_attempts WHERE module=? AND function=? AND "commit"=?'
+
+RESULT_TABLES = ("local_function_fills", "local_function_fills_r2")  # #1431: a second run writes its own table
+
+ANSWER_SCHEMA = """CREATE TABLE IF NOT EXISTS local_function_answers (run_table TEXT NOT NULL, module TEXT NOT NULL,
+    function TEXT NOT NULL, "commit" TEXT NOT NULL, round INTEGER NOT NULL, reason TEXT NOT NULL,
+    answer TEXT NOT NULL, created_at TEXT NOT NULL)"""
+
+ANSWER_INSERT = ('INSERT INTO local_function_answers (run_table, module, function, "commit", round, reason,'
+                 ' answer, created_at) VALUES (?,?,?,?,?,?,?,?)')
+
+
+def _result_sql(table: str) -> tuple[str, str, str]:
+    """Schema, outcome insert and done-read built from a validated result table name (#1431)."""
+    return (SCHEMA.replace("local_function_fills", table), INSERT.replace("local_function_fills", table),
+            f'SELECT module, function, "commit" FROM {table}')
 
 
 def _git(repo: str, args: list[str], check: bool = True) -> None:
@@ -161,7 +182,11 @@ def _repair_sentence(name: str, reason: str) -> str:
     return f"Write only the function {name}. Do not repeat the test or the helpers."
 
 
-def _run_case(repo: str, case: Mapping[str, Any], complete: Any, run_tests: Callable) -> tuple[str, int, int, float, int]:
+def _run_case(repo: str, case: Mapping[str, Any], complete: Any, run_tests: Callable,
+              store_answer: Callable[[int, str, str], None] | None = None) -> tuple[str, int, int, float, int]:
+    """Run one case in a throwaway worktree. ``store_answer(round, reason, answer)`` is called after each
+    round that produced an answer, with the answer cut to 4000 characters; it is optional, opens no
+    database here, and its errors are logged and never change the outcome (#1431)."""
     module, name, commit = case["module"], case["function"], case["commit"]
     tests = [str(t) for t in case["tests"]]
     files = [t.split("::")[0] for t in tests]  # a pytest node id names a file plus an optional ::test
@@ -187,6 +212,15 @@ def _run_case(repo: str, case: Mapping[str, Any], complete: Any, run_tests: Call
             return "invalid_case", 0, 0, 0.0, 0
         call = complete if callable(complete) else complete.complete
         prompt_tokens = len(prompt.encode()) // 4  # the len/4 estimate nexus_planner uses
+
+        def record(round_no: int, reason: str, answer: str) -> None:
+            if store_answer is None:
+                return
+            try:
+                store_answer(round_no, reason, answer[:4000])
+            except Exception:
+                logger.exception("storing the round %d answer of %s failed", round_no, name)
+
         answer_tokens, seconds, repair = 0, 0.0, 0
         outcome, current, failure = "tests_fail", prompt, ""
         for round_no in (0, 1):
@@ -209,13 +243,16 @@ def _run_case(repo: str, case: Mapping[str, Any], complete: Any, run_tests: Call
             new_source, reason = insert_function(blanked, name, answer)
             if reason:
                 outcome, failure = f"rejected: {reason}", _repair_sentence(name, reason)
+                record(round_no, reason, answer)
             else:
                 path.write_text(new_source, encoding="utf-8")
                 passed, output = run_tests(worktree, tests)
                 if passed:
                     outcome = "pass"
+                    record(round_no, "pass", answer)
                     break
                 outcome, failure = "tests_fail", output
+                record(round_no, "tests_fail", answer)
             if round_no == 0:
                 try:
                     current = repair_prompt(prompt, answer, failure)
@@ -238,13 +275,13 @@ def _release(conn: sqlite3.Connection, claim: tuple) -> None:
         pass
 
 
-def _stored(conn: sqlite3.Connection, key: tuple) -> str | None:
-    row = conn.execute('SELECT outcome FROM local_function_fills WHERE module=? AND function=? AND "commit"=?',
+def _stored(conn: sqlite3.Connection, key: tuple, table: str) -> str | None:
+    row = conn.execute(f'SELECT outcome FROM {table} WHERE module=? AND function=? AND "commit"=?',
                        key).fetchone()
     return row[0] if row else None
 
 
-def _finish(conn: sqlite3.Connection, claim: tuple, result: tuple | None) -> bool:
+def _finish(conn: sqlite3.Connection, claim: tuple, result: tuple | None, insert: str) -> bool:
     """Atomically release our claim and persist the result. False means retry a failed run."""
     conn.execute("BEGIN IMMEDIATE")
     if not conn.execute(UNCLAIM, claim).rowcount:
@@ -259,28 +296,36 @@ def _finish(conn: sqlite3.Connection, claim: tuple, result: tuple | None) -> boo
             conn.commit()
             return False
         result = ("error", 0, 0, 0.0, 0)
-    conn.execute(INSERT, (*key, *result, datetime.now(timezone.utc).isoformat()))
+    conn.execute(insert, (*key, *result, datetime.now(timezone.utc).isoformat()))
     conn.execute(ATTEMPT_DELETE, key)
     conn.commit()
     return True
 
 
 def run_next_case(db_path: str, repo: str, cases: Sequence[Mapping[str, Any]], complete: Any,
-                  run_tests: Callable = default_run_tests) -> str | None:
-    """Claim the first case with no row and no live claim, run it holding no lock, store the outcome.
+                  run_tests: Callable = default_run_tests,
+                  table: str = "local_function_fills") -> str | None:
+    """Claim the first case with no row in ``table`` and no live claim, run it holding no lock, store the
+    outcome. ``table`` must be one of RESULT_TABLES (#1431): a second run writes its own result table
+    while the claim and attempt tables stay shared. Each round's answer is stored in
+    local_function_answers under the run table name; a storage error is logged and changes nothing.
 
     Returns the stored outcome; None when all cases are done or claimed, or when another runner
     took over our expired claim and has not stored a result yet (ours is discarded). A run that
     raises stores nothing and stays retryable, but only up to MAX_CASE_ATTEMPTS failures (BaseException
     included, #1361): the attempt that reaches the bound stores an ``error`` row and returns it (#1359)."""
+    if table not in RESULT_TABLES:
+        raise ValueError(f"unknown result table {table!r}; choose one of {', '.join(RESULT_TABLES)}")
+    schema, insert, select_done = _result_sql(table)
     conn = sqlite3.connect(db_path, timeout=600.0, isolation_level=None)
     try:
-        conn.execute(SCHEMA)
+        conn.execute(schema)
         conn.execute(CLAIM_SCHEMA)
         conn.execute(ATTEMPT_SCHEMA)
+        conn.execute(ANSWER_SCHEMA)
         conn.execute("BEGIN IMMEDIATE")  # short lock: selection + claim only
         now = time.time()
-        done = set(conn.execute('SELECT module, function, "commit" FROM local_function_fills'))
+        done = set(conn.execute(select_done))
         busy = set(conn.execute('SELECT module, function, "commit" FROM local_function_claims WHERE expires > ?', (now,)))
         case = next((c for c in cases if (c["module"], c["function"], c["commit"]) not in done | busy), None)
         if case is None:
@@ -289,23 +334,29 @@ def run_next_case(db_path: str, repo: str, cases: Sequence[Mapping[str, Any]], c
         key = (case["module"], case["function"], case["commit"])
         claim = (*key, now + CLAIM_SECONDS)
         released = False
+
+        def store_answer(round_no: int, reason: str, answer: str) -> None:
+            # one autocommit insert per round: no write lock during model calls or test runs (#1431)
+            conn.execute(ANSWER_INSERT, (table, *key, round_no, reason, answer,
+                                          datetime.now(timezone.utc).isoformat()))
+
         try:
             conn.execute(CLAIM, claim)
             conn.commit()  # the case runs below with no transaction open
             try:
-                result = _run_case(repo, case, complete, run_tests)
+                result = _run_case(repo, case, complete, run_tests, store_answer=store_answer)
             except BaseException:  # #1361: KeyboardInterrupt/SystemExit count toward the bound too
-                finished = _finish(conn, claim, None)
+                finished = _finish(conn, claim, None, insert)
                 released = True
                 if not finished:
                     raise
             else:
-                _finish(conn, claim, result)
+                _finish(conn, claim, result, insert)
         except BaseException as exc:
             if not released:
                 _release(conn, claim)
-            if not isinstance(exc, sqlite3.IntegrityError) or _stored(conn, key) is None:
+            if not isinstance(exc, sqlite3.IntegrityError) or _stored(conn, key, table) is None:
                 raise  # only a competing stored result excuses a failed insert; otherwise retry later
-        return _stored(conn, key)
+        return _stored(conn, key, table)
     finally:
         conn.close()  # an open transaction rolls back, leaving the case retryable

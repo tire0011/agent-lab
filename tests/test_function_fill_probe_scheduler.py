@@ -173,7 +173,7 @@ def test_real_runner_advances_after_bounded_failures(db, monkeypatch):
     monkeypatch.setattr(llama_cpp_client, "LlamaCppClient", unavailable)
     calls = []
 
-    def run(repo, case, complete, tests):
+    def run(repo, case, complete, tests, **_):
         calls.append(case["function"])
         if case == CASES[0]:
             complete(prompt="test")
