@@ -105,6 +105,29 @@ class WaitingOnAnswerTests(unittest.TestCase):
         self.assertEqual(self.comments, [])
         self.assertEqual(self._decisions(DECISION_NO_WORK), 0)
 
+    def test_an_answer_that_nothing_was_started_does_not_close_the_issue(self):
+        """2027-01-01: #1407 was closed as done although its start date was ahead."""
+        closed: list[tuple[int, str]] = []
+        answer = SimpleNamespace(action="answer", reason="", message=(
+            "Not started: the task is gated until 2027-01-03, and the current date is "
+            "2027-01-01. No repository or GitHub changes were made."))
+        self._tick([answer], issue_closer=lambda n, t: closed.append((n, t)))
+        self.assertEqual(closed, [])
+        self.assertEqual(len(self.comments), 1)
+        self.assertTrue(self.comments[0][1].startswith(WAITING_MARKER))
+        self.assertIn("gated until 2027-01-03", self.comments[0][1])
+        self.assertEqual(self._decisions(DECISION_WAITING_ON_ISSUE), 1)
+
+    def test_an_issue_is_not_picked_before_its_date(self):
+        """2027-01-01: #1328 cost two coding runs before its start date."""
+        work = SimpleNamespace(action="new_experiment", reason="")
+        self.issue = dict(_issue([]), body="Do not start before 2999-01-01. Measure again.")
+        self._tick([])
+        self.assertEqual(self.fx.controller.calls, [])
+        self.issue = dict(_issue([]), body="Do not start before 2020-01-01. Measure again.")
+        self._tick([work])
+        self.assertEqual(len(self.fx.controller.calls), 1)
+
     def test_a_bare_done_does_not_close_the_issue(self):
         """2026-12-07: #953 was closed with just "done" 17 s after it was picked."""
         closed: list[tuple[int, str]] = []
