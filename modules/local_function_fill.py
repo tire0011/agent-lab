@@ -112,9 +112,10 @@ def _answer_code(answer: str) -> tuple[str | None, str]:
 
 
 def insert_function(source: str, name: str, answer: str) -> tuple[str | None, str]:
-    """Splice the one top-level function of *answer* into *source* at *name*: plain Python or one
-    fenced block, same name and arguments, original decorators and bytes past the last token
-    (e.g. a trailing comment) kept. Returns (new_source, "") or (None, a fixed reason code)."""
+    """Splice the top-level function named *name* out of *answer* into *source*: plain Python or
+    one fenced block, same arguments, original decorators and bytes past the last token (e.g. a
+    trailing comment) kept; other functions in the answer are ignored (#1430). Returns
+    (new_source, "") or (None, a fixed reason code)."""
     code, reason = _answer_code(answer)
     if code is None:
         return None, reason
@@ -123,11 +124,12 @@ def insert_function(source: str, name: str, answer: str) -> tuple[str | None, st
     except (SyntaxError, ValueError):
         return None, "syntax_error"
     functions = _functions(answer_tree)
-    if len(functions) != 1:
-        return None, "no_function" if not functions else "several_functions"
-    new_fn = functions[0]
-    if new_fn.name != name:
-        return None, "wrong_name"
+    named = [f for f in functions if f.name == name]
+    if len(named) > 1:
+        return None, "several_functions"
+    if not named:
+        return None, "no_function" if not functions else "wrong_name"
+    new_fn = named[0]
     try:
         source_tree = ast.parse(source)
     except (SyntaxError, ValueError):

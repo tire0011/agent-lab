@@ -106,6 +106,27 @@ def test_correct_answer_then_repair_round_then_next_case_then_none(repo):
     assert sorted(r[0] for r in rows) == ["add", "sub"]
 
 
+@pytest.mark.parametrize("answer, reason, sentence", [
+    (ADD + "\n\n" + ADD, "several_functions",
+     "Write only the function add. Do not repeat the test or the helpers."),
+    ("def add(a):\n    return a\n", "wrong_arguments",
+     "Wrong arguments: write the function add with its original signature."),
+    ("def add(a, b)\n    return a + b\n", "syntax_error",
+     "Syntax error: the answer must be valid Python."),
+])
+def test_rejected_answer_repairs_with_a_plain_sentence(repo, answer, reason, sentence):
+    # #1430: the repair prompt carries one plain line naming the function and the problem,
+    # not the bare reason code; the stored outcome keeps the code.
+    root, commit, db = repo
+    client = FakeClient(answer, answer)
+    assert probe.run_next_case(db, str(root), [_case(commit, "add")], client) == f"rejected: {reason}"
+    assert len(client.calls) == 2
+    prompt = client.calls[1]["prompt"]
+    assert sentence in prompt and "add" in prompt and "\n" not in sentence
+    (row,) = _rows(db)
+    assert row[1] == f"rejected: {reason}" and row[4] == 1
+
+
 def test_test_passing_with_the_blanked_function_is_invalid_without_model_calls(repo):
     root, commit, db = repo
     client = FakeClient(ADD)

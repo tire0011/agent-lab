@@ -150,6 +150,17 @@ def _await(answer: Any) -> Any:
     return box["value"]
 
 
+def _repair_sentence(name: str, reason: str) -> str:
+    """One plain line telling the model what was wrong with a rejected answer (#1430); kept to a
+    single line because repair_prompt's _first_failure keeps only one, while the stored outcome
+    keeps the bare reason code."""
+    if reason == "wrong_arguments":
+        return f"Wrong arguments: write the function {name} with its original signature."
+    if reason == "syntax_error":
+        return "Syntax error: the answer must be valid Python."
+    return f"Write only the function {name}. Do not repeat the test or the helpers."
+
+
 def _run_case(repo: str, case: Mapping[str, Any], complete: Any, run_tests: Callable) -> tuple[str, int, int, float, int]:
     module, name, commit = case["module"], case["function"], case["commit"]
     tests = [str(t) for t in case["tests"]]
@@ -197,7 +208,7 @@ def _run_case(repo: str, case: Mapping[str, Any], complete: Any, run_tests: Call
             answer_tokens += len(answer.encode()) // 4
             new_source, reason = insert_function(blanked, name, answer)
             if reason:
-                outcome, failure = f"rejected: {reason}", reason
+                outcome, failure = f"rejected: {reason}", _repair_sentence(name, reason)
             else:
                 path.write_text(new_source, encoding="utf-8")
                 passed, output = run_tests(worktree, tests)
