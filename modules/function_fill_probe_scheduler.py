@@ -3,8 +3,10 @@ holding the draft lock, only where neither a draft nor the speed probe started. 
 distinct (module, function, commit) identities so duplicate rows cannot finish an incomplete run,
 and a case whose runner keeps failing is finished as ``error`` after a bounded attempt count
 (#1359) instead of blocking later cases; the last case stores summary_markdown under
-service_settings function_fill_probe_last. Never raises; NEXUS_FUNCTION_FILL_PROBE=0 turns it off;
-a held lock, lease or finished run starts nothing."""
+service_settings function_fill_probe_last. #1432: once the first run is complete, the same cases
+run a second time into local_function_fills_r2 with the summary under function_fill_probe_r2_last;
+when both runs are finished the scheduler returns False so drafts come first again. Never raises;
+NEXUS_FUNCTION_FILL_PROBE=0 turns it off; a held lock, lease or finished run starts nothing."""
 
 import logging
 import os
@@ -20,6 +22,7 @@ from modules.speed_probe_scheduler import _default_draft_lock, _replay_lease_hel
 logger = logging.getLogger(__name__)
 
 ENV_ENABLED, SETTING_KEY = "NEXUS_FUNCTION_FILL_PROBE", "function_fill_probe_last"
+TABLE_R2, SETTING_KEY_R2 = "local_function_fills_r2", "function_fill_probe_r2_last"  # #1432
 COMMIT = "336321ed020eaabc8befa3991576aeebb956f0cb"
 
 # Selection rule (fixed before the run, at COMMIT on main): walk modules/*.py in name order (no subpackages,
@@ -66,15 +69,15 @@ def summary_markdown(rows):
         lines.append(f"- median {label}: {format(statistics.median(values), 'g') if values else 'n/a'}")
     return "\n".join(lines) + "\n"
 
-def _case_rows(db_path, cases):
+def _case_rows(db_path, cases, table="local_function_fills"):
     """One row per distinct case identity (the latest); empty when the table is missing or unreadable."""
     keys = {(c["module"], c["function"], c["commit"]) for c in cases}
     try:
         with sqlite3.connect(db_path) as conn:
             conn.row_factory = sqlite3.Row
             rows = [dict(r) for r in conn.execute(
-                'SELECT module, function, "commit", outcome, prompt_tokens, answer_tokens, seconds, repair_round'
-                ' FROM local_function_fills ORDER BY id')
+                f'SELECT module, function, "commit", outcome, prompt_tokens, answer_tokens, seconds, repair_round'
+                f' FROM {table} ORDER BY id')
                 if (r["module"], r["function"], r["commit"]) in keys]
             return list({(r["module"], r["function"], r["commit"]): r for r in rows}.values())
     except sqlite3.Error:
@@ -85,18 +88,18 @@ def _all_done(rows, cases):
     done = {(r["module"], r["function"], r["commit"]) for r in rows}
     return all((c["module"], c["function"], c["commit"]) in done for c in cases)
 
-def _store_summary(db_path, markdown):
+def _store_summary(db_path, markdown, setting_key=SETTING_KEY):
     try:  # upsert guarded by WHERE, so storing the same summary twice writes nothing
         with sqlite3.connect(db_path) as conn:
             conn.execute("CREATE TABLE IF NOT EXISTS service_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)")
             conn.execute("INSERT INTO service_settings (key, value, updated_at) VALUES (?, ?, ?)"
                          " ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at"
                          " WHERE service_settings.value != excluded.value",
-                         (SETTING_KEY, markdown, datetime.now(timezone.utc).isoformat()))
+                         (setting_key, markdown, datetime.now(timezone.utc).isoformat()))
     except Exception as exc:  # noqa: BLE001 - a lost record must not fail anything
-        logger.warning("function-fill probe: could not store %s: %s", SETTING_KEY, exc)
+        logger.warning("function-fill probe: could not store %s: %s", setting_key, exc)
 
-def _run_case_guarded(*, db_path, repo, cases, lock):
+def _run_case_guarded(*, db_path, repo, cases, lock, table, setting_key):
     try:
         try:
             # Initialize inside the claimed run so setup failures also consume an attempt.
@@ -109,26 +112,32 @@ def _run_case_guarded(*, db_path, repo, cases, lock):
                     client = LlamaCppClient()
                 return client.complete(**kwargs)
 
-            run_next_case(db_path, repo, cases, complete, default_run_tests)
+            run_next_case(db_path, repo, cases, complete, default_run_tests, table)
         except Exception as exc:  # noqa: BLE001 - a failed case is retried up to the runner's attempt bound
             logger.warning("function-fill probe: case runner failed: %s", exc)
-        if _all_done(rows := _case_rows(db_path, cases), cases):
-            _store_summary(db_path, summary_markdown(rows))
+        if _all_done(rows := _case_rows(db_path, cases, table), cases):
+            _store_summary(db_path, summary_markdown(rows), setting_key)
     finally:
         try:
             lock.release()
         except Exception: logger.warning("function-fill probe: lock release failed", exc_info=True)  # noqa: BLE001
 
 def maybe_start_case(db_path, repo, *, cases=None, lock=None):
-    """Start one case in a daemon thread on an idle tick; never raises; the lock is held for the whole case."""
+    """Start one case in a daemon thread on an idle tick; never raises; the lock is held for the whole case.
+    Once every case has a row in the first table, the same cases run again into the second (#1432);
+    when both runs are finished, returns False so drafts come first again."""
     global _case_thread
     try:
         if (os.environ.get(ENV_ENABLED) or "").strip().lower() in {"0", "false", "off", "no"}:
             return False
         cases = list(cases) if cases is not None else CASES
-        if _all_done(rows := _case_rows(db_path, cases), cases):
-            _store_summary(db_path, summary_markdown(rows))  # heals a crash that lost the summary
-            return False  # every case has a row: the run is finished
+        table, setting_key = "local_function_fills", SETTING_KEY
+        if _all_done(rows := _case_rows(db_path, cases, table), cases):
+            _store_summary(db_path, summary_markdown(rows), setting_key)  # heals a crash that lost the summary
+            table, setting_key = TABLE_R2, SETTING_KEY_R2  # #1432: the same cases run a second time
+            if _all_done(rows := _case_rows(db_path, cases, table), cases):
+                _store_summary(db_path, summary_markdown(rows), setting_key)
+                return False  # both runs finished: drafts come first again
         lock = lock or _default_draft_lock()
         if lock is None or not lock.acquire(blocking=False):
             return False  # no lock to hold, or a draft/probe holds the CPU/RAM
@@ -137,7 +146,8 @@ def maybe_start_case(db_path, repo, *, cases=None, lock=None):
                 lock.release()
                 return False
             _case_thread = threading.Thread(target=_run_case_guarded, daemon=True, name=f"{PROBE_THREAD_PREFIX}probe",
-                                            kwargs={"db_path": db_path, "repo": repo, "cases": cases, "lock": lock})
+                                            kwargs={"db_path": db_path, "repo": repo, "cases": cases, "lock": lock,
+                                                    "table": table, "setting_key": setting_key})
             _case_thread.start()
             return True
         except Exception:

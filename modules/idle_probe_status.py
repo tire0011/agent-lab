@@ -6,7 +6,9 @@ from collections import Counter
 from contextlib import closing
 from pathlib import Path
 
-from modules.function_fill_probe_scheduler import CASES as FF_CASES, SETTING_KEY as FF_KEY
+from modules.function_fill_probe_scheduler import (
+    CASES as FF_CASES, SETTING_KEY as FF_KEY, SETTING_KEY_R2 as FF_KEY_R2, TABLE_R2 as FF_TABLE_R2,
+)
 from modules.prereview_probe_scheduler import MODELS, SETTING_KEY as PR_KEY
 
 
@@ -59,13 +61,13 @@ def _prereview(conn):
             "summary_markdown": record.get("summary_markdown")}
 
 
-def _function_fill(conn):
+def _function_fill(conn, table="local_function_fills", setting_key=FF_KEY):
     try:
-        summary = _setting_raw(conn, FF_KEY)
+        summary = _setting_raw(conn, setting_key)
     except sqlite3.Error:
         return {"state": "unreadable"}
     try:
-        rows = conn.execute('SELECT module, function, "commit", outcome FROM local_function_fills ORDER BY id').fetchall()
+        rows = conn.execute(f'SELECT module, function, "commit", outcome FROM {table} ORDER BY id').fetchall()
     except sqlite3.Error as exc:
         if not _missing_table(exc):
             return {"state": "unreadable"}
@@ -82,9 +84,12 @@ def _function_fill(conn):
 def idle_probe_status(db_path):
     path = Path(db_path)
     if not path.exists():
-        return {"prereview": {"state": "not_started"}, "function_fill": {"state": "not_started"}}
+        return {"prereview": {"state": "not_started"}, "function_fill": {"state": "not_started"},
+                "function_fill_r2": {"state": "not_started"}}
     try:
         with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
-            return {"prereview": _prereview(conn), "function_fill": _function_fill(conn)}
+            return {"prereview": _prereview(conn), "function_fill": _function_fill(conn),
+                    "function_fill_r2": _function_fill(conn, FF_TABLE_R2, FF_KEY_R2)}
     except sqlite3.Error:
-        return {"prereview": {"state": "unreadable"}, "function_fill": {"state": "unreadable"}}
+        return {"prereview": {"state": "unreadable"}, "function_fill": {"state": "unreadable"},
+                "function_fill_r2": {"state": "unreadable"}}
