@@ -561,6 +561,55 @@ def explicit_line_cap(issue_body: Any) -> int | None:
     return int(match.group(1) or match.group(2))
 
 
+CAP_GROUPS = ("whole_diff_cap", "tests_only_cap", "no_cap")
+
+
+def cap_group_of(issue_body: Any) -> tuple[str, int | None]:
+    """Prefer whole-diff limits over any separate test budget (#1319)."""
+    tests_cap = None
+    for clause in re.split(r"[!?;,\n]|\.\s+|\b(?:and|but) (?=(?:the )?(?:whole|total|entire|overall|diff)\b)", str(issue_body or "").lower()):
+        if re.search(r"above(?: and |/)below", clause):
+            continue
+        whole = re.search(r"\b(?:whole|total|entire|overall)[ -](?:diff|change|patch)|\bdiff\b", clause)
+        for match in _CAP_RE.finditer(clause):
+            cap = int(match.group(1) or match.group(2))
+            if whole or not re.search(r"\btests?\b", clause):
+                return "whole_diff_cap", cap
+            tests_cap = cap
+    return ("tests_only_cap", tests_cap) if tests_cap is not None else ("no_cap", None)
+
+
+def line_cap_stats(
+    rows: Iterable[tuple[Any, Any, Any, Any]], threshold: int = 300,
+) -> dict[str, Any]:
+    """Group (issue, ended_at, body, lines) by first sized attempt and by all attempts."""
+    ordered = sorted(rows, key=lambda row: row[1])
+    first: dict[Any, tuple[Any, Any, Any, Any]] = {}
+    for row in ordered:
+        first.setdefault(row[0], row)
+    report: dict[str, Any] = {"threshold": threshold}
+    for view, view_rows in (("per_issue", list(first.values())), ("per_experiment", ordered)):
+        groups: dict[str, list[tuple[Any, int, int | None]]] = {g: [] for g in CAP_GROUPS}
+        for issue, _, body, real in view_rows:
+            group, cap = cap_group_of(body)
+            groups[group].append((issue, int(real), cap))
+        stats = {}
+        for group, entries in groups.items():
+            lines = [real for _, real, _ in entries]
+            hits = sum(cap is not None and real <= cap for _, real, cap in entries)
+            stats[group] = {
+                "experiments": len(entries),
+                "issues": len({issue for issue, _, _ in entries}),
+                "median": median(lines) if lines else None,
+                "over_share": (
+                    sum(1 for real in lines if real > threshold) / len(lines) if lines else None
+                ),
+                "within_cap": (hits, len(lines)) if lines and group == "whole_diff_cap" else None,
+            }
+        report[view] = stats
+    return report
+
+
 def _touches_named_file(files: Any, named_files: list[str]) -> bool:
     """True when a history entry's files overlap the body's backticked file paths.
 
@@ -631,7 +680,7 @@ def forecast_diff_lines(issue_body: Any, history: Iterable[tuple[Any, Any]]) -> 
 def backtest(rows: Iterable[tuple[Any, Any, Any, Any]], threshold: int = 300) -> dict[str, Any]:
     """Backtest :func:`forecast_diff_lines` over finished experiments, purely (#1225).
 
-    *rows* are ``(experiment_id, ended_at, body, real_lines)`` tuples; they are
+    *rows* are ``(issue_number, ended_at, body, real_lines)`` tuples; they are
     sorted by *ended_at* here, so the caller's order does not matter. Each row
     is forecast from only the earlier rows - a row never sees its own or a
     later row's history. An earlier row enters the history as
